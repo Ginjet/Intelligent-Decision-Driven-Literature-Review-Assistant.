@@ -9,8 +9,8 @@ __pycache__/
 venv/
 env/
 __pypackages__/
-.uv-cache/
 .cache/
+/.local/
 
 # Build output
 build/
@@ -23,6 +23,8 @@ dist-*/
 .env
 .env.*
 !.env.example
+/agent.toml
+/examples/react_agent/agent.toml
 *.pem
 *.key
 *.p12
@@ -39,7 +41,6 @@ dist-*/
 
 # Local tools and private working material
 /.agents/
-/.agent-runs/
 /.claude/
 /.codegraph/
 /.codex/
@@ -53,11 +54,9 @@ dist-*/
 /docs/source-mineru-raw-*/
 /docs/superpowers/
 /examples/documents/
-/examples/react_agent/
 /examples/tutorials/
 /scripts/
 /tools/
-/AGENTS.md
 /CLAUDE.md
 
 # Test and analysis caches
@@ -65,7 +64,6 @@ dist-*/
 .pytest-tmp-*/
 .ruff_cache/
 .mypy_cache/
-.test-env/
 .coverage
 htmlcov/
 

@@ -133,6 +133,9 @@ uv run python examples/backend_agent_client.py `
   --allow-degraded
 ```
 
+需要由模型自主规划检索、导航、证据读取和引用时，使用
+[`examples/react_agent`](examples/react_agent/README.md) 中的终端 ReAct Agent。
+
 ## Python 接口
 
 ```python
