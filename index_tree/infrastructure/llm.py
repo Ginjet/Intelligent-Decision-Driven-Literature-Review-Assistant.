@@ -1,0 +1,259 @@
+"""LiteLLM transport, retry, token, and response parsing helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import litellm
+from dotenv import load_dotenv
+
+from ..domain.tree import structure_to_list
+
+
+load_dotenv()
+
+if not os.getenv("OPENAI_API_KEY"):
+    for alias in ("DEEPSEEK_API_KEY", "CHATGPT_API_KEY"):
+        if os.getenv(alias):
+            os.environ["OPENAI_API_KEY"] = os.environ[alias]
+            break
+
+litellm.drop_params = True
+
+
+def _llm_runtime_profile() -> dict[str, object]:
+    wire_api = os.getenv("PAGEINDEX_LLM_WIRE_API", "chat_completions").strip().lower()
+    reasoning_effort = os.getenv("PAGEINDEX_LLM_REASONING_EFFORT", "").strip()
+    store_value = os.getenv("PAGEINDEX_LLM_STORE")
+    store = None
+    if store_value is not None:
+        store = store_value.strip().lower() in {"1", "true", "yes", "on"}
+    return {
+        "wire_api": wire_api,
+        "base_url": os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL") or None,
+        "reasoning_effort": reasoning_effort or None,
+        "store": store,
+    }
+
+
+def _responses_kwargs(
+    model: str | None,
+    messages: Sequence[Mapping[str, object]],
+    max_output_tokens: int | None = None,
+) -> dict[str, object]:
+    profile = _llm_runtime_profile()
+    kwargs: dict[str, object] = {"model": model, "input": list(messages)}
+    if profile["base_url"]:
+        kwargs["base_url"] = profile["base_url"]
+    if profile["reasoning_effort"]:
+        kwargs["reasoning"] = {"effort": profile["reasoning_effort"]}
+    if profile["store"] is not None:
+        kwargs["store"] = profile["store"]
+    if max_output_tokens is not None:
+        kwargs["max_output_tokens"] = max_output_tokens
+    return kwargs
+
+
+def _responses_finish_reason(response: object) -> str:
+    return (
+        "max_output_reached"
+        if getattr(response, "status", None) == "incomplete"
+        else "finished"
+    )
+
+
+def count_tokens(text: str | None, model: str | None = None) -> int:
+    if not text:
+        return 0
+    return litellm.token_counter(model=model, text=text)
+
+
+def llm_completion(
+    model: str | None,
+    prompt: str,
+    chat_history: Sequence[Mapping[str, object]] | None = None,
+    return_finish_reason: bool = False,
+    max_output_tokens: int | None = None,
+):
+    if model:
+        model = model.removeprefix("litellm/")
+    if max_output_tokens is not None and (
+        isinstance(max_output_tokens, bool)
+        or not isinstance(max_output_tokens, int)
+        or max_output_tokens < 1
+    ):
+        raise ValueError("max_output_tokens must be a positive integer or None")
+    messages = (
+        [*chat_history, {"role": "user", "content": prompt}]
+        if chat_history
+        else [{"role": "user", "content": prompt}]
+    )
+    for attempt in range(10):
+        try:
+            if _llm_runtime_profile()["wire_api"] == "responses":
+                response = litellm.responses(
+                    **_responses_kwargs(
+                        model,
+                        messages,
+                        max_output_tokens=max_output_tokens,
+                    )
+                )
+                content = response.output_text
+                finish_reason = _responses_finish_reason(response)
+            else:
+                completion_kwargs: dict[str, object] = {
+                    "model": model,
+                    "messages": messages,
+                    "temperature": 0,
+                }
+                if max_output_tokens is not None:
+                    completion_kwargs["max_tokens"] = max_output_tokens
+                response = litellm.completion(**completion_kwargs)
+                content = response.choices[0].message.content
+                finish_reason = (
+                    "max_output_reached"
+                    if response.choices[0].finish_reason == "length"
+                    else "finished"
+                )
+            return (content, finish_reason) if return_finish_reason else content
+        except Exception as exc:
+            logging.error("Error: %s", exc)
+            if attempt < 9:
+                time.sleep(1)
+    logging.error("Max retries reached for prompt: %s", prompt)
+    return ("", "error") if return_finish_reason else ""
+
+
+async def llm_acompletion(model: str | None, prompt: str) -> str:
+    if model:
+        model = model.removeprefix("litellm/")
+    messages = [{"role": "user", "content": prompt}]
+    for attempt in range(10):
+        try:
+            if _llm_runtime_profile()["wire_api"] == "responses":
+                response = await litellm.aresponses(
+                    **_responses_kwargs(model, messages)
+                )
+                return response.output_text
+            response = await litellm.acompletion(
+                model=model,
+                messages=messages,
+                temperature=0,
+            )
+            return response.choices[0].message.content
+        except Exception as exc:
+            logging.error("Error: %s", exc)
+            if attempt < 9:
+                await asyncio.sleep(1)
+    logging.error("Max retries reached for prompt: %s", prompt)
+    return ""
+
+
+def get_json_content(response: str) -> str:
+    start_index = response.find("```json")
+    if start_index != -1:
+        response = response[start_index + 7 :]
+    end_index = response.rfind("```")
+    if end_index != -1:
+        response = response[:end_index]
+    return response.strip()
+
+
+def extract_json(content: str) -> object:
+    try:
+        start_index = content.find("```json")
+        if start_index != -1:
+            end_index = content.rfind("```")
+            json_content = content[start_index + 7 : end_index].strip()
+        else:
+            json_content = content.strip()
+        json_content = json_content.replace("None", "null")
+        json_content = json_content.replace("\n", " ").replace("\r", " ")
+        json_content = " ".join(json_content.split())
+        return json.loads(json_content)
+    except json.JSONDecodeError as exc:
+        logging.error("Failed to extract JSON: %s", exc)
+        try:
+            return json.loads(json_content.replace(",]", "]").replace(",}", "}"))
+        except (json.JSONDecodeError, UnboundLocalError):
+            logging.error("Failed to parse JSON even after cleanup")
+            return {}
+    except Exception as exc:
+        logging.error("Unexpected error while extracting JSON: %s", exc)
+        return {}
+
+
+async def generate_node_summary(node: Mapping[str, Any], model: str | None = None) -> str:
+    prompt = f"""You are given a part of a document, your task is to generate a description of the partial document about what are main points covered in the partial document.
+
+    Partial Document Text: {node['text']}
+
+    Directly return the description, do not include any other text.
+    """
+    return await llm_acompletion(model, prompt)
+
+
+class SummaryGenerationError(RuntimeError):
+    def __init__(self, failed_node_ids: list[str]) -> None:
+        self.failed_node_ids = tuple(failed_node_ids)
+        super().__init__(
+            f"summary generation failed for nodes: {', '.join(failed_node_ids)}"
+        )
+
+
+async def generate_summaries_for_structure(structure, model: str | None = None):
+    nodes = [
+        node
+        for node in structure_to_list(structure)
+        if not str(node.get("summary", "")).strip()
+    ]
+    results = await asyncio.gather(
+        *(generate_node_summary(node, model=model) for node in nodes),
+        return_exceptions=True,
+    )
+    failed_node_ids = []
+    for node, result in zip(nodes, results):
+        if isinstance(result, BaseException):
+            if isinstance(
+                result,
+                (asyncio.CancelledError, KeyboardInterrupt, SystemExit, MemoryError),
+            ):
+                raise result
+            failed_node_ids.append(str(node.get("node_id", "<unknown>")))
+        elif not isinstance(result, str) or not result.strip():
+            failed_node_ids.append(str(node.get("node_id", "<unknown>")))
+        else:
+            node["summary"] = result
+    if failed_node_ids:
+        raise SummaryGenerationError(failed_node_ids)
+    return structure
+
+
+def generate_doc_description(structure: object, model: str | None = None) -> str:
+    prompt = f"""Your are an expert in generating descriptions for a document.
+    You are given a structure of a document. Your task is to generate a one-sentence description for the document, which makes it easy to distinguish the document from other documents.
+
+    Document Structure: {structure}
+
+    Directly return the description, do not include any other text.
+    """
+    return llm_completion(model, prompt)
+
+
+__all__ = [
+    "count_tokens",
+    "extract_json",
+    "generate_doc_description",
+    "generate_node_summary",
+    "generate_summaries_for_structure",
+    "SummaryGenerationError",
+    "get_json_content",
+    "llm_acompletion",
+    "llm_completion",
+]

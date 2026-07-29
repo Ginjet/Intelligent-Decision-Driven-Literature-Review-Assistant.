@@ -1,0 +1,79 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+
+# Environments and package caches
+.venv/
+venv/
+env/
+__pypackages__/
+.uv-cache/
+.cache/
+
+# Build output
+build/
+dist/
+dist-*/
+*.egg
+*.whl
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Runtime data and generated output
+/workspace/
+/workspace-*/
+/results/
+/logs/
+/tmp/
+*.log
+**/*MinerU_result*/
+
+# Local tools and private working material
+/.agents/
+/.agent-runs/
+/.claude/
+/.codegraph/
+/.codex/
+/.github/
+/.pt-*/
+/.public-release/
+/.worktrees/
+/pageindex_naive/
+/benchmarks/
+/cookbook/
+/docs/source-mineru-raw-*/
+/docs/superpowers/
+/examples/documents/
+/examples/react_agent/
+/examples/tutorials/
+/scripts/
+/tools/
+/AGENTS.md
+/CLAUDE.md
+
+# Test and analysis caches
+.pytest_cache/
+.pytest-tmp-*/
+.ruff_cache/
+.mypy_cache/
+.test-env/
+.coverage
+htmlcov/
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

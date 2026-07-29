@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pageindex-backend"
+version = "0.1.0"
+description = "Agent-facing PageIndex RAG backend"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "bm25s==0.3.9",
+    "faiss-cpu==1.14.3",
+    "fastapi>=0.115,<1",
+    "huggingface-hub==0.36.2",
+    "litellm==1.84.0",
+    "mineru[pipeline]==3.4.2",
+    "numpy>=2.0,<3",
+    "pymupdf==1.26.4",
+    "PyPDF2==3.0.1",
+    "pypdfium2==5.10.1",
+    "python-dotenv==1.2.2",
+    "python-multipart>=0.0.20,<1",
+    "pyyaml==6.0.2",
+    "regex>=2024.0.0",
+    "six>=1.16,<2",
+    "sortedcontainers==2.4.0",
+    "tokenizers==0.22.2",
+    "torch==2.11.0",
+    "torchvision==0.26.0",
+    "transformers==4.57.6",
+    "uvicorn[standard]>=0.34,<1",
+]
+
+[project.scripts]
+pageindex-api = "index_tree.api.app:main"
+
+[tool.uv]
+package = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["index_tree"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/.env.example",
+    "/.python-version",
+    "/LICENSE",
+    "/README.md",
+    "/SECURITY.md",
+    "/THIRD_PARTY_NOTICES.md",
+    "/docs/backend-api.md",
+    "/docs/backend-environment.md",
+    "/examples/backend_agent_client.py",
+    "/index_tree",
+    "/uv.lock",
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'win32'" },
+]
+torchvision = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

@@ -1,0 +1,120 @@
+# PageIndex Backend Environment
+
+## Base environment
+
+PageIndex supports Python 3.12. [uv](https://docs.astral.sh/uv/) is the
+recommended package and environment manager. Install the locked runtime from
+the repository root:
+
+```powershell
+uv sync --frozen
+```
+
+`pyproject.toml` and `uv.lock` are the dependency sources of truth. The lock
+includes MinerU, PyTorch, Transformers, FAISS, and the HTTP runtime. See
+[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for licensing information
+that applies independently to third-party packages.
+
+Set a persistent workspace when starting the server:
+
+```powershell
+$env:PAGEINDEX_WORKSPACE = "workspace"
+uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+`PAGEINDEX_WORKSPACE` defaults to `workspace`. The API has no built-in
+authentication or TLS and should remain bound to loopback unless a suitable
+security layer is placed in front of it. See [`SECURITY.md`](../SECURITY.md).
+
+## Runtime capabilities
+
+The required runtime depends on the capabilities enabled for a deployment.
+PageIndex does not require a particular GPU model or fixed amount of VRAM.
+
+| Capability | Runtime requirement |
+| --- | --- |
+| HTTP API, workspace, Markdown, BM25, native PDF parsing | Python environment installed from the lock; the native PDF parser is the default and does not require MinerU models |
+| Semantic retrieval | An embedding provider; the default is Ollama at `http://127.0.0.1:11434` with `qwen3-embedding:0.6b` |
+| Local reranking | PyTorch/Transformers and the configured Hugging Face model; device `auto` uses CUDA when available and otherwise CPU |
+| MinerU PDF parsing | The installed MinerU CLI plus its model assets and the compute supported by the selected MinerU backend |
+| LLM-assisted tree metadata | A configured model and its provider credentials or endpoint |
+
+CPU execution is supported for the native parser and local reranker, although
+model inference can be substantially slower than on an appropriate accelerator.
+Model memory requirements depend on the selected model, batch size, document
+size, and parser backend; size deployment resources for the actual workload.
+
+## PDF parser selection
+
+MinerU is an installed dependency, not an optional extra. Installation alone
+does not activate it:
+
+- `pdf_parser="native"` is the default and uses native extraction.
+- `pdf_parser="mineru"` requires MinerU to succeed; an unavailable CLI or
+  parser failure is reported as an error.
+- `pdf_parser="auto"` tries MinerU and records the fallback chain when it must
+  use the configured native fallback.
+
+Parser selection and MinerU backend options are `BackendSettings` values. They
+can be supplied through a settings mapping when constructing `Runtime`, or
+through the project defaults in `index_tree/config.yaml`. MinerU's own runtime
+variables, such as `MINERU_DEVICE_MODE` and `MINERU_MODEL_SOURCE`, are interpreted
+by MinerU. Do not hard-code machine-specific cache paths in PageIndex settings or
+public documentation.
+
+## Search configuration
+
+The default quality path uses Ollama embeddings, FAISS on CPU, and a local
+Hugging Face reranker. Start Ollama and make the configured embedding model
+available before relying on semantic search:
+
+```powershell
+ollama pull qwen3-embedding:0.6b
+```
+
+The Ollama endpoint defaults to `http://127.0.0.1:11434` and can be overridden:
+
+```powershell
+$env:PAGEINDEX_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+```
+
+Supported search-related environment variables are:
+
+```text
+PAGEINDEX_BM25_UNION_TOP_K
+PAGEINDEX_BM25_FALLBACK_ENABLED
+PAGEINDEX_RERANKER_PROVIDER
+PAGEINDEX_RERANKER_MODEL
+PAGEINDEX_RERANKER_REVISION
+PAGEINDEX_RERANKER_REQUIRED
+PAGEINDEX_ALLOW_DEGRADED
+PAGEINDEX_OLLAMA_BASE_URL
+```
+
+The backend treats reranking as required by default. A caller that explicitly
+accepts lower-quality raw ordering can set `allow_degraded` on a search request;
+see the [HTTP API guide](backend-api.md) for the precise behavior.
+
+## LLM and secrets
+
+Document tree generation can use the model selected by `PAGEINDEX_LLM_MODEL`.
+Provider credentials belong in process environment variables or a local `.env`
+file based on `.env.example`. Never commit a populated `.env`, API keys, access
+tokens, private model URLs containing credentials, or local cache paths.
+
+Explicit `BackendSettings` mapping values take precedence over supported
+environment overrides. Unknown mapping keys are rejected by `load_settings()`.
+
+## Installation verification
+
+Verify the lock file, package build, and application import from the repository
+root:
+
+```powershell
+uv lock --check
+uv build
+uv run --frozen python -c "from index_tree import create_app; app = create_app(); print(app.title)"
+```
+
+Environment-specific model and accelerator checks should be maintained by the
+deployment that owns those resources.
