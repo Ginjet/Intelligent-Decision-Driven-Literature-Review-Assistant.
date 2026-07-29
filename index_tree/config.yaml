@@ -45,11 +45,13 @@ search_document_prior: 0.0
 search_fusion_rrf_k: 60
 bm25_union_top_k: 0
 bm25_fallback_enabled: true
-reranker_provider: "none"
-reranker_model: ""
-reranker_revision: "main"
-reranker_instruction: ""
+reranker_provider: "huggingface"
+reranker_model: "Qwen/Qwen3-Reranker-0.6B"
+reranker_revision: "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+reranker_instruction: "Given a user question, rank passages that provide direct evidence for answering it or determining that it is unsupported or unanswerable. Prefer direct evidence over passages that are merely topically related."
 reranker_max_length: 1024
 reranker_batch_size: 4
 reranker_dtype: "auto"
 reranker_candidates: 40
+reranker_required: true
+allow_degraded: false

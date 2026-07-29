@@ -666,9 +666,10 @@ class IncrementalBM25:
                     return
             except OSError:
                 pass
-        temporary = destination.with_name(
-            f"{destination.name}.staging-{uuid.uuid4().hex}"
-        )
+        # The caller may already be writing to a transaction-named destination.
+        # Avoid nesting that full name again: deep workspace staging paths can
+        # otherwise hit the legacy Windows MAX_PATH boundary.
+        temporary = destination.parent / f".tmp-{uuid.uuid4().hex}"
         target_connection = None
         try:
             target_connection = sqlite3.connect(str(temporary))

@@ -245,14 +245,36 @@ class BackendSettings:
 
 _BACKEND_ENV_KEYS = {
     "model": ("PAGEINDEX_LLM_MODEL", "str"),
+    "pdf_parser": ("PAGEINDEX_PDF_PARSER", "str"),
+    "mineru_backend": ("PAGEINDEX_MINERU_BACKEND", "str"),
+    "mineru_fallback_backend": ("PAGEINDEX_MINERU_FALLBACK_BACKEND", "str"),
+    "fallback_parser": ("PAGEINDEX_FALLBACK_PARSER", "str"),
+    "mineru_hybrid_batch_ratio": ("PAGEINDEX_MINERU_HYBRID_BATCH_RATIO", "int"),
+    "mineru_tree_builder": ("PAGEINDEX_MINERU_TREE_BUILDER", "str"),
+    "embedding_provider": ("PAGEINDEX_EMBEDDING_PROVIDER", "str"),
+    "embedding_model": ("PAGEINDEX_EMBEDDING_MODEL", "str"),
+    "embedding_endpoint": ("PAGEINDEX_EMBEDDING_ENDPOINT", "str"),
+    "embedding_credential_env": ("PAGEINDEX_EMBEDDING_CREDENTIAL_ENV", "str"),
+    "embedding_dimensions": ("PAGEINDEX_EMBEDDING_DIMENSIONS", "int"),
+    "embedding_timeout": ("PAGEINDEX_EMBEDDING_TIMEOUT", "float"),
+    "embedding_batch_size": ("PAGEINDEX_EMBEDDING_BATCH_SIZE", "int"),
+    "embedding_query_instruction": (
+        "PAGEINDEX_EMBEDDING_QUERY_INSTRUCTION",
+        "str",
+    ),
+    "faiss_device": ("PAGEINDEX_FAISS_DEVICE", "str"),
     "bm25_union_top_k": ("PAGEINDEX_BM25_UNION_TOP_K", "int"),
     "bm25_fallback_enabled": ("PAGEINDEX_BM25_FALLBACK_ENABLED", "bool"),
     "reranker_provider": ("PAGEINDEX_RERANKER_PROVIDER", "str"),
     "reranker_model": ("PAGEINDEX_RERANKER_MODEL", "str"),
     "reranker_revision": ("PAGEINDEX_RERANKER_REVISION", "str"),
+    "reranker_instruction": ("PAGEINDEX_RERANKER_INSTRUCTION", "str"),
+    "reranker_max_length": ("PAGEINDEX_RERANKER_MAX_LENGTH", "int"),
+    "reranker_batch_size": ("PAGEINDEX_RERANKER_BATCH_SIZE", "int"),
+    "reranker_dtype": ("PAGEINDEX_RERANKER_DTYPE", "str"),
+    "reranker_candidates": ("PAGEINDEX_RERANKER_CANDIDATES", "int"),
     "reranker_required": ("PAGEINDEX_RERANKER_REQUIRED", "bool"),
     "allow_degraded": ("PAGEINDEX_ALLOW_DEGRADED", "bool"),
-    "mineru_tree_builder": ("PAGEINDEX_MINERU_TREE_BUILDER", "str"),
 }
 
 
@@ -273,30 +295,16 @@ def load_settings(
     environ: Mapping[str, str] | None = None,
 ) -> BackendSettings:
     defaults = BackendSettings().to_dict()
-    if default_path is None:
-        legacy_defaults = _load_yaml(Path(__file__).with_name("config.yaml"))
-        unknown = set(legacy_defaults) - set(defaults)
-        if unknown:
-            raise ValueError(f"Unknown config keys: {unknown}")
-        defaults.update(legacy_defaults)
-        defaults.update(
-            {
-                "reranker_provider": "huggingface",
-                "reranker_model": DEFAULT_RERANKER_MODEL,
-                "reranker_revision": DEFAULT_RERANKER_REVISION,
-                "reranker_instruction": DEFAULT_RERANKER_INSTRUCTION,
-                "reranker_required": True,
-                "allow_degraded": False,
-                "bm25_union_top_k": 0,
-                "bm25_fallback_enabled": True,
-            }
-        )
-    else:
-        configured = _load_yaml(default_path)
-        unknown = set(configured) - set(defaults)
-        if unknown:
-            raise ValueError(f"Unknown config keys: {unknown}")
-        defaults.update(configured)
+    config_path = (
+        Path(__file__).with_name("config.yaml")
+        if default_path is None
+        else Path(default_path)
+    )
+    configured = _load_yaml(config_path)
+    unknown = set(configured) - set(defaults)
+    if unknown:
+        raise ValueError(f"Unknown config keys: {unknown}")
+    defaults.update(configured)
 
     user_values = _coerce_user_options(user_opt)
     unknown = set(user_values) - set(defaults)
@@ -315,6 +323,11 @@ def load_settings(
                 defaults[key] = int(raw_value)
             except ValueError as exc:
                 raise ValueError(f"{env_name} must be an integer") from exc
+        elif value_type == "float":
+            try:
+                defaults[key] = float(raw_value)
+            except ValueError as exc:
+                raise ValueError(f"{env_name} must be a number") from exc
         elif value_type == "bool":
             defaults[key] = _parse_bool_env(raw_value, env_name)
         else:

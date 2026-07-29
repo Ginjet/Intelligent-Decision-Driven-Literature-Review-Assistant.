@@ -342,6 +342,20 @@ class Runtime:
             if first_error is not None:
                 raise first_error
 
+    def preflight(self) -> dict[str, object]:
+        """Load required search resources before serving HTTP requests."""
+
+        with self._resource_lock:
+            self._ensure_open()
+            provider = self._candidate_provider
+            if provider is None:
+                return {}
+            preflight = getattr(provider, "preflight", None)
+            if not callable(preflight):
+                return {}
+            result = preflight()
+            return dict(result) if isinstance(result, Mapping) else {}
+
     def close(self) -> None:
         with self._resource_lock:
             if self._closed:

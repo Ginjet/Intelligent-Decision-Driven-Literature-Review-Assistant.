@@ -189,10 +189,37 @@ def extract_json(content: str) -> object:
         return {}
 
 
+def _node_summary_source(node: Mapping[str, Any]) -> str:
+    direct_text = node.get("text")
+    if isinstance(direct_text, str) and direct_text.strip():
+        return direct_text.strip()
+
+    child_parts = []
+    children = node.get("nodes")
+    if isinstance(children, list):
+        for child in children:
+            if not isinstance(child, Mapping):
+                continue
+            title = child.get("title")
+            content = child.get("summary") or child.get("text")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            prefix = f"{title}: " if isinstance(title, str) and title.strip() else ""
+            child_parts.append(prefix + content.strip())
+    if child_parts:
+        return "\n\n".join(child_parts)
+
+    title = node.get("title")
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    raise ValueError("node has no text, child content, or title to summarize")
+
+
 async def generate_node_summary(node: Mapping[str, Any], model: str | None = None) -> str:
+    source = _node_summary_source(node)
     prompt = f"""You are given a part of a document, your task is to generate a description of the partial document about what are main points covered in the partial document.
 
-    Partial Document Text: {node['text']}
+    Partial Document Text: {source}
 
     Directly return the description, do not include any other text.
     """
@@ -225,7 +252,14 @@ async def generate_summaries_for_structure(structure, model: str | None = None):
                 (asyncio.CancelledError, KeyboardInterrupt, SystemExit, MemoryError),
             ):
                 raise result
-            failed_node_ids.append(str(node.get("node_id", "<unknown>")))
+            node_id = str(node.get("node_id", "<unknown>"))
+            logging.error(
+                "node_summary_generation_failed node_id=%s error_type=%s error=%s",
+                node_id,
+                type(result).__name__,
+                " ".join(str(result).split())[:1000],
+            )
+            failed_node_ids.append(node_id)
         elif not isinstance(result, str) or not result.strip():
             failed_node_ids.append(str(node.get("node_id", "<unknown>")))
         else:

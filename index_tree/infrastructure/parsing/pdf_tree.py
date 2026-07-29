@@ -1563,8 +1563,6 @@ def page_index_main(
         if using_mineru_flash:
             parser_info["enrichment_status"] = "ready"
             parser_info["failed_summary_node_ids"] = []
-            if active_checkpoint is not None:
-                active_checkpoint.clear()
         return result
 
     return asyncio.run(page_index_builder())

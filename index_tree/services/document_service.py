@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import inspect
+import logging
 from pathlib import Path
 import re
 from threading import RLock
@@ -212,6 +213,12 @@ class DocumentService:
         except PageIndexError:
             raise
         except Exception as exc:
+            logging.exception(
+                "document_parse_failed doc_id=%s error_type=%s error=%s",
+                doc_id,
+                type(exc).__name__,
+                " ".join(str(exc).split())[:1000],
+            )
             raise _error(
                 "document_parse_failed",
                 f"Failed to parse document: {exc}",
@@ -543,6 +550,19 @@ class DocumentService:
                 doc_id=delta.doc_id,
             ) from exc
 
+    def _clear_parse_checkpoint(self, upload: UploadedDocument) -> None:
+        clear_checkpoint = getattr(self.parser, "clear_checkpoint", None)
+        if not callable(clear_checkpoint):
+            return
+        try:
+            clear_checkpoint(upload)
+        except Exception as exc:
+            logging.warning(
+                "parse_checkpoint_cleanup_failed error_type=%s error=%s",
+                type(exc).__name__,
+                " ".join(str(exc).split())[:1000],
+            )
+
     def add(
         self, upload: UploadedDocument, *, mode: str = "auto"
     ) -> DocumentMutationResult:
@@ -587,6 +607,7 @@ class DocumentService:
                 )
                 prepared = self._prepare_indexes(current, delta, staging)
                 self._publish(staging, delta=delta, action="add")
+                self._clear_parse_checkpoint(upload)
                 return DocumentMutationResult(
                     action="add",
                     doc_id=record.doc_id,
@@ -691,6 +712,7 @@ class DocumentService:
                 )
                 prepared = self._prepare_indexes(current, delta, staging)
                 self._publish(staging, delta=delta, action="update")
+                self._clear_parse_checkpoint(upload)
                 return DocumentMutationResult(
                     action="update",
                     doc_id=record.doc_id,

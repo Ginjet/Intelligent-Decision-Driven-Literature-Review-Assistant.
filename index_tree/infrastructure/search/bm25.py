@@ -987,8 +987,8 @@ class WorkspaceSearchIndex:
         root.mkdir(parents=True, exist_ok=True)
         index_path = root / manifest["index"]
         suffix = uuid.uuid4().hex
-        staging = root / f".{index_path.name}.staging-{suffix}"
-        backup = root / f".{index_path.name}.backup-{suffix}"
+        staging = root / f".stage-{suffix}"
+        backup = root / f".backup-{suffix}"
         manifest_path = root / "manifest.json"
         replaced_existing = False
         closed_live_backend = False

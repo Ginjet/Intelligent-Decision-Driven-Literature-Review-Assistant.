@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -339,6 +340,9 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="backslashreplace")
     args = _parser().parse_args()
     if args.bm25_union_top_k < 0:
         raise SystemExit("--bm25-union-top-k must be non-negative")

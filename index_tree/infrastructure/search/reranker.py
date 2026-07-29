@@ -425,6 +425,22 @@ class Qwen3TransformersReranker:
             ) from exc
         return torch, AutoTokenizer, AutoModelForCausalLM
 
+    @staticmethod
+    def _resolve_pretrained_source(model: str, revision: str) -> tuple[str, bool]:
+        """Prefer an exact cached snapshot without requiring hub metadata."""
+
+        try:
+            from huggingface_hub import snapshot_download
+
+            cached = snapshot_download(
+                repo_id=model,
+                revision=revision,
+                local_files_only=True,
+            )
+        except Exception:
+            return model, False
+        return cached, True
+
     def _resolve_device(self, torch) -> str:
         if self.device == "auto":
             return "cuda" if bool(torch.cuda.is_available()) else "cpu"
@@ -490,16 +506,25 @@ class Qwen3TransformersReranker:
         resolved_dtype_name, resolved_dtype = self._resolve_dtype(
             torch, resolved_device
         )
+        pretrained_source, local_files_only = self._resolve_pretrained_source(
+            self.model,
+            self.revision,
+        )
+        source_options = (
+            {"local_files_only": True}
+            if local_files_only
+            else {"revision": self.revision}
+        )
         try:
             tokenizer = tokenizer_cls.from_pretrained(
-                self.model,
-                revision=self.revision,
+                pretrained_source,
                 padding_side="left",
+                **source_options,
             )
             model = model_cls.from_pretrained(
-                self.model,
-                revision=self.revision,
+                pretrained_source,
                 dtype=resolved_dtype,
+                **source_options,
             )
             model = model.to(resolved_device)
             model.eval()

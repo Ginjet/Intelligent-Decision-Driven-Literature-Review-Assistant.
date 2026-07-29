@@ -222,6 +222,7 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
+            active_runtime.preflight()
             yield
         finally:
             if owns_runtime:

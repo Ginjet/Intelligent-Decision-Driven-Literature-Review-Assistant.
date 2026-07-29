@@ -55,6 +55,11 @@ does not activate it:
 - `pdf_parser="auto"` tries MinerU and records the fallback chain when it must
   use the configured native fallback.
 
+Start the backend with `uv run` or from an activated virtual environment so the
+installed `mineru` executable is on `PATH`. Calling `.venv\Scripts\python.exe`
+by absolute path does not itself update `PATH`; a custom launcher must prepend
+`.venv\Scripts` and should verify `Get-Command mineru` before starting Uvicorn.
+
 Parser selection and MinerU backend options are `BackendSettings` values. They
 can be supplied through a settings mapping when constructing `Runtime`, or
 through the project defaults in `index_tree/config.yaml`. MinerU's own runtime
@@ -81,11 +86,31 @@ $env:PAGEINDEX_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 Supported search-related environment variables are:
 
 ```text
+PAGEINDEX_PDF_PARSER
+PAGEINDEX_MINERU_BACKEND
+PAGEINDEX_MINERU_FALLBACK_BACKEND
+PAGEINDEX_FALLBACK_PARSER
+PAGEINDEX_MINERU_HYBRID_BATCH_RATIO
+PAGEINDEX_MINERU_TREE_BUILDER
+PAGEINDEX_EMBEDDING_PROVIDER
+PAGEINDEX_EMBEDDING_MODEL
+PAGEINDEX_EMBEDDING_ENDPOINT
+PAGEINDEX_EMBEDDING_CREDENTIAL_ENV
+PAGEINDEX_EMBEDDING_DIMENSIONS
+PAGEINDEX_EMBEDDING_TIMEOUT
+PAGEINDEX_EMBEDDING_BATCH_SIZE
+PAGEINDEX_EMBEDDING_QUERY_INSTRUCTION
+PAGEINDEX_FAISS_DEVICE
 PAGEINDEX_BM25_UNION_TOP_K
 PAGEINDEX_BM25_FALLBACK_ENABLED
 PAGEINDEX_RERANKER_PROVIDER
 PAGEINDEX_RERANKER_MODEL
 PAGEINDEX_RERANKER_REVISION
+PAGEINDEX_RERANKER_INSTRUCTION
+PAGEINDEX_RERANKER_MAX_LENGTH
+PAGEINDEX_RERANKER_BATCH_SIZE
+PAGEINDEX_RERANKER_DTYPE
+PAGEINDEX_RERANKER_CANDIDATES
 PAGEINDEX_RERANKER_REQUIRED
 PAGEINDEX_ALLOW_DEGRADED
 PAGEINDEX_OLLAMA_BASE_URL
@@ -95,6 +120,18 @@ The backend treats reranking as required by default. A caller that explicitly
 accepts lower-quality raw ordering can set `allow_degraded` on a search request;
 see the [HTTP API guide](backend-api.md) for the precise behavior.
 
+The API lifespan preflights the configured reranker before accepting requests.
+When reranking is required, a registry, model factory, or model readiness failure
+aborts startup and logs the failing component, exception type, and message. This
+keeps model loading and download latency out of the first Agent search. Optional
+rerankers report unavailable preflight diagnostics and may use explicit degraded
+search instead.
+
+For a pinned Hugging Face revision, the reranker first resolves an exact local
+snapshot and loads from that path without contacting Hub metadata services. If
+the snapshot is not cached, normal `from_pretrained` download behavior remains
+available and any network or model error is surfaced by startup preflight.
+
 ## LLM and secrets
 
 Document tree generation can use the model selected by `PAGEINDEX_LLM_MODEL`.
@@ -103,7 +140,9 @@ file based on `.env.example`. Never commit a populated `.env`, API keys, access
 tokens, private model URLs containing credentials, or local cache paths.
 
 Explicit `BackendSettings` mapping values take precedence over supported
-environment overrides. Unknown mapping keys are rejected by `load_settings()`.
+environment overrides. Environment values take precedence over
+`index_tree/config.yaml`, which in turn takes precedence over dataclass defaults.
+Unknown mapping keys are rejected by `load_settings()`.
 
 ## Installation verification
 

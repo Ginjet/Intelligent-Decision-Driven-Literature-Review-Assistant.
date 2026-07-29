@@ -14,6 +14,7 @@ from ..config import BackendSettings, load_settings
 from ..domain.models import ParsedDocument, UploadedDocument
 from .assets import create_asset_staging
 from .parsing import markdown_tree, pdf_tree
+from .parsing.parse_checkpoint import ParseCheckpoint
 from .search.sidecar import build_search_sidecar
 
 
@@ -211,6 +212,20 @@ class BackendDocumentParser:
             sidecar=sidecar,
             document_revision=revision,
         )
+
+    def clear_checkpoint(self, upload: UploadedDocument) -> None:
+        """Clear a consumed MinerU checkpoint after the document is published."""
+
+        if not isinstance(upload, UploadedDocument):
+            raise TypeError("upload must be an UploadedDocument")
+        if (
+            self.checkpoint_root is None
+            or _document_type(upload.filename) != "pdf"
+            or self.settings.pdf_parser != "mineru"
+            or self.settings.mineru_tree_builder != "flash"
+        ):
+            return
+        ParseCheckpoint(self.checkpoint_root, _source_hash(upload.content)).clear()
 
 
 __all__ = ["BackendDocumentParser"]

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import logging
 import os
 import shutil
 import stat
@@ -31,6 +32,9 @@ from .candidate_pool import CandidateSearchRuntime
 from .dense import WorkspaceDenseIndex
 from .reranker import NodePassageRegistry, create_reranker
 from .semantic import OllamaEmbeddingProvider
+
+
+logger = logging.getLogger(__name__)
 
 
 class _BM25Index(Protocol):
@@ -483,6 +487,10 @@ class WorkspaceIndexCoordinator:
                 self._validate_dense(root / "faiss", state.sidecars)
 
 
+class CandidateRuntimePreflightError(RuntimeError):
+    """Raised when a required search component fails startup preflight."""
+
+
 class CandidateRuntimeProvider:
     """Load a candidate runtime whenever the published corpus token changes."""
 
@@ -512,12 +520,39 @@ class CandidateRuntimeProvider:
         self._reranker_factory = reranker_factory
         self._runtime: object | None = None
         self._token: str | None = None
+        self._initialization_failures: dict[str, Exception] = {}
         self._lock = RLock()
         self._closed = False
 
     @property
     def corpus_token(self) -> str | None:
         return self._token
+
+    @property
+    def initialization_failures(self) -> dict[str, dict[str, str]]:
+        with self.store.write_lock:
+            return {
+                component: {
+                    "error_type": type(error).__name__,
+                    "message": self._error_message(error),
+                }
+                for component, error in self._initialization_failures.items()
+            }
+
+    @staticmethod
+    def _error_message(error: Exception) -> str:
+        message = " ".join(str(error).split())
+        return (message or type(error).__name__)[:1000]
+
+    def _record_failure(self, component: str, error: Exception) -> None:
+        self._initialization_failures[component] = error
+        logger.error(
+            "candidate_runtime_initialization_failed component=%s "
+            "error_type=%s error=%s",
+            component,
+            type(error).__name__,
+            self._error_message(error),
+        )
 
     @staticmethod
     def _sidecars(snapshot: WorkspaceSnapshot) -> list[dict[str, Any]]:
@@ -531,6 +566,7 @@ class CandidateRuntimeProvider:
         return result
 
     def _default_runtime(self, snapshot: WorkspaceSnapshot) -> object:
+        self._initialization_failures.clear()
         sidecars = self._sidecars(snapshot)
         lexical = None
         bm25_root = self.indexes_root / "bm25"
@@ -548,7 +584,8 @@ class CandidateRuntimeProvider:
                     "already_ready",
                 }:
                     raise RuntimeError("live BM25 index could not be loaded")
-            except Exception:
+            except Exception as exc:
+                self._record_failure("bm25", exc)
                 if lexical is not None:
                     self._close_runtime(lexical, strict=False)
                 lexical = None
@@ -578,7 +615,8 @@ class CandidateRuntimeProvider:
                         "already_ready",
                     }:
                         raise RuntimeError("live dense index could not be loaded")
-            except Exception:
+            except Exception as exc:
+                self._record_failure("semantic", exc)
                 if dense is not None:
                     self._close_runtime(dense, strict=False)
                 if provider is not None and provider is not dense:
@@ -593,6 +631,12 @@ class CandidateRuntimeProvider:
         if reranker_enabled:
             try:
                 registry = NodePassageRegistry.from_sidecars(sidecars)
+            except Exception as exc:
+                self._record_failure("reranker_registry", exc)
+                registry = None
+
+        if registry is not None:
+            try:
                 if self._reranker_factory is not None:
                     reranker = self._reranker_factory()
                 else:
@@ -612,9 +656,21 @@ class CandidateRuntimeProvider:
                         self.settings.reranker_model,
                         **options,
                     )
-            except Exception:
+            except Exception as exc:
+                self._record_failure("reranker_factory", exc)
                 if reranker is not None:
                     self._close_runtime(reranker, strict=False)
+                reranker = None
+                registry = None
+
+        if reranker is not None:
+            try:
+                ensure_ready = getattr(reranker, "ensure_ready", None)
+                if callable(ensure_ready):
+                    ensure_ready()
+            except Exception as exc:
+                self._record_failure("reranker_preflight", exc)
+                self._close_runtime(reranker, strict=False)
                 reranker = None
                 registry = None
         return CandidateSearchRuntime(
@@ -626,6 +682,54 @@ class CandidateRuntimeProvider:
             reranker_candidates=self.settings.reranker_candidates,
             bm25_fallback_enabled=self.settings.bm25_fallback_enabled,
         )
+
+    def preflight(self) -> dict[str, object]:
+        """Load configured search models before the API accepts requests."""
+
+        with self.store.write_lock:
+            runtime = self._get_locked(self.store.snapshot())
+            enabled = self._reranker_factory is not None or (
+                self.settings.reranker_provider.casefold() != "none"
+            )
+            reranker = getattr(runtime, "reranker", None)
+            diagnostics: dict[str, object] = {
+                "reranker": {
+                    "enabled": enabled,
+                    "status": "disabled" if not enabled else "ready",
+                }
+            }
+            if enabled and reranker is None:
+                failure = next(
+                    (
+                        self._initialization_failures[name]
+                        for name in (
+                            "reranker_preflight",
+                            "reranker_factory",
+                            "reranker_registry",
+                        )
+                        if name in self._initialization_failures
+                    ),
+                    None,
+                )
+                diagnostics["reranker"] = {
+                    "enabled": True,
+                    "status": "unavailable",
+                    "failures": self.initialization_failures,
+                }
+                if self.settings.reranker_required:
+                    detail = (
+                        self._error_message(failure)
+                        if failure is not None
+                        else "reranker runtime was not created"
+                    )
+                    raise CandidateRuntimePreflightError(
+                        f"required reranker failed startup preflight: {detail}"
+                    ) from failure
+            elif enabled:
+                metrics = getattr(reranker, "resource_metrics", None)
+                if callable(metrics):
+                    diagnostics["reranker"]["resource_metrics"] = metrics()
+            return diagnostics
 
     def _get_locked(self, snapshot: WorkspaceSnapshot) -> object:
         if self._closed:
@@ -708,4 +812,8 @@ class CandidateRuntimeProvider:
             self._closed = True
 
 
-__all__ = ["CandidateRuntimeProvider", "WorkspaceIndexCoordinator"]
+__all__ = [
+    "CandidateRuntimePreflightError",
+    "CandidateRuntimeProvider",
+    "WorkspaceIndexCoordinator",
+]

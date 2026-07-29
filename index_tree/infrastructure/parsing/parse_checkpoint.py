@@ -166,7 +166,7 @@ class ParseCheckpoint:
 
         self._ensure_root()
         temporary = Path(
-            tempfile.mkdtemp(prefix=f".{self.source_hash}.tmp-", dir=self.root)
+            tempfile.mkdtemp(prefix=".tmp-", dir=self.root)
         )
         backup: Path | None = None
         try:
@@ -178,7 +178,10 @@ class ParseCheckpoint:
 
             if self.directory.exists() or _is_link_like(self.directory):
                 _require_plain_directory(self.directory, "checkpoint directory")
-                backup = self.root / f".{self.source_hash}.old-{uuid4().hex}"
+                # Keep transaction-only names short.  Including the 64-character
+                # source digest can push nested MinerU asset paths past the legacy
+                # Windows MAX_PATH boundary during backup cleanup.
+                backup = self.root / f".old-{uuid4().hex}"
                 os.replace(self.directory, backup)
             try:
                 os.replace(temporary, self.directory)
