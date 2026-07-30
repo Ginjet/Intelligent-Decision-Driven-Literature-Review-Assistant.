@@ -38,10 +38,12 @@ class AgentRunError(RuntimeError):
         *,
         state: AgentRunState,
         trace_path: Path | None,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         self.code = code
         self.state = state
         self.trace_path = trace_path
+        self.details = dict(details) if details is not None else {}
         super().__init__(message)
 
 
@@ -70,6 +72,15 @@ def _json_value(value: object) -> object:
     if callable(model_dump):
         return _json_value(model_dump())
     return repr(value)
+
+
+def _exception_detail(exc: BaseException) -> dict[str, str]:
+    """Keep the native exception identity while avoiding provider payloads."""
+
+    return {
+        "type": type(exc).__name__,
+        "message": str(exc) or type(exc).__name__,
+    }
 
 
 class AgentOrchestrator:
@@ -133,6 +144,8 @@ class AgentOrchestrator:
                 state,
                 code="agent_run_error",
                 message=str(exc) or type(exc).__name__,
+                details={"original_error": _exception_detail(exc)},
+                cause=exc,
             )
 
         self._last_result = result
@@ -144,20 +157,41 @@ class AgentOrchestrator:
         try:
             plan = QueryPlan.model_validate(self.model.plan_question(question))
         except (TypeError, ValueError) as exc:
+            original_error = _exception_detail(exc)
+            self._trace_model_error(
+                "query_plan",
+                original_error,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+                retrying=True,
+            )
             repair = getattr(self.model, "repair_plan", None)
             if not callable(repair):
                 self._fail_run(
                     state,
                     code="model_schema_error",
                     message=f"Query plan validation failed: {exc}",
+                    details={"original_error": original_error},
+                    cause=exc,
                 )
             try:
                 plan = QueryPlan.model_validate(repair(question, str(exc)))
             except (TypeError, ValueError) as repaired_exc:
+                repair_error = _exception_detail(repaired_exc)
+                self._trace_model_error(
+                    "query_plan",
+                    original_error,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                    repair_error=repair_error,
+                )
                 self._fail_run(
                     state,
                     code="model_schema_error",
                     message=f"Query plan repair failed: {repaired_exc}",
+                    details={
+                        "original_error": original_error,
+                        "repair_error": repair_error,
+                    },
+                    cause=repaired_exc,
                 )
         self._trace_model(
             "query_plan",
@@ -288,12 +322,21 @@ class AgentOrchestrator:
             )
             return turn
         except (TypeError, ValueError) as exc:
+            original_error = _exception_detail(exc)
+            self._trace_model_error(
+                "react",
+                original_error,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+                retrying=True,
+            )
             repair = getattr(self.model, "repair_turn", None)
             if not callable(repair):
                 self._fail_run(
                     state,
                     code="model_schema_error",
                     message=f"Model turn validation failed: {exc}",
+                    details={"original_error": original_error},
+                    cause=exc,
                 )
             try:
                 repaired = repair(str(exc), replay, specs)
@@ -305,10 +348,22 @@ class AgentOrchestrator:
                 )
                 return repaired
             except (TypeError, ValueError) as repaired_exc:
+                repair_error = _exception_detail(repaired_exc)
+                self._trace_model_error(
+                    "react",
+                    original_error,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                    repair_error=repair_error,
+                )
                 self._fail_run(
                     state,
                     code="model_schema_error",
                     message=f"Model turn repair failed: {repaired_exc}",
+                    details={
+                        "original_error": original_error,
+                        "repair_error": repair_error,
+                    },
+                    cause=repaired_exc,
                 )
 
     @staticmethod
@@ -410,12 +465,20 @@ class AgentOrchestrator:
             validate_answer(candidate, state.citations)
             return candidate
         except ValueError as exc:
+            original_error = _exception_detail(exc)
+            self._trace_model_error(
+                "final_answer",
+                original_error,
+                retrying=True,
+            )
             repair = getattr(self.model, "repair_answer", None)
             if not callable(repair):
                 self._fail_run(
                     state,
                     code="citation_validation_error",
                     message=f"Answer validation failed: {exc}",
+                    details={"original_error": original_error},
+                    cause=exc,
                 )
             try:
                 repaired_turn = repair(
@@ -429,10 +492,21 @@ class AgentOrchestrator:
                 validate_answer(repaired, state.citations)
                 return repaired
             except (TypeError, ValueError) as repaired_exc:
+                repair_error = _exception_detail(repaired_exc)
+                self._trace_model_error(
+                    "final_answer",
+                    original_error,
+                    repair_error=repair_error,
+                )
                 self._fail_run(
                     state,
                     code="citation_validation_error",
                     message=f"Answer repair failed: {repaired_exc}",
+                    details={
+                        "original_error": original_error,
+                        "repair_error": repair_error,
+                    },
+                    cause=repaired_exc,
                 )
 
     def _forced_finalize(
@@ -459,6 +533,8 @@ class AgentOrchestrator:
                 state,
                 code="model_schema_error",
                 message=f"Forced finalization failed: {exc}",
+                details={"original_error": _exception_detail(exc)},
+                cause=exc,
             )
         return self._complete_run(state, answer, stop_reason=stop_reason)
 
@@ -526,6 +602,25 @@ class AgentOrchestrator:
             }
         method(phase, elapsed_ms, summary)
 
+    def _trace_model_error(
+        self,
+        phase: str,
+        error: Mapping[str, object],
+        *,
+        elapsed_ms: float | None = None,
+        retrying: bool = False,
+        repair_error: Mapping[str, object] | None = None,
+    ) -> None:
+        method = getattr(self.trace, "model_error", None)
+        if callable(method):
+            method(
+                phase,
+                dict(error),
+                elapsed_ms=elapsed_ms,
+                retrying=retrying,
+                repair_error=(dict(repair_error) if repair_error is not None else None),
+            )
+
     def _complete_run(
         self,
         state: AgentRunState,
@@ -558,7 +653,12 @@ class AgentOrchestrator:
         *,
         code: str,
         message: str,
+        details: Mapping[str, object] | None = None,
+        cause: BaseException | None = None,
     ) -> Any:
+        error_payload: dict[str, object] = {"code": code, "message": message}
+        if details:
+            error_payload["details"] = dict(details)
         payload = {
             "status": "failed",
             "stop_reason": code,
@@ -568,7 +668,7 @@ class AgentOrchestrator:
                 state.query_plan.model_dump() if state.query_plan is not None else None
             ),
             "citations": state.citations.as_list(),
-            "error": {"code": code, "message": message},
+            "error": error_payload,
         }
         trace_path = self.trace.finish(payload)
         error = AgentRunError(
@@ -576,9 +676,12 @@ class AgentOrchestrator:
             message,
             state=state,
             trace_path=trace_path,
+            details=(dict(details) if details is not None else {}),
         )
         self._last_result = None
         self._last_error = error
+        if cause is not None:
+            raise error from cause
         raise error
 
     def last_run_summary(self) -> str:

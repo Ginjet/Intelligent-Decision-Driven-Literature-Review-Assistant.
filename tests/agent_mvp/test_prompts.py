@@ -1,0 +1,51 @@
+from examples.react_agent.prompts import (
+    FINALIZE_PROMPT,
+    QUERY_PLANNER_PROMPT,
+    REACT_PROMPT,
+)
+
+
+def test_react_prompt_enforces_sequential_single_tool_calls() -> None:
+    assert "exactly one tool call" in REACT_PROMPT
+    assert "never call tools in parallel" in REACT_PROMPT
+    assert "stop and wait" in REACT_PROMPT
+    assert "must contain no tool call" in REACT_PROMPT
+
+
+def test_react_prompt_separates_navigation_evidence_and_citations() -> None:
+    for term in (
+        "root_nodes",
+        "read_node_text",
+        "node_id",
+        "evidence_id",
+        "citation_id",
+        "doc_id",
+        "document_revision",
+        "insufficient_evidence",
+    ):
+        assert term in REACT_PROMPT
+
+    assert "never final evidence" in REACT_PROMPT.lower()
+    assert "Never invent, shorten, renumber, transform, or infer" in REACT_PROMPT
+
+
+def test_finalize_prompt_repeats_evidence_boundary_rules() -> None:
+    for term in (
+        "root_nodes",
+        "node_id",
+        "evidence_id",
+        "citation_id",
+        "doc_id",
+        "document_revision",
+        "insufficient_evidence",
+    ):
+        assert term in FINALIZE_PROMPT
+
+    assert "are not evidence" in FINALIZE_PROMPT
+    assert "no registered citations" in FINALIZE_PROMPT
+
+
+def test_query_planner_requires_evidence_after_navigation() -> None:
+    assert "evidence-reading stage" in QUERY_PLANNER_PROMPT
+    assert "multi-document questions" in QUERY_PLANNER_PROMPT
+    assert "never be treated as belonging to another document" in QUERY_PLANNER_PROMPT

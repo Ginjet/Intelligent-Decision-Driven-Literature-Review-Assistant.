@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+import pytest
+
 from examples.react_agent.config import RuntimeSettings
 from examples.react_agent.contracts import (
     AnswerBlock,
@@ -15,7 +17,7 @@ from examples.react_agent.contracts import (
     ToolObservation,
 )
 from examples.react_agent.model_client import ModelTurn
-from examples.react_agent.orchestrator import AgentOrchestrator
+from examples.react_agent.orchestrator import AgentOrchestrator, AgentRunError
 from examples.react_agent.state import AgentRunState, CandidatePool
 
 
@@ -296,6 +298,14 @@ def test_invalid_multi_call_is_repaired_once(trace_recorder):
     result = _orchestrator(model, tools, trace_recorder).run_question("question")
     assert model.repair_count == 1
     assert result.answer.status == "insufficient_evidence"
+    payload = json.loads(result.trace_path.read_text(encoding="utf-8"))
+    model_errors = [
+        event for event in payload["events"] if event["event"] == "model_error"
+    ]
+    assert model_errors[0]["phase"] == "react"
+    assert model_errors[0]["error"]["message"] == (
+        "Each ReAct turn must contain only one tool call"
+    )
 
 
 def test_invalid_query_plan_is_repaired_once(trace_recorder):
@@ -362,6 +372,49 @@ def test_invalid_citation_is_repaired_once(trace_recorder):
     result = _orchestrator(model, tools, trace_recorder).run_question("question")
     assert result.answer.answer_blocks[0].citation_ids == ["cite_001"]
     assert model.answer_repair_count == 1
+
+
+def test_failed_answer_repair_preserves_original_validation_error(trace_recorder):
+    invalid_repair = ModelTurn(
+        tool_calls=(),
+        final_answer=None,
+        output_items=(),
+        input_tokens=1,
+        output_tokens=1,
+    )
+    model = ScriptedModel(
+        [
+            _tool_turn(
+                "read_node_text",
+                "call_1",
+                node_refs=[_node_ref()],
+                decision_summary="read evidence",
+            ),
+            _answer("Unsupported.", ["cite_999"]),
+            invalid_repair,
+        ]
+    )
+    tools = ScriptedTools()
+
+    with pytest.raises(AgentRunError) as raised:
+        _orchestrator(model, tools, trace_recorder).run_question("question")
+
+    assert raised.value.code == "citation_validation_error"
+    assert raised.value.details == {
+        "original_error": {
+            "type": "ValueError",
+            "message": "Unknown citation_id: cite_999",
+        },
+        "repair_error": {
+            "type": "ValueError",
+            "message": "Finalization must return one answer and no tool calls",
+        },
+    }
+    payload = json.loads(raised.value.trace_path.read_text(encoding="utf-8"))
+    assert payload["result"]["error"]["details"] == raised.value.details
+    errors = [event for event in payload["events"] if event["event"] == "model_error"]
+    assert errors[-1]["error"] == raised.value.details["original_error"]
+    assert errors[-1]["repair_error"] == raised.value.details["repair_error"]
 
 
 def test_action_limit_forces_tool_free_finalize(trace_recorder):

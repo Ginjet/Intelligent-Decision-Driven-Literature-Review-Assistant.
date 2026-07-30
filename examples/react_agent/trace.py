@@ -110,6 +110,36 @@ class TraceRecorder:
             }
         )
 
+    def model_error(
+        self,
+        phase: str,
+        error: Mapping[str, object],
+        *,
+        elapsed_ms: float | None = None,
+        retrying: bool = False,
+        repair_error: Mapping[str, object] | None = None,
+    ) -> None:
+        """Record model validation failures without hiding the native cause."""
+
+        suffix = ""
+        if elapsed_ms is not None:
+            suffix = f", {elapsed_ms:.1f} ms"
+        self._write(f"[MODEL] {phase} error{suffix}")
+        self._write(f"       error: {_display(error)}")
+        if repair_error is not None:
+            self._write(f"       repair_error: {_display(repair_error)}")
+        event: dict[str, object] = {
+            "event": "model_error",
+            "phase": phase,
+            "error": dict(error),
+            "retrying": retrying,
+        }
+        if elapsed_ms is not None:
+            event["elapsed_ms"] = elapsed_ms
+        if repair_error is not None:
+            event["repair_error"] = dict(repair_error)
+        self._append(event)
+
     def tool_started(
         self,
         step: int,

@@ -85,6 +85,10 @@ Trace 默认写入配置项 `agent.trace.output_dir` 指定的目录，即
 reasoning 内容和图片 base64 始终会被脱敏。图片只会在内存中转换为 Chat Completions
 `image_url` 附件。
 
+模型结构化输出或答案校验失败时，trace 会追加 `model_error` 事件；失败结果的
+`error.details` 会分别保留 `original_error` 和 `repair_error`，包括异常类型与原生消息，
+便于区分首次校验失败和修复请求失败。
+
 最终答案只能引用当前运行中实际读取的证据：
 
 - Markdown 行范围；

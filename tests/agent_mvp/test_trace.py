@@ -42,3 +42,41 @@ def test_trace_never_serializes_image_base64(tmp_path: Path) -> None:
     )
     path = trace.finish({"status": "answered"})
     assert "aGVsbG8=" not in path.read_text(encoding="utf-8")
+
+
+def test_trace_records_native_model_error_and_repair_error(tmp_path: Path) -> None:
+    trace = TraceRecorder(output_dir=tmp_path, console_detail="summary")
+    trace.start_run("run_003")
+    trace.model_error(
+        "final_answer",
+        {"type": "ValueError", "message": "Unknown citation_id: cite_999"},
+        retrying=True,
+        repair_error={
+            "type": "ModelSchemaError",
+            "message": "FinalAnswer violates its JSON schema",
+        },
+    )
+    path = trace.finish(
+        {
+            "status": "failed",
+            "error": {
+                "code": "citation_validation_error",
+                "details": {
+                    "original_error": {
+                        "type": "ValueError",
+                        "message": "Unknown citation_id: cite_999",
+                    },
+                    "repair_error": {
+                        "type": "ModelSchemaError",
+                        "message": "FinalAnswer violates its JSON schema",
+                    },
+                },
+            },
+        }
+    )
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    event = payload["events"][0]
+    assert event["event"] == "model_error"
+    assert event["error"]["type"] == "ValueError"
+    assert event["repair_error"]["type"] == "ModelSchemaError"
