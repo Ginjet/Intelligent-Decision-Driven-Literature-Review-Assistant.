@@ -29,9 +29,10 @@ DEEPSEEK_API_KEY=...
 ```
 
 系统环境变量优先于 `.env`；未激活 Profile 的 Key 可以暂时为空。
-DeepSeek 模型名前的 `deepseek/` 是 LiteLLM 的供应商路由前缀，不会发送给
-DeepSeek；`wire_api = "responses"` 是 Agent 侧接口，LiteLLM 会将请求转换为
-DeepSeek 的 Chat Completions 调用。
+Agent 和 DeepSeek 都通过 OpenAI-compatible Chat Completions 调用。模型名直接
+使用供应商端点接受的标识（例如 `deepseek-v4-pro`），`base_url` 决定实际供应商；
+DeepSeek 的扩展思考通过 Profile 的 `thinking = "enabled"` 映射到
+`extra_body`，结构化结果仍由 Agent 本地 Pydantic 校验。
 DeepSeek 的模型名、端点和能力以
 [DeepSeek API 官方文档](https://api-docs.deepseek.com/zh-cn/)为准。
 
@@ -81,8 +82,8 @@ Agent 会在以下情况停止：生成通过引用校验的答案、明确判�
 Trace 默认写入配置项 `agent.trace.output_dir` 指定的目录，即
 `.local/agent-runs/<run_id>.json`。其中包含结构化查询计划、显式决策摘要、工具结果、HTTP
 状态、证据元数据、引用以及 token/耗时信息。API Key、Authorization header、加密
-reasoning 内容和图片 base64 始终会被脱敏。图片只会在内存中转换为 Responses
-`input_image` 附件。
+reasoning 内容和图片 base64 始终会被脱敏。图片只会在内存中转换为 Chat Completions
+`image_url` 附件。
 
 最终答案只能引用当前运行中实际读取的证据：
 
@@ -106,7 +107,7 @@ uv run --frozen pytest tests/agent_mvp -q `
 uv run --frozen ruff check examples/react_agent tests/agent_mvp
 ```
 
-真实模型 smoke test 需要本地有效的 `OPENAI_API_KEY`、正在运行的 PageIndex 后端和
-可用的 Responses API。手工验证时应覆盖 Markdown 行号引用、PDF 页码引用、视觉证据
+真实模型 smoke test 需要本地有效的 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`、正在运行的
+PageIndex 后端和可用的 Chat Completions API。手工验证时应覆盖 Markdown 行号引用、PDF 页码引用、视觉证据
 工具（`view_pages`/`view_assets`）、实时工具 Trace 和可复盘的脱敏 JSON。外部服务
 不可用时，以确定性自动化测试结果为准。

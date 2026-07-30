@@ -405,8 +405,11 @@ remains the calling Agent's responsibility.
 
 When the tree fits, the response has `requires_navigation: false` and includes
 `tree`. When it does not fit, it has `requires_navigation: true`, reports
-`estimated_tokens`, and omits `tree`; continue with roots and Node Guide. The
-backend never performs the Agent's tree-search strategy.
+`estimated_tokens`, omits `tree`, and includes `root_nodes`. Each root item has
+the `node_id`, title, summary, and `has_children` needed to choose a navigation
+path; document identity remains at the response top level. Construct a NodeRef
+from that identity and a selected root `node_id`, then continue with Node Guide.
+The backend never performs the Agent's tree-search strategy.
 
 ## Evidence reads
 

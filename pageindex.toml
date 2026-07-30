@@ -13,7 +13,7 @@ active_profile = "gpt"
 [agent.model.profiles.gpt]
 
 # 用途：指定 GPT Profile 调用的生成模型，负责 Agent 决策、工具调用和最终回答。
-# 可选值：任意非空 LiteLLM/OpenAI 模型名；gpt-5.5 表示当前默认 Agent 模型。 默认值：gpt-5.5。
+# 可选值：任意非空 OpenAI-compatible 模型标识；gpt-5.5 表示当前默认 Agent 模型。 默认值：gpt-5.5。
 model = "gpt-5.5"
 
 # 用途：指定 GPT Profile 发送模型请求的 API 根地址。
@@ -21,12 +21,16 @@ model = "gpt-5.5"
 base_url = "https://api.openai.com/v1"
 
 # 用途：指定 GPT Profile 与模型服务通信时使用的接口协议。
-# 可选值：仅 responses，表示使用 Responses API；Agent 当前不接受 chat_completions。 默认值：responses。
-wire_api = "responses"
+# 可选值：仅 chat_completions，表示使用 OpenAI-compatible Chat Completions API。 默认值：chat_completions。
+wire_api = "chat_completions"
 
 # 用途：控制 GPT Profile 在单次模型请求中投入的推理强度。
 # 可选值：low（低推理量）、medium（中等）、high（高）或 xhigh（最高）；须受所选模型支持。 默认值：xhigh。
 reasoning_effort = "xhigh"
+
+# 用途：为支持扩展思考参数的兼容服务设置 thinking 模式；标准 OpenAI Profile 留空。
+# 可选值：空字符串（不发送扩展 thinking 参数）、enabled（启用）或 disabled（显式关闭）。 默认值：空。
+thinking = ""
 
 # 用途：控制 GPT Profile 是否允许模型供应商保存请求或响应。
 # 可选值：true（允许模型服务保存请求）或 false（不允许保存）。 默认值：false。
@@ -56,16 +60,24 @@ vision = true
 # DeepSeek Agent 模型 Profile。
 [agent.model.profiles.deepseek]
 # 用途：指定 DeepSeek Profile 调用的生成模型，负责 Agent 决策、工具调用和最终回答。
-# 可选值：任意非空 LiteLLM 模型名；deepseek/ 前缀表示由 LiteLLM 路由到 DeepSeek。 默认值：deepseek/deepseek-v4-flash。
-model = "deepseek/deepseek-v4-flash"
+# 可选值：任意非空模型标识；此处使用 DeepSeek OpenAI-compatible Chat Completions 的模型名。 默认值：deepseek-v4-pro。
+model = "deepseek-v4-pro"
 
 # 用途：指定 DeepSeek Profile 发送模型请求的 API 根地址。
-# 可选值：任意非空 HTTP(S) API 根地址；该值表示直连 DeepSeek API。 默认值：https://api.deepseek.com。
+# 可选值：任意非空 HTTP(S) API 根地址；该值表示直连 DeepSeek OpenAI-compatible API。 默认值：https://api.deepseek.com。
 base_url = "https://api.deepseek.com"
 
-# 用途：指定 DeepSeek Profile 在 Agent 内部采用的模型接口协议。
-# 可选值：仅 responses，表示 Agent 使用 Responses 结构并由 LiteLLM 转换供应商协议。 默认值：responses。
-wire_api = "responses"
+# 用途：指定 DeepSeek Profile 使用 OpenAI-compatible Chat Completions 协议。
+# 可选值：仅 chat_completions，表示直接调用 `/chat/completions`。 默认值：chat_completions。
+wire_api = "chat_completions"
+
+# 用途：启用 DeepSeek 扩展思考模式，并由适配层发送为 extra_body.thinking。
+# 可选值：enabled（启用）、disabled（关闭）或空字符串（不发送扩展参数）。 默认值：enabled。
+thinking = "enabled"
+
+# 用途：控制 DeepSeek Profile 的推理强度，具体可用值由模型供应商决定。
+# 可选值：low、medium、high、xhigh 等供应商支持的推理强度。 默认值：high。
+reasoning_effort = "high"
 
 # 用途：控制 DeepSeek Profile 是否允许模型供应商保存请求或响应。
 # 可选值：true（允许模型服务保存请求）或 false（不允许保存）。 默认值：false。
@@ -103,7 +115,7 @@ timeout_seconds = 120
 [agent.runtime]
 # 用途：限制一次问答中 Agent 可执行的思考、检索和证据操作总次数，防止无限循环。
 # 可选值：大于 0 的整数；表示一次问答最多执行多少个 Agent 动作。 默认值：12。
-max_agent_actions = 12
+max_agent_actions = 24
 
 # 用途：限制 Agent 连续执行但没有新增证据的次数，达到阈值后触发收尾。
 # 可选值：大于 0 的整数；表示连续多少次无新增证据后强制收尾。 默认值：3。
@@ -130,7 +142,7 @@ output_dir = ".local/agent-runs"
 # PageIndex 生成目录树元数据时使用的 LLM 设置。
 [pageindex.enrichment]
 # 用途：指定 PageIndex 构建目录树、摘要和文档描述时调用的增强 LLM。
-# 可选值：空字符串（不启用依赖 LLM 的增强）或任意 LiteLLM 模型名（启用该模型）。 默认值：空（未配置）。
+# 可选值：空字符串（不启用依赖 LLM 的增强）或任意 OpenAI-compatible 模型标识（启用该模型）。 默认值：空（未配置）。
 model = ""
 
 # 用途：指定 PageIndex 增强 LLM 的 API 根地址，用于连接供应商或兼容服务。
@@ -138,8 +150,11 @@ model = ""
 base_url = ""
 
 # 用途：指定 PageIndex 增强 LLM 使用的请求协议。
-# 可选值：chat_completions（Chat Completions 协议）或 responses（Responses 协议）。 默认值：chat_completions。
+# 可选值：仅 chat_completions（OpenAI-compatible Chat Completions 协议）。 默认值：chat_completions。
 wire_api = "chat_completions"
+# 用途：为支持扩展思考参数的 OpenAI-compatible 增强服务设置 thinking 模式。
+# 可选值：空字符串（不发送扩展参数）、enabled（启用）或 disabled（显式关闭）。 默认值：空。
+thinking = ""
 # 用途：控制 PageIndex 增强 LLM 在目录和摘要生成时投入的推理强度。
 # 可选值：空字符串（服务端默认）或供应商支持的 low、medium、high、xhigh 等推理强度。 默认值：空（未配置）。
 reasoning_effort = ""

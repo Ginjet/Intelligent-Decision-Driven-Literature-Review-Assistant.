@@ -149,7 +149,8 @@ tokens, private model URLs containing credentials, or local cache paths.
 
 The enrichment overrides are `PAGEINDEX_LLM_MODEL`,
 `PAGEINDEX_LLM_BASE_URL`, `PAGEINDEX_LLM_WIRE_API`,
-`PAGEINDEX_LLM_REASONING_EFFORT`, `PAGEINDEX_LLM_STORE`, and
+`PAGEINDEX_LLM_REASONING_EFFORT`, `PAGEINDEX_LLM_THINKING`,
+`PAGEINDEX_LLM_STORE`, and
 `PAGEINDEX_LLM_API_KEY_ENV`. Agent model selection and transport use the
 separate `PAGEINDEX_AGENT_*` overrides documented item by item in
 `.env.example`.

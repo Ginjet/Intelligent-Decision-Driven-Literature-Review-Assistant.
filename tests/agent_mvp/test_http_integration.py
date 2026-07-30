@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from examples.react_agent.config import RuntimeSettings
 from examples.react_agent.contracts import FinalAnswer, QueryPlan, ToolCall
-from examples.react_agent.model_client import LiteLLMModelClient, ModelTurn
+from examples.react_agent.model_client import OpenAIChatModelClient, ModelTurn
 from examples.react_agent.orchestrator import AgentOrchestrator
 from examples.react_agent.pageindex_client import PageIndexClient, TransportResponse
 from examples.react_agent.tools import ToolExecutor
@@ -56,7 +56,7 @@ class TestClientJsonTransport:
 
 
 class ScriptedModel:
-    """Deterministic model that still uses the real Responses replay adapter."""
+    """Deterministic model that still uses the real replay adapter."""
 
     def __init__(self, plan: QueryPlan, turns: list[ModelTurn]) -> None:
         self.plan = plan
@@ -121,7 +121,7 @@ class ScriptedModel:
         replay: list[dict[str, object]],
         output_items: tuple[dict[str, object], ...],
     ) -> None:
-        LiteLLMModelClient.append_model_output(replay, output_items)
+        OpenAIChatModelClient.append_model_output(replay, output_items)
 
     @staticmethod
     def append_tool_result(
@@ -131,7 +131,7 @@ class ScriptedModel:
         payload: dict[str, object],
         images: list[dict[str, object]],
     ) -> None:
-        LiteLLMModelClient.append_tool_result(
+        OpenAIChatModelClient.append_tool_result(
             replay,
             call_id=call_id,
             payload=payload,

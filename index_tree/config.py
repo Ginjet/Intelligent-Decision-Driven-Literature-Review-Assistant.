@@ -114,6 +114,7 @@ def _flatten_pageindex_config(values: Mapping[str, Any]) -> dict[str, Any]:
             "base_url": "llm_base_url",
             "wire_api": "llm_wire_api",
             "reasoning_effort": "llm_reasoning_effort",
+            "thinking": "llm_thinking",
             "store": "llm_store",
             "api_key_env": "llm_api_key_env",
             "toc_check_page_num": "toc_check_page_num",
@@ -338,6 +339,7 @@ class BackendSettings:
     llm_base_url: str = ""
     llm_wire_api: str = "chat_completions"
     llm_reasoning_effort: str = ""
+    llm_thinking: str = ""
     llm_store: bool = False
     llm_api_key_env: str = "OPENAI_API_KEY"
     toc_check_page_num: int = 20
@@ -407,13 +409,15 @@ class BackendSettings:
             "llm_base_url",
             "llm_wire_api",
             "llm_reasoning_effort",
+            "llm_thinking",
             "llm_api_key_env",
         ):
             values[key] = _require_string(values, key)
-        if values["llm_wire_api"] not in {"chat_completions", "responses"}:
-            raise ValueError(
-                "llm_wire_api must be one of ['chat_completions', 'responses']"
-            )
+        if values["llm_wire_api"] != "chat_completions":
+            raise ValueError("llm_wire_api must be 'chat_completions'")
+        values["llm_thinking"] = values["llm_thinking"].casefold()
+        if values["llm_thinking"] not in {"", "enabled", "disabled"}:
+            raise ValueError("llm_thinking must be empty, 'enabled', or 'disabled'")
         _require_bool(values, "llm_store")
         values["mineru_tree_builder"] = _require_string(
             values, "mineru_tree_builder"
@@ -447,6 +451,7 @@ _BACKEND_ENV_KEYS = {
     "llm_base_url": ("PAGEINDEX_LLM_BASE_URL", "str"),
     "llm_wire_api": ("PAGEINDEX_LLM_WIRE_API", "str"),
     "llm_reasoning_effort": ("PAGEINDEX_LLM_REASONING_EFFORT", "str"),
+    "llm_thinking": ("PAGEINDEX_LLM_THINKING", "str"),
     "llm_store": ("PAGEINDEX_LLM_STORE", "bool"),
     "llm_api_key_env": ("PAGEINDEX_LLM_API_KEY_ENV", "str"),
     "pdf_parser": ("PAGEINDEX_PDF_PARSER", "str"),

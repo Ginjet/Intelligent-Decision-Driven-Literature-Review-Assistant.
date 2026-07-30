@@ -332,7 +332,7 @@ class AgentOrchestrator:
         replay: list[dict[str, object]],
         turn: ModelTurn,
     ) -> None:
-        # The model adapter owns Responses item normalization; the fallback is
+        # The model adapter owns replay-item normalization; the fallback is
         # useful for deterministic scripted models that only expose ModelTurn.
         append = getattr(self.model, "append_model_output", None)
         if callable(append):

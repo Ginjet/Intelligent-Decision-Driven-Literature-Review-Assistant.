@@ -666,18 +666,32 @@ class TreeNodeResponseSchema(_StrictResponseModel):
     nodes: list[TreeNodeResponseSchema] | None = None
 
 
+class RootNodeResponseSchema(_StrictResponseModel):
+    node_id: SafeNodeId
+    title: PublicText
+    summary: PublicText | Literal[""] = ""
+    visual_summary: PublicText | None = None
+    has_children: StrictBool
+
+
 class DocumentTreeResponseSchema(_StrictResponseModel):
     doc_id: ManagedDocId
     document_revision: RevisionHash
     requires_navigation: StrictBool
     estimated_tokens: NonNegativeInteger
     tree: list[TreeNodeResponseSchema] | None = None
+    root_nodes: list[RootNodeResponseSchema] | None = None
 
     @model_validator(mode="after")
     def validate_tree_presence(self) -> DocumentTreeResponseSchema:
         tree_supplied = "tree" in self.model_fields_set
         if self.requires_navigation and tree_supplied:
             raise ValueError("tree must be omitted when navigation is required")
+        root_nodes_supplied = "root_nodes" in self.model_fields_set
+        if self.requires_navigation and (not root_nodes_supplied or self.root_nodes is None):
+            raise ValueError("root_nodes is required when navigation is required")
+        if not self.requires_navigation and root_nodes_supplied:
+            raise ValueError("root_nodes is only returned when navigation is required")
         if not self.requires_navigation and (not tree_supplied or self.tree is None):
             raise ValueError("tree is required when navigation is not required")
         return self
@@ -696,6 +710,7 @@ __all__ = [
     "DocumentRefSchema",
     "DocumentTreeRequest",
     "DocumentTreeResponseSchema",
+    "RootNodeResponseSchema",
     "ErrorBodySchema",
     "ErrorResponseSchema",
     "ExtractedAssetRefSchema",

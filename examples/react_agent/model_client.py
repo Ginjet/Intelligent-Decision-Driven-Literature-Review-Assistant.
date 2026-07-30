@@ -1,4 +1,4 @@
-"""LiteLLM Responses adapter with strict output parsing and local replay."""
+"""OpenAI-compatible Chat Completions adapter with strict local replay."""
 
 from __future__ import annotations
 
@@ -16,19 +16,22 @@ from .prompts import FINALIZE_PROMPT, QUERY_PLANNER_PROMPT, REACT_PROMPT
 
 
 class ModelSchemaError(ValueError):
-    """Raised when a Responses result violates the local Agent contract."""
+    """Raised when a model result violates the local Agent contract."""
 
 
-class ResponsesTransport(Protocol):
+class ChatCompletionsTransport(Protocol):
     def create(self, **request: object) -> object:
         raise RuntimeError("Protocol method")
 
 
-class LiteLLMResponsesTransport:
-    def create(self, **request: object) -> object:
-        import litellm
+class OpenAIChatCompletionsTransport:
+    def __init__(self, settings: ModelSettings) -> None:
+        from openai import OpenAI
 
-        return litellm.responses(**request)
+        self.client = OpenAI(api_key=settings.api_key, base_url=settings.base_url)
+
+    def create(self, **request: object) -> object:
+        return self.client.chat.completions.create(**request)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +62,7 @@ def _normalized_json(value: object, *, strip_encrypted: bool = False) -> object:
         result: dict[str, object] = {}
         for key, item in value.items():
             if not isinstance(key, str):
-                raise ModelSchemaError("Responses objects require string keys")
+                raise ModelSchemaError("Model objects require string keys")
             if strip_encrypted and key.lower() in _ENCRYPTED_REASONING_KEYS:
                 continue
             result[key] = _normalized_json(item, strip_encrypted=strip_encrypted)
@@ -70,7 +73,7 @@ def _normalized_json(value: object, *, strip_encrypted: bool = False) -> object:
             for item in value
         ]
     raise ModelSchemaError(
-        f"Responses value is not JSON-compatible: {type(value).__name__}"
+        f"Model value is not JSON-compatible: {type(value).__name__}"
     )
 
 
@@ -86,7 +89,7 @@ def _object(value: object, context: str) -> dict[str, object]:
 def _safe_output_item(value: object) -> dict[str, object]:
     normalized = _normalized_json(value, strip_encrypted=True)
     if not isinstance(normalized, dict):
-        raise ModelSchemaError("Responses output items must be objects")
+        raise ModelSchemaError("Model output items must be objects")
     return normalized
 
 
@@ -113,20 +116,22 @@ def _token_count(value: object, field: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ModelSchemaError(f"Responses usage {field} must be a non-negative integer")
+        raise ModelSchemaError(f"Model usage {field} must be a non-negative integer")
     return value
 
 
-def _text_format(
+def _response_format(
     model: type[BaseModel], name: str, structured_output: str
 ) -> dict[str, object]:
     if structured_output == "json_object":
         return {"type": "json_object"}
     return {
         "type": "json_schema",
-        "name": name,
-        "schema": model.model_json_schema(),
-        "strict": True,
+        "json_schema": {
+            "name": name,
+            "schema": model.model_json_schema(),
+            "strict": True,
+        },
     }
 
 
@@ -137,19 +142,157 @@ def _input_text(text: str) -> dict[str, object]:
     }
 
 
-class LiteLLMModelClient:
+def _chat_tool_spec(value: object) -> dict[str, object]:
+    tool = _object(value, "tool specification")
+    if tool.get("type") != "function":
+        raise ModelSchemaError("Only function tools are supported")
+    function = {
+        key: tool[key]
+        for key in ("name", "description", "parameters", "strict")
+        if key in tool
+    }
+    return {"type": "function", "function": function}
+
+
+def _chat_content(value: object, *, context: str) -> object:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        raise ModelSchemaError(f"{context} content must be text or a list")
+    result: list[dict[str, object]] = []
+    for raw_part in value:
+        part = _object(raw_part, f"{context} content item")
+        part_type = part.get("type")
+        if part_type in {"input_text", "output_text"}:
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ModelSchemaError(f"{context} text must be a string")
+            result.append({"type": "text", "text": text})
+        elif part_type == "input_image":
+            image_url = part.get("image_url")
+            if not isinstance(image_url, str) or not image_url:
+                raise ModelSchemaError(f"{context} image_url must be a string")
+            result.append({"type": "image_url", "image_url": {"url": image_url}})
+        else:
+            raise ModelSchemaError(f"{context} contains an unsupported content type")
+    return result
+
+
+def _chat_messages(
+    input_items: Sequence[dict[str, object]], instructions: str
+) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = [
+        {"role": "system", "content": instructions}
+    ]
+    pending_calls: list[dict[str, object]] = []
+
+    def flush_calls() -> None:
+        if pending_calls:
+            messages.append(
+                {"role": "assistant", "content": None, "tool_calls": list(pending_calls)}
+            )
+            pending_calls.clear()
+
+    for raw_item in input_items:
+        item = _object(raw_item, "Agent replay item")
+        item_type = item.get("type")
+        if item_type == "function_call":
+            call_id = item.get("call_id")
+            name = item.get("name")
+            arguments = item.get("arguments")
+            if not all(isinstance(value, str) and value for value in (call_id, name)):
+                raise ModelSchemaError("Replay function calls require IDs and names")
+            if not isinstance(arguments, str):
+                arguments = json.dumps(
+                    _normalized_json(arguments),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            pending_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+            )
+            continue
+
+        flush_calls()
+        if item_type == "function_call_output":
+            call_id = item.get("call_id")
+            output = item.get("output")
+            if not isinstance(call_id, str) or not call_id:
+                raise ModelSchemaError("Tool replay requires a call_id")
+            if not isinstance(output, str):
+                raise ModelSchemaError("Tool replay output must be a string")
+            messages.append(
+                {"role": "tool", "tool_call_id": call_id, "content": output}
+            )
+            continue
+        if item_type == "message":
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": _chat_content(item.get("content"), context="Assistant"),
+                }
+            )
+            continue
+        role = item.get("role")
+        if role not in {"user", "assistant", "system"}:
+            raise ModelSchemaError("Replay messages require a supported role")
+        messages.append(
+            {
+                "role": role,
+                "content": _chat_content(item.get("content"), context=str(role)),
+            }
+        )
+    flush_calls()
+    return messages
+
+
+def _chat_output_items(message: Mapping[str, object]) -> tuple[dict[str, object], ...]:
+    output: list[dict[str, object]] = []
+    raw_calls = message.get("tool_calls")
+    if raw_calls is not None:
+        if not isinstance(raw_calls, list):
+            raise ModelSchemaError("Chat Completions tool_calls must be a list")
+        for raw_call in raw_calls:
+            call = _object(raw_call, "Chat Completions tool call")
+            function = _object(call.get("function"), "Chat Completions function")
+            output.append(
+                {
+                    "type": "function_call",
+                    "name": function.get("name"),
+                    "call_id": call.get("id"),
+                    "arguments": function.get("arguments"),
+                }
+            )
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        output.append(
+            {
+                "type": "message",
+                "content": [{"type": "output_text", "text": content}],
+            }
+        )
+    elif content is not None and content != "":
+        raise ModelSchemaError("Chat Completions message content must be text")
+    return tuple(_safe_output_item(item) for item in output)
+
+
+class OpenAIChatModelClient:
     def __init__(
         self,
         settings: ModelSettings,
         *,
-        transport: ResponsesTransport | None = None,
+        transport: ChatCompletionsTransport | None = None,
     ) -> None:
         if not isinstance(settings, ModelSettings):
             raise TypeError("settings must be ModelSettings")
-        if settings.wire_api != "responses":
-            raise ValueError("settings.wire_api must be 'responses'")
+        if settings.wire_api != "chat_completions":
+            raise ValueError("settings.wire_api must be 'chat_completions'")
         self.settings = settings
-        self.transport = transport or LiteLLMResponsesTransport()
+        self.transport = transport or OpenAIChatCompletionsTransport(settings)
 
     def _request(
         self,
@@ -177,46 +320,47 @@ class LiteLLMModelClient:
             )
         request: dict[str, object] = {
             "model": self.settings.model,
-            "base_url": self.settings.base_url,
-            "api_key": self.settings.api_key,
-            "store": self.settings.store,
-            "instructions": request_instructions,
-            "input": [_object(item, "Responses input item") for item in input_items],
-            "text": {
-                "format": _text_format(
-                    output_model,
-                    output_name,
-                    self.settings.structured_output,
-                )
-            },
+            "messages": _chat_messages(input_items, request_instructions),
+            "response_format": _response_format(
+                output_model,
+                output_name,
+                self.settings.structured_output,
+            ),
+            "stream": False,
         }
+        if self.settings.store:
+            request["store"] = True
         if self.settings.reasoning_effort is not None:
-            request["reasoning"] = {"effort": self.settings.reasoning_effort}
+            request["reasoning_effort"] = self.settings.reasoning_effort
+        if self.settings.thinking is not None:
+            request["extra_body"] = {"thinking": {"type": self.settings.thinking}}
         if tools is not None:
             if tools and not self.settings.tool_calling:
                 raise ModelSchemaError(
                     "Model configuration does not allow function tools"
                 )
-            request["tools"] = [_object(tool, "tool specification") for tool in tools]
+            request["tools"] = [_chat_tool_spec(tool) for tool in tools]
             request["parallel_tool_calls"] = False
 
         raw = self.transport.create(**request)
-        response = _object(raw, "Responses result")
-        if response.get("status") != "completed":
-            raise ModelSchemaError("Responses result did not complete")
-        output = response.get("output")
-        if not isinstance(output, list):
-            raise ModelSchemaError("Responses result requires an output list")
-        output_items = tuple(_safe_output_item(item) for item in output)
+        response = _object(raw, "Chat Completions result")
+        choices = response.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1:
+            raise ModelSchemaError("Chat Completions result requires one choice")
+        choice = _object(choices[0], "Chat Completions choice")
+        message = _object(choice.get("message"), "Chat Completions message")
+        output_items = _chat_output_items(message)
+        if not output_items:
+            raise ModelSchemaError("Chat Completions result contains no usable output")
         usage_value = response.get("usage")
         if usage_value is None:
             usage: dict[str, object] = {}
         else:
-            usage = _object(usage_value, "Responses usage")
+            usage = _object(usage_value, "Chat Completions usage")
         return (
             output_items,
-            _token_count(usage.get("input_tokens"), "input_tokens"),
-            _token_count(usage.get("output_tokens"), "output_tokens"),
+            _token_count(usage.get("prompt_tokens"), "prompt_tokens"),
+            _token_count(usage.get("completion_tokens"), "completion_tokens"),
         )
 
     @staticmethod
@@ -229,18 +373,18 @@ class LiteLLMModelClient:
                 continue
             content = item.get("content")
             if not isinstance(content, list):
-                raise ModelSchemaError("Responses message content must be a list")
+                raise ModelSchemaError("Model message content must be a list")
             for part in content:
-                value = _object(part, "Responses message content item")
+                value = _object(part, "Model message content item")
                 if value.get("type") != "output_text":
                     continue
                 text = value.get("text")
-                # Some Chat Completions bridges emit a placeholder output_text
+                # Some compatible services emit a placeholder output_text
                 # with null text alongside a valid function call.
                 if text is None:
                     continue
                 if not isinstance(text, str):
-                    raise ModelSchemaError("Responses output_text must be non-empty")
+                    raise ModelSchemaError("Model output_text must be non-empty")
                 if not text.strip():
                     continue
                 texts.append(text)
@@ -577,9 +721,9 @@ def _contains_key(value: object, target: str) -> bool:
 
 
 __all__ = [
-    "LiteLLMModelClient",
-    "LiteLLMResponsesTransport",
+    "ChatCompletionsTransport",
     "ModelSchemaError",
     "ModelTurn",
-    "ResponsesTransport",
+    "OpenAIChatCompletionsTransport",
+    "OpenAIChatModelClient",
 ]

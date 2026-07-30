@@ -1,4 +1,4 @@
-"""LiteLLM transport, retry, token, and response parsing helpers."""
+"""OpenAI-compatible Chat Completions, retry, token, and parsing helpers."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import litellm
+from openai import AsyncOpenAI, OpenAI
 
 from ..config import load_project_environment, load_settings
 from ..domain.tree import structure_to_list
@@ -32,39 +33,58 @@ def _llm_runtime_profile() -> dict[str, object]:
             "",
         )
     return {
-        "wire_api": settings.llm_wire_api,
         "base_url": settings.llm_base_url or None,
         "reasoning_effort": settings.llm_reasoning_effort or None,
+        "thinking": settings.llm_thinking or None,
         "store": settings.llm_store,
         "api_key": api_key or None,
     }
 
 
-def _responses_kwargs(
+def _chat_completion_kwargs(
     model: str | None,
     messages: Sequence[Mapping[str, object]],
     profile: Mapping[str, object],
     max_output_tokens: int | None = None,
 ) -> dict[str, object]:
-    kwargs: dict[str, object] = {"model": model, "input": list(messages)}
-    if profile["base_url"]:
-        kwargs["base_url"] = profile["base_url"]
+    kwargs: dict[str, object] = {"model": model, "messages": list(messages)}
     if profile["reasoning_effort"]:
-        kwargs["reasoning"] = {"effort": profile["reasoning_effort"]}
-    kwargs["store"] = profile["store"]
-    if profile["api_key"]:
-        kwargs["api_key"] = profile["api_key"]
+        kwargs["reasoning_effort"] = profile["reasoning_effort"]
+    if profile["thinking"]:
+        kwargs["extra_body"] = {"thinking": {"type": profile["thinking"]}}
+    if profile["store"]:
+        kwargs["store"] = True
     if max_output_tokens is not None:
-        kwargs["max_output_tokens"] = max_output_tokens
+        kwargs["max_tokens"] = max_output_tokens
     return kwargs
 
 
-def _responses_finish_reason(response: object) -> str:
-    return (
+def _openai_client(profile: Mapping[str, object]) -> OpenAI:
+    api_key = profile.get("api_key")
+    base_url = profile.get("base_url")
+    return OpenAI(
+        api_key=api_key if isinstance(api_key, str) and api_key else "not-required",
+        base_url=base_url if isinstance(base_url, str) and base_url else None,
+    )
+
+
+def _chat_completion_content(response: object) -> tuple[str, str]:
+    choices = getattr(response, "choices", None)
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("Chat Completions response has no choices")
+    choice = choices[0]
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None)
+    if content is None:
+        content = ""
+    if not isinstance(content, str):
+        raise ValueError("Chat Completions response content must be text")
+    finish_reason = (
         "max_output_reached"
-        if getattr(response, "status", None) == "incomplete"
+        if getattr(choice, "finish_reason", None) == "length"
         else "finished"
     )
+    return content, finish_reason
 
 
 def count_tokens(text: str | None, model: str | None = None) -> int:
@@ -96,35 +116,16 @@ def llm_completion(
     profile = _llm_runtime_profile()
     for attempt in range(10):
         try:
-            if profile["wire_api"] == "responses":
-                response = litellm.responses(
-                    **_responses_kwargs(
+            with _openai_client(profile) as client:
+                response = client.chat.completions.create(
+                    **_chat_completion_kwargs(
                         model,
                         messages,
                         profile,
                         max_output_tokens=max_output_tokens,
                     )
                 )
-                content = response.output_text
-                finish_reason = _responses_finish_reason(response)
-            else:
-                completion_kwargs: dict[str, object] = {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": 0,
-                }
-                for key in ("base_url", "api_key", "reasoning_effort", "store"):
-                    if profile[key] is not None:
-                        completion_kwargs[key] = profile[key]
-                if max_output_tokens is not None:
-                    completion_kwargs["max_tokens"] = max_output_tokens
-                response = litellm.completion(**completion_kwargs)
-                content = response.choices[0].message.content
-                finish_reason = (
-                    "max_output_reached"
-                    if response.choices[0].finish_reason == "length"
-                    else "finished"
-                )
+            content, finish_reason = _chat_completion_content(response)
             return (content, finish_reason) if return_finish_reason else content
         except Exception as exc:
             logging.error("Error: %s", exc)
@@ -141,21 +142,21 @@ async def llm_acompletion(model: str | None, prompt: str) -> str:
     profile = _llm_runtime_profile()
     for attempt in range(10):
         try:
-            if profile["wire_api"] == "responses":
-                response = await litellm.aresponses(
-                    **_responses_kwargs(model, messages, profile)
+            api_key = profile.get("api_key")
+            base_url = profile.get("base_url")
+            async with AsyncOpenAI(
+                api_key=(
+                    api_key
+                    if isinstance(api_key, str) and api_key
+                    else "not-required"
+                ),
+                base_url=base_url if isinstance(base_url, str) and base_url else None,
+            ) as client:
+                response = await client.chat.completions.create(
+                    **_chat_completion_kwargs(model, messages, profile)
                 )
-                return response.output_text
-            completion_kwargs: dict[str, object] = {
-                "model": model,
-                "messages": messages,
-                "temperature": 0,
-            }
-            for key in ("base_url", "api_key", "reasoning_effort", "store"):
-                if profile[key] is not None:
-                    completion_kwargs[key] = profile[key]
-            response = await litellm.acompletion(**completion_kwargs)
-            return response.choices[0].message.content
+            content, _finish_reason = _chat_completion_content(response)
+            return content
         except Exception as exc:
             logging.error("Error: %s", exc)
             if attempt < 9:

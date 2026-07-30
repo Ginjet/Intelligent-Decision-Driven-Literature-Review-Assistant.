@@ -600,6 +600,14 @@ class _SnapshotCatalog:
         if estimate > token_budget:
             result.pop("tree", None)
             result["requires_navigation"] = True
+            result["root_nodes"] = [
+                {
+                    key: value
+                    for key, value in node.items()
+                    if key in {"node_id", "title", "summary", "visual_summary", "has_children"}
+                }
+                for node in tree
+            ]
         return result
 
 
@@ -851,6 +859,8 @@ class CatalogService:
         }
         if "tree" in result:
             projected["tree"] = _project_tree(result["tree"])
+        if "root_nodes" in result:
+            projected["root_nodes"] = [dict(node) for node in result["root_nodes"]]
         return projected
 
 

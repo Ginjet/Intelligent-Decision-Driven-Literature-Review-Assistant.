@@ -7,12 +7,12 @@ import pytest
 from examples.react_agent.config import ModelSettings
 from examples.react_agent.contracts import QueryPlan, ToolObservation
 from examples.react_agent.model_client import (
-    LiteLLMModelClient,
+    OpenAIChatModelClient,
     ModelSchemaError,
 )
 
 
-class FakeResponsesTransport:
+class FakeChatCompletionsTransport:
     def __init__(self) -> None:
         self.responses: list[dict[str, object]] = []
         self.requests: list[dict[str, object]] = []
@@ -28,11 +28,37 @@ class FakeResponsesTransport:
         )
 
     def queue_output(self, output: list[dict[str, object]]) -> None:
+        tool_calls = []
+        content = None
+        for item in output:
+            if item.get("type") == "function_call":
+                tool_calls.append(
+                    {
+                        "id": item.get("call_id"),
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name"),
+                            "arguments": item.get("arguments"),
+                        },
+                    }
+                )
+            elif item.get("type") == "message":
+                parts = item.get("content")
+                if isinstance(parts, list) and parts:
+                    content = parts[0].get("text")
         self.responses.append(
             {
-                "status": "completed",
-                "output": output,
-                "usage": {"input_tokens": 10, "output_tokens": 5},
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls" if tool_calls else "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": content,
+                            "tool_calls": tool_calls or None,
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
             }
         )
 
@@ -44,8 +70,8 @@ class FakeResponsesTransport:
 
 
 @pytest.fixture
-def transport() -> FakeResponsesTransport:
-    return FakeResponsesTransport()
+def transport() -> FakeChatCompletionsTransport:
+    return FakeChatCompletionsTransport()
 
 
 @pytest.fixture
@@ -53,7 +79,7 @@ def settings() -> ModelSettings:
     return ModelSettings(
         model="gpt-test",
         base_url="https://proxy.example/v1",
-        wire_api="responses",
+        wire_api="chat_completions",
         reasoning_effort="xhigh",
         store=False,
         api_key="secret",
@@ -63,7 +89,7 @@ def settings() -> ModelSettings:
 
 
 def test_plan_question_parses_strict_query_plan(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_text(
@@ -71,62 +97,63 @@ def test_plan_question_parses_strict_query_plan(
         '"preserved_terms":["rollback"],"subqueries":[],'
         '"lexical_sensitive":false,"visual_intent":false}'
     )
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
 
     plan = client.plan_question("How do I roll back?")
 
     assert plan.standalone_query == "rollback procedure"
     request = transport.requests[0]
-    assert request["store"] is False
-    assert request["reasoning"] == {"effort": "xhigh"}
-    assert request["text"]["format"]["type"] == "json_schema"
-    assert "previous_response_id" not in request
+    assert "store" not in request
+    assert request["reasoning_effort"] == "xhigh"
+    assert request["response_format"]["type"] == "json_schema"
+    assert request["messages"][0]["role"] == "system"
 
 
 def test_reasoning_is_omitted_when_effort_is_none(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_text(
         '{"standalone_query":"question","required_aspects":["answer"]}'
     )
-    client = LiteLLMModelClient(
+    client = OpenAIChatModelClient(
         replace(settings, reasoning_effort=None), transport=transport
     )
 
     client.plan_question("question")
 
-    assert "reasoning" not in transport.requests[0]
+    assert "reasoning_effort" not in transport.requests[0]
 
 
 def test_json_object_output_mode_avoids_schema_format(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_text(
         '{"standalone_query":"question","required_aspects":["answer"]}'
     )
-    client = LiteLLMModelClient(
+    client = OpenAIChatModelClient(
         replace(settings, structured_output="json_object"),
         transport=transport,
     )
 
     client.plan_question("question")
 
-    assert transport.requests[0]["text"] == {"format": {"type": "json_object"}}
-    assert "JSON Schema" in transport.requests[0]["instructions"]
-    assert "required_aspects" in transport.requests[0]["instructions"]
+    request = transport.requests[0]
+    assert request["response_format"] == {"type": "json_object"}
+    assert "JSON Schema" in request["messages"][0]["content"]
+    assert "required_aspects" in request["messages"][0]["content"]
 
 
 def test_json_object_output_mode_accepts_named_query_plan_wrapper(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_text(
         '{"query_plan":{"standalone_query":"question",'
         '"required_aspects":["answer"]}}'
     )
-    client = LiteLLMModelClient(
+    client = OpenAIChatModelClient(
         replace(settings, structured_output="json_object"),
         transport=transport,
     )
@@ -137,7 +164,7 @@ def test_json_object_output_mode_accepts_named_query_plan_wrapper(
 
 
 def test_decide_parses_one_function_call(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_output(
@@ -152,7 +179,7 @@ def test_decide_parses_one_function_call(
             }
         ]
     )
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
 
     turn = client.decide(
         [],
@@ -169,10 +196,19 @@ def test_decide_parses_one_function_call(
     assert turn.tool_calls[0].call_id == "call_1"
     assert turn.final_answer is None
     assert turn.input_tokens == 10
+    assert transport.requests[0]["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_node_text",
+                "parameters": {"type": "object"},
+            },
+        }
+    ]
 
 
 def test_decide_ignores_null_output_text_from_chat_bridge(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_output(
@@ -189,7 +225,7 @@ def test_decide_ignores_null_output_text_from_chat_bridge(
             },
         ]
     )
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
 
     turn = client.decide([], [])
 
@@ -198,7 +234,7 @@ def test_decide_ignores_null_output_text_from_chat_bridge(
 
 
 def test_decide_ignores_empty_output_text_from_chat_bridge(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_output(
@@ -215,7 +251,7 @@ def test_decide_ignores_empty_output_text_from_chat_bridge(
             },
         ]
     )
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
 
     turn = client.decide([], [])
 
@@ -225,11 +261,11 @@ def test_decide_ignores_empty_output_text_from_chat_bridge(
 
 @pytest.mark.parametrize("placeholder_text", [None, "", "   "])
 def test_append_model_output_drops_empty_chat_bridge_message(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
     placeholder_text: str | None,
 ) -> None:
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
     replay: list[dict[str, object]] = []
 
     client.append_model_output(
@@ -263,7 +299,7 @@ def test_append_model_output_drops_empty_chat_bridge_message(
 
 
 def test_decide_parses_strict_final_answer(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_text(
@@ -271,7 +307,7 @@ def test_decide_parses_strict_final_answer(
         '"limitations":["No direct evidence."],"covered_aspects":[],'
         '"missing_aspects":["answer"],"unresolved_conflicts":[]}'
     )
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
 
     turn = client.decide([], [])
 
@@ -281,7 +317,7 @@ def test_decide_parses_strict_final_answer(
 
 
 def test_decide_rejects_function_call_mixed_with_final_text(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
     transport.queue_output(
@@ -303,17 +339,17 @@ def test_decide_rejects_function_call_mixed_with_final_text(
             },
         ]
     )
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
 
     with pytest.raises(ModelSchemaError, match="both function calls"):
         client.decide([], [])
 
 
 def test_append_tool_result_preserves_call_id_and_adds_image(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
     replay: list[dict[str, object]] = []
 
     client.append_tool_result(
@@ -340,10 +376,10 @@ def test_append_tool_result_preserves_call_id_and_adds_image(
 
 
 def test_initial_replay_contains_plan_and_bootstrap_without_image_bytes(
-    transport: FakeResponsesTransport,
+    transport: FakeChatCompletionsTransport,
     settings: ModelSettings,
 ) -> None:
-    client = LiteLLMModelClient(settings, transport=transport)
+    client = OpenAIChatModelClient(settings, transport=transport)
     plan = QueryPlan(standalone_query="question", required_aspects=["answer"])
     bootstrap = ToolObservation(
         payload={"pool_id": "pool_001", "candidates": []},

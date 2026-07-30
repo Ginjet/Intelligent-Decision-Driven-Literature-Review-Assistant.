@@ -18,6 +18,7 @@ dependencies = [
     "litellm==1.84.0",
     "mineru[pipeline]==3.4.2",
     "numpy>=2.0,<3",
+    "openai==2.46.0",
     "pymupdf==1.26.4",
     "PyPDF2==3.0.1",
     "pypdfium2==5.10.1",

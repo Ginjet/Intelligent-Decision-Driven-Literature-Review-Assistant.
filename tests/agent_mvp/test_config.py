@@ -22,7 +22,7 @@ def test_load_agent_config_reads_toml_and_api_key(tmp_path: Path, monkeypatch) -
 [model]
 model = "gpt-5.5"
 base_url = "https://proxy.example/v1"
-wire_api = "responses"
+wire_api = "chat_completions"
 reasoning_effort = "xhigh"
 store = false
 api_key_env = "TEST_AGENT_KEY"
@@ -62,7 +62,7 @@ def test_load_agent_config_rejects_missing_api_key(tmp_path: Path) -> None:
     path = tmp_path / "agent.toml"
     path.write_text(
         "[model]\nmodel='m'\nbase_url='https://example/v1'\n"
-        "wire_api='responses'\napi_key_env='MISSING_AGENT_KEY'\n",
+        "wire_api='chat_completions'\napi_key_env='MISSING_AGENT_KEY'\n",
         encoding="utf-8",
     )
 
@@ -74,7 +74,7 @@ def test_load_agent_config_reads_adjacent_dotenv(tmp_path: Path, monkeypatch) ->
     path = tmp_path / "agent.toml"
     path.write_text(
         "[model]\nmodel='m'\nbase_url='https://example/v1'\n"
-        "wire_api='responses'\napi_key_env='DOTENV_AGENT_KEY'\n",
+        "wire_api='chat_completions'\napi_key_env='DOTENV_AGENT_KEY'\n",
         encoding="utf-8",
     )
     (tmp_path / ".env").write_text(
@@ -94,7 +94,7 @@ def test_process_environment_overrides_adjacent_dotenv(
     path = tmp_path / "agent.toml"
     path.write_text(
         "[model]\nmodel='m'\nbase_url='https://example/v1'\n"
-        "wire_api='responses'\napi_key_env='DOTENV_AGENT_KEY'\n",
+        "wire_api='chat_completions'\napi_key_env='DOTENV_AGENT_KEY'\n",
         encoding="utf-8",
     )
     (tmp_path / ".env").write_text(
@@ -118,13 +118,15 @@ active_profile = "deepseek"
 [model.profiles.gpt]
 model = "gpt-5.5"
 base_url = "https://api.openai.com/v1"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "GPT_KEY"
 
 [model.profiles.deepseek]
-model = "deepseek/deepseek-v4-flash"
+model = "deepseek-v4-pro"
 base_url = "https://api.deepseek.com"
-wire_api = "responses"
+wire_api = "chat_completions"
+thinking = "enabled"
+reasoning_effort = "high"
 api_key_env = "DEEPSEEK_KEY"
 
 [pageindex]
@@ -135,7 +137,7 @@ base_url = "http://127.0.0.1:8000"
 
     config = load_agent_config(path, environ={"DEEPSEEK_KEY": "deepseek-secret"})
 
-    assert config.model.model == "deepseek/deepseek-v4-flash"
+    assert config.model.model == "deepseek-v4-pro"
     assert config.model.base_url == "https://api.deepseek.com"
     assert config.trace.output_dir == Path(".local/agent-runs")
     assert config.model.api_key == "deepseek-secret"
@@ -155,7 +157,7 @@ model = "gpt-5.5"
 [model.profiles.gpt]
 model = "gpt-5.5"
 base_url = "https://api.openai.com/v1"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "GPT_KEY"
 """.strip(),
         encoding="utf-8",
@@ -175,7 +177,7 @@ active_profile = "missing"
 [model.profiles.gpt]
 model = "gpt-5.5"
 base_url = "https://api.openai.com/v1"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "GPT_KEY"
 """.strip(),
         encoding="utf-8",
@@ -201,7 +203,7 @@ vision = true
 [model.profiles.deepseek]
 model = "deepseek/deepseek-v4-flash"
 base_url = "https://api.deepseek.com"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "DEEPSEEK_KEY"
 
 [model.profiles.deepseek.capabilities]
@@ -229,7 +231,7 @@ active_profile = "deepseek"
 [model.profiles.deepseek]
 model = "deepseek/deepseek-v4-flash"
 base_url = "https://api.deepseek.com"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "DEEPSEEK_KEY"
 structured_output = "json_object"
 """.strip(),
@@ -239,6 +241,7 @@ structured_output = "json_object"
     config = load_agent_config(path, environ={"DEEPSEEK_KEY": "secret"})
 
     assert config.model.structured_output == "json_object"
+    assert config.model.thinking is None
 
 
 def test_load_agent_config_reads_unified_project_toml(tmp_path: Path) -> None:
@@ -253,7 +256,7 @@ active_profile = "gpt"
 [agent.model.profiles.gpt]
 model = "gpt-5.5"
 base_url = "https://api.openai.com/v1"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "OPENAI_API_KEY"
 
 [agent.pageindex]
@@ -283,13 +286,13 @@ active_profile = "gpt"
 [agent.model.profiles.gpt]
 model = "gpt-5.5"
 base_url = "https://api.openai.com/v1"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "OPENAI_API_KEY"
 
 [agent.model.profiles.deepseek]
 model = "deepseek/deepseek-v4-flash"
 base_url = "https://api.deepseek.com"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "DEEPSEEK_API_KEY"
 """.strip(),
         encoding="utf-8",
@@ -321,7 +324,7 @@ def test_agent_default_config_path_can_come_from_shared_dotenv(
 [agent.model]
 model = "m"
 base_url = "https://example.test/v1"
-wire_api = "responses"
+wire_api = "chat_completions"
 api_key_env = "TEST_KEY"
 """.strip(),
         encoding="utf-8",

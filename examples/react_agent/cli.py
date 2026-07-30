@@ -11,7 +11,7 @@ from uuid import uuid4
 from .citations import render_answer
 from .config import AgentConfig, ConfigError, load_agent_config
 from .contracts import DocumentRef
-from .model_client import LiteLLMModelClient
+from .model_client import OpenAIChatModelClient
 from .orchestrator import AgentOrchestrator, AgentRunError
 from .pageindex_client import PageIndexClient, UrllibJsonTransport
 from .tools import ToolExecutor
@@ -109,7 +109,7 @@ def _build_orchestrator(config: AgentConfig) -> tuple[AgentOrchestrator, TraceRe
         candidate_batch_size=config.runtime.candidate_batch_size,
         vision_enabled=config.model.vision,
     )
-    model = LiteLLMModelClient(config.model)
+    model = OpenAIChatModelClient(config.model)
     orchestrator = AgentOrchestrator(model, tools, trace, config.runtime)
     return orchestrator, trace
 

@@ -27,6 +27,7 @@ class ModelSettings:
     tool_calling: bool
     vision: bool
     structured_output: str = "json_schema"
+    thinking: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,7 @@ _MODEL_FIELDS = {
     "api_key_env",
     "capabilities",
     "structured_output",
+    "thinking",
 }
 
 
@@ -240,6 +242,7 @@ def load_agent_config(
         "PAGEINDEX_AGENT_REASONING_EFFORT": "reasoning_effort",
         "PAGEINDEX_AGENT_API_KEY_ENV": "api_key_env",
         "PAGEINDEX_AGENT_STRUCTURED_OUTPUT": "structured_output",
+        "PAGEINDEX_AGENT_THINKING": "thinking",
     }
     for env_name, field in string_overrides.items():
         value = env.get(env_name, "").strip()
@@ -285,9 +288,11 @@ def load_agent_config(
     if not api_key:
         raise ConfigError(f"Missing API key environment variable: {key_name}")
 
-    wire_api = _non_empty_string(model.get("wire_api", "responses"), "model.wire_api")
-    if wire_api != "responses":
-        raise ConfigError("model.wire_api must be 'responses'")
+    wire_api = _non_empty_string(
+        model.get("wire_api", "chat_completions"), "model.wire_api"
+    )
+    if wire_api != "chat_completions":
+        raise ConfigError("model.wire_api must be 'chat_completions'")
     structured_output = _non_empty_string(
         model.get("structured_output", "json_schema"),
         "model.structured_output",
@@ -296,6 +301,13 @@ def load_agent_config(
         raise ConfigError(
             "model.structured_output must be 'json_schema' or 'json_object'"
         )
+    thinking_value = model.get("thinking")
+    if thinking_value in {None, ""}:
+        thinking = None
+    else:
+        thinking = _non_empty_string(thinking_value, "model.thinking").casefold()
+        if thinking not in {"enabled", "disabled"}:
+            raise ConfigError("model.thinking must be 'enabled', 'disabled', or empty")
     detail = _non_empty_string(
         trace.get("console_detail", "summary"), "trace.console_detail"
     )
@@ -336,6 +348,7 @@ def load_agent_config(
                 capabilities.get("vision", False), "model.capabilities.vision"
             ),
             structured_output=structured_output,
+            thinking=thinking,
         ),
         pageindex=PageIndexSettings(
             base_url=pageindex_base_url,

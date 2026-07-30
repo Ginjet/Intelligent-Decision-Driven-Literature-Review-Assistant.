@@ -250,6 +250,55 @@ def test_document_tree_and_document_listing_register_returned_refs():
     assert {key[2] for key in state.refs.nodes} == {"root", "child"}
 
 
+def test_document_tree_registers_root_nodes_when_navigation_is_required():
+    executor, client = make_executor()
+    state = make_state()
+    document_ref = DocumentRef(doc_id="doc-a", document_revision=REVISION)
+    state.refs.add_document(document_ref)
+
+    def oversized_tree(_document_ref, _token_budget, *, step):
+        client.called_paths.append("/agent/tree")
+        return {
+            **document_ref.model_dump(),
+            "requires_navigation": True,
+            "estimated_tokens": 11750,
+            "root_nodes": [
+                {
+                    "node_id": "root-a",
+                    "title": "Abstract",
+                    "summary": "paper summary",
+                    "has_children": False,
+                },
+                {
+                    "node_id": "root-b",
+                    "title": "Method",
+                    "summary": "method summary",
+                    "has_children": True,
+                },
+            ],
+        }
+
+    client.document_tree = oversized_tree
+
+    observation = executor.get_document_tree(
+        state,
+        document_ref=document_ref.model_dump(),
+        token_budget=500,
+        decision_summary="navigate oversized tree",
+        step=5,
+    )
+
+    assert observation.payload["requires_navigation"] is True
+    assert [item["node_id"] for item in observation.payload["root_nodes"]] == [
+        "root-a",
+        "root-b",
+    ]
+    assert {(key[0], key[1], key[2]) for key in state.refs.nodes} == {
+        ("doc-a", REVISION, "root-a"),
+        ("doc-a", REVISION, "root-b"),
+    }
+
+
 def test_visual_tools_are_removed_from_schema_when_disabled():
     executor, _client = make_executor()
     executor.vision_enabled = False

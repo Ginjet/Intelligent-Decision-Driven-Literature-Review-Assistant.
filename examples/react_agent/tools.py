@@ -587,6 +587,30 @@ class ToolExecutor:
                         new_count += 1
                     state.refs.add_node(node_ref)
                     state.observed_nodes[key] = dict(raw)
+            root_nodes = result.get("root_nodes")
+            if root_nodes is not None:
+                if not isinstance(root_nodes, list):
+                    raise ToolContractError("Document tree root_nodes must be a list")
+                for raw in root_nodes:
+                    if not isinstance(raw, dict):
+                        raise ToolContractError("Document tree root node must be an object")
+                    node_id = raw.get("node_id")
+                    if not isinstance(node_id, str) or not node_id:
+                        raise ToolContractError("Document tree root node is missing node_id")
+                    node_ref = NodeRef(
+                        doc_id=ref.doc_id,
+                        document_revision=ref.document_revision,
+                        node_id=node_id,
+                    )
+                    key = (node_ref.doc_id, node_ref.document_revision, node_ref.node_id)
+                    if key not in state.refs.nodes:
+                        new_count += 1
+                    state.refs.add_node(node_ref)
+                    state.observed_nodes[key] = {
+                        **raw,
+                        "doc_id": ref.doc_id,
+                        "document_revision": ref.document_revision,
+                    }
             return ToolObservation(payload=result, made_progress=new_count > 0)
 
         return self._run(
