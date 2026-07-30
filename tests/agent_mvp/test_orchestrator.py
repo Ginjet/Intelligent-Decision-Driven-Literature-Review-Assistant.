@@ -49,14 +49,14 @@ def _tool_turn(name: str, call_id: str, **arguments: object) -> ModelTurn:
     )
 
 
-def _answer(text: str, citation_ids: list[str], *, status: str = "answered") -> ModelTurn:
+def _answer(text: str, evidence_ids: list[str], *, status: str = "answered") -> ModelTurn:
     if status == "answered":
         answer = FinalAnswer(
             status="answered",
             answer_blocks=[
                 AnswerBlock(
                     text=text,
-                    citation_ids=citation_ids,
+                    evidence_ids=evidence_ids,
                     claim_type="direct",
                 )
             ],
@@ -125,7 +125,7 @@ class ScriptedModel:
         self,
         error: str,
         replay: list[dict[str, object]],
-        citations: list[dict[str, object]],
+        observations: list[dict[str, object]],
     ) -> ModelTurn:
         self.answer_repair_count += 1
         return self.decide(replay, [])
@@ -227,21 +227,23 @@ class ScriptedTools:
                 made_progress=bool(candidates),
             )
         if name == "read_node_text":
-            citation = state.citations.create(
-                source_kind="markdown_lines",
-                doc_id="doc-a",
-                document_revision=REVISION,
-                document_name="Guide.md",
-                node_id="n1",
-                start_line=1,
-                end_line=2,
-            )
-            state.text_evidence["ev_001"] = {
+            observation, _created = state.observations.add({
+                "kind": "text",
                 "text": "Rollback safely.",
-                "citations": [citation.citation_id],
-            }
+                "citation_sources": [
+                    {
+                        "source_kind": "markdown_lines",
+                        "doc_id": "doc-a",
+                        "document_revision": REVISION,
+                        "document_name": "Guide.md",
+                        "node_id": "n1",
+                        "start_line": 1,
+                        "end_line": 2,
+                    }
+                ],
+            })
             return ToolObservation(
-                payload={"evidence": [state.text_evidence["ev_001"]]},
+                payload={"evidence": [observation]},
                 made_progress=True,
             )
         return ToolObservation(payload={"tool": name}, made_progress=True)
@@ -267,7 +269,7 @@ def test_run_question_bootstraps_search_then_reads_text_and_answers(
                 node_refs=[_node_ref()],
                 decision_summary="read evidence",
             ),
-            _answer("Rollback safely.", ["cite_001"]),
+            _answer("Rollback safely.", ["obs_001"]),
         ]
     )
     tools = ScriptedTools()
@@ -364,13 +366,14 @@ def test_invalid_citation_is_repaired_once(trace_recorder):
                 node_refs=[_node_ref()],
                 decision_summary="read evidence",
             ),
-            _answer("Unsupported.", ["cite_999"]),
-            _answer("Supported.", ["cite_001"]),
+            _answer("Unsupported.", ["obs_999"]),
+            _answer("Supported.", ["obs_001"]),
         ]
     )
     tools = ScriptedTools()
     result = _orchestrator(model, tools, trace_recorder).run_question("question")
-    assert result.answer.answer_blocks[0].citation_ids == ["cite_001"]
+    assert result.answer.answer_blocks[0].evidence_ids == ["obs_001"]
+    assert result.state.citations.require_evidence("obs_001")[0].citation_id == "cite_001"
     assert model.answer_repair_count == 1
 
 
@@ -390,7 +393,7 @@ def test_failed_answer_repair_preserves_original_validation_error(trace_recorder
                 node_refs=[_node_ref()],
                 decision_summary="read evidence",
             ),
-            _answer("Unsupported.", ["cite_999"]),
+            _answer("Unsupported.", ["obs_999"]),
             invalid_repair,
         ]
     )
@@ -403,7 +406,7 @@ def test_failed_answer_repair_preserves_original_validation_error(trace_recorder
     assert raised.value.details == {
         "original_error": {
             "type": "ValueError",
-            "message": "Unknown citation_id: cite_999",
+            "message": "Unknown observation_id: obs_999",
         },
         "repair_error": {
             "type": "ValueError",

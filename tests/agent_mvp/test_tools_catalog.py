@@ -209,6 +209,50 @@ def test_inspect_more_candidates_uses_next_unseen_window():
     assert client.called_paths.count("/agent/search") == search_calls
 
 
+def test_descriptor_visual_items_register_viewable_candidates():
+    executor, client = make_executor()
+    state = make_state()
+
+    def visual_descriptors(refs, *, step):
+        del step
+        return {
+            "results": [
+                {
+                    "input_index": index,
+                    "value": {
+                        **ref,
+                        "title": "Method",
+                        "summary": "Method overview.",
+                        "has_children": False,
+                        "visual_items": [
+                            {
+                                "visual_id": "v0001",
+                                "type": "image",
+                                "page": 2,
+                                "caption": "Overall architecture.",
+                                "asset_id": "asset-" + "b" * 64,
+                            }
+                        ],
+                    },
+                }
+                for index, ref in enumerate(refs)
+            ]
+        }
+
+    client.node_descriptors = visual_descriptors
+    executor.search_documents(
+        state,
+        query="architecture",
+        purpose="visual discovery",
+        mode="auto",
+        decision_summary="find framework figure candidates",
+        step=0,
+    )
+
+    assert ("doc-a", REVISION, 2) in state.refs.pages
+    assert ("doc-a", REVISION, "asset-" + "b" * 64) in state.refs.assets
+
+
 def test_node_guide_registers_parent_current_and_children():
     executor, _client = make_executor()
     state = make_state()

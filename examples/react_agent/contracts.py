@@ -65,7 +65,7 @@ class ToolCall(StrictModel):
 class ImageInput(StrictModel):
     media_type: str = Field(pattern=r"^image/")
     data_base64: str = Field(min_length=1, exclude=True)
-    citation_id: str = Field(min_length=1)
+    observation_id: str = Field(pattern=r"^obs_[0-9]{3,}$")
 
 
 class ToolObservation(StrictModel):
@@ -91,7 +91,7 @@ class Citation(StrictModel):
 
 class AnswerBlock(StrictModel):
     text: str = Field(min_length=1)
-    citation_ids: list[str] = Field(min_length=1)
+    evidence_ids: list[str] = Field(min_length=1)
     claim_type: Literal["direct", "inference"]
 
 

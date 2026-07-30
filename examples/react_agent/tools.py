@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import json
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
@@ -77,6 +76,12 @@ class _ViewPagesArguments(_DecisionArguments):
     page_refs: list[PageRef] = Field(min_length=1)
 
 
+class _ExplorePageWindowArguments(_DecisionArguments):
+    anchor_page_ref: PageRef
+    before: int = Field(default=1, ge=0, le=5)
+    after: int = Field(default=1, ge=0, le=5)
+
+
 class _ViewAssetsArguments(_DecisionArguments):
     asset_refs: list[AssetRef] = Field(min_length=1)
 
@@ -145,7 +150,7 @@ def _tree_nodes(tree: object) -> Iterable[dict[str, object]]:
 
 
 class ToolExecutor:
-    """Validate, execute, trace, and normalize the nine Agent tools."""
+    """Validate, execute, trace, and normalize Agent navigation and observation tools."""
 
     _descriptions = {
         "list_documents": "List current documents and their safe descriptors.",
@@ -154,9 +159,10 @@ class ToolExecutor:
         "get_node_descriptors": "Resolve registered node references to navigation descriptors.",
         "get_document_tree": "Read a registered document tree when it fits a token budget.",
         "get_node_guide": "Read a registered node's parent, self, and direct children.",
-        "read_node_text": "Read actual Markdown or parsed PDF text for registered nodes.",
-        "view_pages": "Attach registered PDF pages as images when visual evidence is needed.",
-        "view_assets": "Attach registered extracted assets when visual evidence is needed.",
+        "read_node_text": "Read actual Markdown or parsed PDF text and create observations, not final evidence.",
+        "explore_page_window": "Discover candidate PDF pages adjacent to an observed candidate page without treating them as evidence.",
+        "view_pages": "Attach candidate PDF pages as images and create observations, not final evidence.",
+        "view_assets": "Attach candidate extracted assets as images and create observations, not final evidence.",
     }
 
     def __init__(
@@ -181,6 +187,7 @@ class ToolExecutor:
             "get_document_tree": self.get_document_tree,
             "get_node_guide": self.get_node_guide,
             "read_node_text": self.read_node_text,
+            "explore_page_window": self.explore_page_window,
             "view_pages": self.view_pages,
             "view_assets": self.view_assets,
         }
@@ -192,6 +199,7 @@ class ToolExecutor:
             "get_document_tree": _DocumentTreeArguments,
             "get_node_guide": _NodeGuideArguments,
             "read_node_text": _ReadNodeTextArguments,
+            "explore_page_window": _ExplorePageWindowArguments,
             "view_pages": _ViewPagesArguments,
             "view_assets": _ViewAssetsArguments,
         }
@@ -291,7 +299,7 @@ class ToolExecutor:
             "remaining_candidates",
             "evidence_count",
             "images",
-            "citation_ids",
+            "observation_ids",
             "tool_error",
         ):
             if key in payload:
@@ -474,6 +482,7 @@ class ToolExecutor:
                 state.observed_nodes[
                     (ref.doc_id, ref.document_revision, ref.node_id)
                 ] = value
+                self._register_visual_candidates(state, ref, value)
             candidates.append(candidate)
         return candidates
 
@@ -542,6 +551,7 @@ class ToolExecutor:
                 if key not in state.observed_nodes or state.observed_nodes[key] != value:
                     new_count += 1
                 state.observed_nodes[key] = value
+                self._register_visual_candidates(state, ref, value)
             return ToolObservation(
                 payload={"descriptors": values}, made_progress=new_count > 0
             )
@@ -587,6 +597,7 @@ class ToolExecutor:
                         new_count += 1
                     state.refs.add_node(node_ref)
                     state.observed_nodes[key] = dict(raw)
+                    self._register_visual_candidates(state, node_ref, raw)
             root_nodes = result.get("root_nodes")
             if root_nodes is not None:
                 if not isinstance(root_nodes, list):
@@ -611,6 +622,11 @@ class ToolExecutor:
                         "doc_id": ref.doc_id,
                         "document_revision": ref.document_revision,
                     }
+                    self._register_visual_candidates(
+                        state,
+                        node_ref,
+                        state.observed_nodes[key],
+                    )
             return ToolObservation(payload=result, made_progress=new_count > 0)
 
         return self._run(
@@ -759,21 +775,23 @@ class ToolExecutor:
                         "error": value["error"],
                     }
                     continue
-                citation = state.citations.create(
-                    source_kind="markdown_lines",
-                    doc_id=node_ref.doc_id,
-                    document_revision=node_ref.document_revision,
-                    document_name=self._document_name(state, node_ref.doc_id),
-                    node_id=node_ref.node_id,
-                    start_line=line_ref["start_line"],
-                    end_line=line_ref["end_line"],
-                )
                 record = {
+                    "kind": "text",
                     "node_ref": node_ref.model_dump(),
                     "text": str(value.get("text", "")),
                     "blocks": value.get("blocks", []),
-                    "citations": [citation.citation_id],
                     "visual_candidates": [],
+                    "citation_sources": [
+                        {
+                            "source_kind": "markdown_lines",
+                            "doc_id": node_ref.doc_id,
+                            "document_revision": node_ref.document_revision,
+                            "document_name": self._document_name(state, node_ref.doc_id),
+                            "node_id": node_ref.node_id,
+                            "start_line": line_ref["start_line"],
+                            "end_line": line_ref["end_line"],
+                        }
+                    ],
                 }
                 evidence[original] = record
 
@@ -791,7 +809,7 @@ class ToolExecutor:
                 )
             for original in per_input_pages:
                 node_ref = refs[original]
-                citation_ids: list[str] = []
+                citation_sources: list[dict[str, object]] = []
                 texts: list[str] = []
                 blocks: list[object] = []
                 visual_candidates: list[dict[str, object]] = []
@@ -801,15 +819,16 @@ class ToolExecutor:
                         errors.append(value["error"])
                         continue
                     page_ref = PageRef.model_validate(value.get("page_ref", raw_page))
-                    citation = state.citations.create(
-                        source_kind="pdf_page",
-                        doc_id=node_ref.doc_id,
-                        document_revision=node_ref.document_revision,
-                        document_name=self._document_name(state, node_ref.doc_id),
-                        node_id=node_ref.node_id,
-                        physical_page=page_ref.physical_page,
+                    citation_sources.append(
+                        {
+                            "source_kind": "pdf_page",
+                            "doc_id": node_ref.doc_id,
+                            "document_revision": node_ref.document_revision,
+                            "document_name": self._document_name(state, node_ref.doc_id),
+                            "node_id": node_ref.node_id,
+                            "physical_page": page_ref.physical_page,
+                        }
                     )
-                    citation_ids.append(citation.citation_id)
                     text = value.get("text")
                     if isinstance(text, str) and text:
                         texts.append(text)
@@ -825,13 +844,14 @@ class ToolExecutor:
                             {"type": "asset", "asset_ref": asset_ref.model_dump()}
                         )
                 record = {
+                    "kind": "text",
                     "node_ref": node_ref.model_dump(),
                     "text": "\n\n".join(texts),
                     "blocks": blocks,
-                    "citations": citation_ids,
                     "visual_candidates": visual_candidates,
+                    "citation_sources": citation_sources,
                 }
-                if not citation_ids:
+                if not citation_sources:
                     record = {
                         "node_ref": node_ref.model_dump(),
                         "error": (
@@ -853,7 +873,7 @@ class ToolExecutor:
                 if item is None:
                     raise ToolContractError("Evidence response could not be reassembled")
                 if "error" not in item:
-                    stored, created = self._store_text_evidence(state, item)
+                    stored, created = state.observations.add(item)
                     normalized.append(stored)
                     new_count += int(created)
                 else:
@@ -868,18 +888,39 @@ class ToolExecutor:
         )
 
     @staticmethod
-    def _store_text_evidence(
-        state: AgentRunState, record: dict[str, object]
-    ) -> tuple[dict[str, object], bool]:
-        identity = json.dumps(record, sort_keys=True, ensure_ascii=False, default=str)
-        for existing in state.text_evidence.values():
-            comparable = {key: value for key, value in existing.items() if key != "evidence_id"}
-            if json.dumps(comparable, sort_keys=True, ensure_ascii=False, default=str) == identity:
-                return existing, False
-        evidence_id = f"ev_{len(state.text_evidence) + 1:03d}"
-        stored = {"evidence_id": evidence_id, **record}
-        state.text_evidence[evidence_id] = stored
-        return stored, True
+    def _register_visual_candidates(
+        state: AgentRunState,
+        node_ref: NodeRef,
+        descriptor: Mapping[str, object],
+    ) -> None:
+        """Register only backend-provided visual locators as viewable candidates."""
+
+        raw_items = descriptor.get("visual_items")
+        if raw_items is None:
+            return
+        if not isinstance(raw_items, list):
+            raise ToolContractError("visual_items must be a list")
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                raise ToolContractError("visual_items must contain objects")
+            page = item.get("page")
+            if page is not None:
+                state.refs.add_page(
+                    PageRef(
+                        doc_id=node_ref.doc_id,
+                        document_revision=node_ref.document_revision,
+                        physical_page=page,
+                    )
+                )
+            asset_id = item.get("asset_id")
+            if asset_id is not None:
+                state.refs.add_asset(
+                    AssetRef(
+                        doc_id=node_ref.doc_id,
+                        document_revision=node_ref.document_revision,
+                        asset_id=asset_id,
+                    )
+                )
 
     @staticmethod
     def _document_name(state: AgentRunState, doc_id: str) -> str:
@@ -914,6 +955,75 @@ class ToolExecutor:
             return self._image_observation(state, refs, values, source_kind="rendered_page")
 
         return self._run("view_pages", state, arguments, decision_summary, step, operation)
+
+    def explore_page_window(
+        self,
+        state: AgentRunState,
+        *,
+        anchor_page_ref: PageRef | dict[str, object],
+        before: int,
+        after: int,
+        decision_summary: str,
+        step: int,
+        evidence_assessment: EvidenceAssessment | dict[str, object] | None = None,
+    ) -> ToolObservation:
+        anchor_payload = _ref_payload(anchor_page_ref)
+        arguments = {
+            "anchor_page_ref": anchor_payload,
+            "before": before,
+            "after": after,
+        }
+
+        def operation() -> ToolObservation:
+            self._apply_assessment(state, evidence_assessment)
+            anchor = PageRef.model_validate(anchor_page_ref)
+            state.refs.require_page(anchor)
+            values = batch_values(
+                self.client.document_descriptors(
+                    [
+                        {
+                            "doc_id": anchor.doc_id,
+                            "document_revision": anchor.document_revision,
+                        }
+                    ],
+                    step=step,
+                ),
+                1,
+            )
+            descriptor = values[0]
+            self._invalidate_batch_stale(state, descriptor, anchor)
+            if "error" in descriptor:
+                return ToolObservation(
+                    payload={"tool_error": descriptor["error"]}, made_progress=False
+                )
+            page_count = descriptor.get("page_count")
+            if isinstance(page_count, bool) or not isinstance(page_count, int):
+                raise ToolContractError("PDF document descriptor requires page_count")
+            start = max(1, anchor.physical_page - before)
+            end = min(page_count, anchor.physical_page + after)
+            refs = [
+                PageRef(
+                    doc_id=anchor.doc_id,
+                    document_revision=anchor.document_revision,
+                    physical_page=page,
+                )
+                for page in range(start, end + 1)
+            ]
+            before_count = len(state.refs.pages)
+            for ref in refs:
+                state.refs.add_page(ref)
+            return ToolObservation(
+                payload={
+                    "anchor_page_ref": anchor.model_dump(),
+                    "candidate_page_refs": [ref.model_dump() for ref in refs],
+                    "page_count": page_count,
+                },
+                made_progress=len(state.refs.pages) > before_count,
+            )
+
+        return self._run(
+            "explore_page_window", state, arguments, decision_summary, step, operation
+        )
 
     def view_assets(
         self,
@@ -968,37 +1078,44 @@ class ToolExecutor:
                 raise ToolContractError("Visual evidence contains invalid base64 data") from exc
             if not decoded:
                 raise ToolContractError("Visual evidence decoded to an empty image")
-            citation_values: dict[str, Any] = {
+            citation_source: dict[str, Any] = {
                 "source_kind": source_kind,
                 "doc_id": ref.doc_id,
                 "document_revision": ref.document_revision,
                 "document_name": self._document_name(state, ref.doc_id),
             }
             if isinstance(ref, PageRef):
-                citation_values["physical_page"] = ref.physical_page
+                citation_source["physical_page"] = ref.physical_page
             else:
-                citation_values["asset_id"] = ref.asset_id
-            citation = state.citations.create(**citation_values)
+                citation_source["asset_id"] = ref.asset_id
+            stored, _created = state.observations.add(
+                {
+                    "kind": "visual",
+                    "source_kind": source_kind,
+                    "locator": ref.model_dump(),
+                    "citation_sources": [citation_source],
+                }
+            )
+            observation_id = str(stored["observation_id"])
             images.append(
                 ImageInput(
                     media_type=media_type,
                     data_base64=encoded,
-                    citation_id=citation.citation_id,
+                    observation_id=observation_id,
                 )
             )
             total_bytes += len(decoded)
             item = {
                 "media_type": media_type,
                 "bytes": len(decoded),
-                "citation_id": citation.citation_id,
+                "observation_id": observation_id,
             }
             metadata.append(item)
-            state.visual_evidence[citation.citation_id] = item
-        citation_ids = [item.citation_id for item in images]
+        observation_ids = [item.observation_id for item in images]
         payload: dict[str, object] = {
             "images": len(images),
             "bytes": total_bytes,
-            "citation_ids": citation_ids,
+            "observation_ids": observation_ids,
             "items": metadata,
         }
         if len(images) == 1:

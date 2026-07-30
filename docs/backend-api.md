@@ -83,7 +83,7 @@ active revision.
 | `POST` | `/agent/search` | Retrieve ranked document and node identities |
 | `GET` | `/agent/documents` | List current DocumentRefs |
 | `POST` | `/agent/documents/descriptors` | Resolve DocumentRefs to descriptors |
-| `POST` | `/agent/nodes/descriptors` | Resolve NodeRefs to safe summaries |
+| `POST` | `/agent/nodes/descriptors` | Resolve NodeRefs to safe summaries and direct visual locators |
 | `POST` | `/agent/tree/roots` | List root node IDs for one document |
 | `POST` | `/agent/tree/node-guide` | Read one-hop parent, node, and child summaries |
 | `POST` | `/agent/tree` | Read a full tree only when it fits a token budget |
@@ -320,7 +320,10 @@ Content-Type: application/json
 
 Resolve node descriptors by sending the same shape to
 `POST /agent/nodes/descriptors` under the `node_refs` key, with `node_id` added
-to each ref.
+to each ref. When a node directly owns parser-extracted visuals, its descriptor
+also includes compact `visual_items`: each item has a stable visual ID, type,
+physical page, caption or table title, and an optional extracted asset ID. These
+are candidate locators for an Agent to inspect, not evidence or citations.
 
 List roots:
 
@@ -491,7 +494,8 @@ workflow, send PageRefs to `POST /agent/evidence/rendered-pages`:
 ```
 
 Rendered pages are PNG at the fixed `png@200dpi` profile and return image bytes
-in `data_base64`. Deciding whether to invoke a VLM remains the Agent's job.
+in `data_base64`. Deciding whether to invoke a VLM, inspect adjacent pages, or
+accept an observation as final evidence remains the Agent's job.
 
 ## Batch partial success
 

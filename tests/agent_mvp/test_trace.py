@@ -49,7 +49,7 @@ def test_trace_records_native_model_error_and_repair_error(tmp_path: Path) -> No
     trace.start_run("run_003")
     trace.model_error(
         "final_answer",
-        {"type": "ValueError", "message": "Unknown citation_id: cite_999"},
+        {"type": "ValueError", "message": "Unknown observation_id: obs_999"},
         retrying=True,
         repair_error={
             "type": "ModelSchemaError",
@@ -64,7 +64,7 @@ def test_trace_records_native_model_error_and_repair_error(tmp_path: Path) -> No
                 "details": {
                     "original_error": {
                         "type": "ValueError",
-                        "message": "Unknown citation_id: cite_999",
+                        "message": "Unknown observation_id: obs_999",
                     },
                     "repair_error": {
                         "type": "ModelSchemaError",

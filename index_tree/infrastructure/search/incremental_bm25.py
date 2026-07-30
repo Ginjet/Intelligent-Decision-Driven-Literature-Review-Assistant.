@@ -116,10 +116,18 @@ class IncrementalBM25:
                 raise ValueError("read-only BM25 connections require a file path")
             if self.read_only:
                 uri = f"{self.path.resolve().as_uri()}?mode=ro"
-                self._connection = sqlite3.connect(uri, uri=True)
+                self._connection = sqlite3.connect(
+                    uri,
+                    uri=True,
+                    check_same_thread=False,
+                )
             else:
                 self._connection = sqlite3.connect(
-                    str(self.path) if self.path is not None else ":memory:"
+                    str(self.path) if self.path is not None else ":memory:",
+                    # Runtime preflight runs in the application's event-loop
+                    # thread while synchronous HTTP mutations run in a worker.
+                    # Workspace-level locks serialize access to this connection.
+                    check_same_thread=False,
                 )
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA foreign_keys = ON")

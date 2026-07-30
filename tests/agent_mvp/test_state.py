@@ -87,9 +87,9 @@ def test_progress_snapshot_tracks_pool_and_evidence_counts() -> None:
     )
     before = progress_snapshot(state)
     state.candidate_pools["pool_001"].take_next(1)
-    state.text_evidence["ev_001"] = {"text": "evidence"}
+    state.observations.add({"kind": "text", "text": "evidence"})
     after = progress_snapshot(state)
 
     assert before != after
     assert after.pool_cursors == (("pool_001", 1),)
-    assert after.text_evidence_count == 1
+    assert after.observation_count == 1

@@ -41,6 +41,7 @@ _SAFE_NODE_KEYS = {
     "title",
     "summary",
     "visual_summary",
+    "visual_items",
     "has_children",
 }
 _SAFE_TREE_KEYS = _SAFE_NODE_KEYS | {"nodes"}
@@ -82,6 +83,7 @@ class _CatalogNode:
     title: str
     summary: str
     visual_summary: str
+    visual_items: tuple[Descriptor, ...]
     start_index: int | None
     end_index: int | None
     line_start: int | None
@@ -120,6 +122,43 @@ def _safe_text(value: object, fallback: str = "") -> str:
     if _PRIVATE_SUMMARY_RE.search(normalized):
         return fallback
     return normalized
+
+
+def _visual_items(value: object) -> tuple[Descriptor, ...]:
+    """Project direct parser visual refs into compact Agent navigation hints."""
+
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return ()
+    items: list[Descriptor] = []
+    for raw in value:
+        if not isinstance(raw, Mapping):
+            continue
+        visual_id = raw.get("visual_id")
+        visual_type = raw.get("type")
+        page = raw.get("page")
+        if (
+            not isinstance(visual_id, str)
+            or _SAFE_NODE_ID_RE.fullmatch(visual_id.strip()) is None
+            or not isinstance(visual_type, str)
+            or _SAFE_NODE_ID_RE.fullmatch(visual_type.strip()) is None
+            or isinstance(page, bool)
+            or not isinstance(page, int)
+            or page < 1
+        ):
+            continue
+        item: Descriptor = {
+            "visual_id": visual_id.strip(),
+            "type": visual_type.strip(),
+            "page": page,
+            "caption": _safe_text(raw.get("caption")),
+        }
+        asset_id = raw.get("asset_id")
+        if isinstance(asset_id, str) and re.fullmatch(
+            r"asset-[0-9a-f]{64}", asset_id.strip()
+        ):
+            item["asset_id"] = asset_id.strip()
+        items.append(item)
+    return tuple(items)
 
 
 def _safe_details(details: object) -> dict[str, Any] | None:
@@ -372,6 +411,7 @@ class _SnapshotCatalog:
                     title=_safe_text(node.get("title")),
                     summary=_safe_text(node.get("summary")),
                     visual_summary=_safe_text(node.get("visual_summary")),
+                    visual_items=_visual_items(node.get("visual_refs")),
                     start_index=node.get("start_index"),
                     end_index=node.get("end_index"),
                     line_start=node.get("line_start"),
@@ -487,6 +527,8 @@ class _SnapshotCatalog:
         }
         if node.visual_summary:
             result["visual_summary"] = node.visual_summary
+        if node.visual_items:
+            result["visual_items"] = [dict(item) for item in node.visual_items]
         return result
 
     def list_document_refs(

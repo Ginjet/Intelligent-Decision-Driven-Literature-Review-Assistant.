@@ -202,6 +202,9 @@ def _ensure_mineru_available(doc):
 
 def _run_mineru_backend(pdf_path: str, output_dir, backend: str, batch_ratio: int):
     env = os.environ.copy()
+    # MinerU 3.4.2 treats an explicitly empty value as an invalid torch device.
+    if not env.get("MINERU_DEVICE_MODE", "").strip():
+        env.pop("MINERU_DEVICE_MODE", None)
     if backend == "hybrid-engine":
         env["MINERU_HYBRID_BATCH_RATIO"] = str(batch_ratio)
     command = ["mineru", "-p", pdf_path, "-o", str(output_dir), "-b", backend]

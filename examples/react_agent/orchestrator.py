@@ -406,7 +406,7 @@ class AgentOrchestrator:
             {
                 "media_type": image.media_type,
                 "data_base64": image.data_base64,
-                "citation_id": image.citation_id,
+                "observation_id": image.observation_id,
             }
             for image in observation.images
         ]
@@ -439,8 +439,8 @@ class AgentOrchestrator:
                         {
                             "type": "input_text",
                             "text": (
-                                "Visual evidence for citation "
-                                f"{image['citation_id']}."
+                                "Visual observation "
+                                f"{image['observation_id']}."
                             ),
                         },
                         {
@@ -462,6 +462,7 @@ class AgentOrchestrator:
     ) -> FinalAnswer:
         candidate = FinalAnswer.model_validate(answer)
         try:
+            self._accept_answer_observations(state, candidate)
             validate_answer(candidate, state.citations)
             return candidate
         except ValueError as exc:
@@ -484,11 +485,12 @@ class AgentOrchestrator:
                 repaired_turn = repair(
                     str(exc),
                     replay,
-                    self._allowed_citations(state),
+                    self._allowed_observations(state),
                 )
                 self._validate_final_turn(repaired_turn)
                 self._append_output_items(replay, repaired_turn)
                 repaired = FinalAnswer.model_validate(repaired_turn.final_answer)
+                self._accept_answer_observations(state, repaired)
                 validate_answer(repaired, state.citations)
                 return repaired
             except (TypeError, ValueError) as repaired_exc:
@@ -527,6 +529,7 @@ class AgentOrchestrator:
             self._validate_final_turn(turn)
             self._append_output_items(replay, turn)
             answer = FinalAnswer.model_validate(turn.final_answer)
+            self._accept_answer_observations(state, answer)
             validate_answer(answer, state.citations)
         except (TypeError, ValueError) as exc:
             self._fail_run(
@@ -546,20 +549,39 @@ class AgentOrchestrator:
             raise ValueError("Finalization must return one answer and no tool calls")
 
     @staticmethod
-    def _allowed_citations(state: AgentRunState) -> list[dict[str, object]]:
-        registry = state.citations
-        as_list = getattr(registry, "as_list", None)
-        if callable(as_list):
-            return list(as_list())
-        values_method = getattr(registry, "values", None)
-        if callable(values_method):
-            values = list(values_method())
-        else:
-            values = list(getattr(registry, "_values", {}).values())
-        return [
-            value.model_dump() if hasattr(value, "model_dump") else dict(value)
-            for value in values
-        ]
+    def _accept_answer_observations(
+        state: AgentRunState,
+        answer: FinalAnswer,
+    ) -> None:
+        selected: list[tuple[str, list[Mapping[str, object]]]] = []
+        for block in answer.answer_blocks:
+            for observation_id in block.evidence_ids:
+                observation = state.observations.require(observation_id)
+                sources = observation.get("citation_sources")
+                if not isinstance(sources, list) or not sources:
+                    raise ValueError(
+                        f"Observation {observation_id} does not contain a citable source"
+                    )
+                if any(not isinstance(source, Mapping) for source in sources):
+                    raise ValueError(
+                        f"Observation {observation_id} contains an invalid citable source"
+                    )
+                selected.append((observation_id, list(sources)))
+        for observation_id, sources in selected:
+            state.citations.accept_observation(observation_id, sources)
+
+    @staticmethod
+    def _allowed_observations(state: AgentRunState) -> list[dict[str, object]]:
+        allowed: list[dict[str, object]] = []
+        for observation in state.observations.as_list():
+            allowed.append(
+                {
+                    key: observation[key]
+                    for key in ("observation_id", "kind", "node_ref", "locator", "source_kind")
+                    if key in observation
+                }
+            )
+        return allowed
 
     @staticmethod
     def _action_fingerprint(name: str, arguments: Mapping[str, object]) -> str:
@@ -636,6 +658,8 @@ class AgentOrchestrator:
             "query_plan": (
                 state.query_plan.model_dump() if state.query_plan is not None else None
             ),
+            "observations": state.observations.as_list(),
+            "accepted_evidence": state.citations.accepted_evidence(),
             "citations": state.citations.as_list(),
             "answer": answer.model_dump(),
         }
@@ -667,6 +691,8 @@ class AgentOrchestrator:
             "query_plan": (
                 state.query_plan.model_dump() if state.query_plan is not None else None
             ),
+            "observations": state.observations.as_list(),
+            "accepted_evidence": state.citations.accepted_evidence(),
             "citations": state.citations.as_list(),
             "error": error_payload,
         }

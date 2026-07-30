@@ -193,7 +193,8 @@ def test_read_node_text_routes_markdown_to_lines():
     )
 
     assert observation.payload["evidence"][0]["text"] == "Rollback safely."
-    assert observation.payload["evidence"][0]["citations"] == ["cite_001"]
+    assert observation.payload["evidence"][0]["observation_id"] == "obs_001"
+    assert len(state.citations) == 0
     assert client.called_paths == ["/agent/evidence/refs", "/agent/evidence/lines"]
 
 
@@ -243,7 +244,7 @@ def test_view_pages_returns_image_attachment_without_base64_payload():
     assert "aW1hZ2U=" not in str(observation.payload)
 
 
-def test_view_assets_returns_asset_citation():
+def test_view_assets_returns_unaccepted_observation():
     executor, _client = make_executor()
     node_ref = NodeRef(
         doc_id="doc-a", node_id="pdf-node", document_revision=REVISION
@@ -260,5 +261,41 @@ def test_view_assets_returns_asset_citation():
         step=4,
     )
 
-    assert observation.images[0].citation_id == "cite_001"
-    assert state.citations.require("cite_001").source_kind == "asset"
+    assert observation.images[0].observation_id == "obs_001"
+    assert len(state.citations) == 0
+
+
+def test_explore_page_window_registers_adjacent_candidates():
+    executor, client = make_executor()
+    client.document_descriptors = lambda refs, *, step: {
+        "results": [
+            {
+                "input_index": 0,
+                "value": {
+                    "doc_id": refs[0]["doc_id"],
+                    "document_revision": refs[0]["document_revision"],
+                    "document_type": "pdf",
+                    "doc_name": "paper.pdf",
+                    "doc_description": "",
+                    "page_count": 3,
+                },
+            }
+        ]
+    }
+    ref = NodeRef(doc_id="doc-a", node_id="pdf-node", document_revision=REVISION)
+    state = make_state(ref)
+    anchor = PageRef(doc_id="doc-a", document_revision=REVISION, physical_page=2)
+    state.refs.add_page(anchor)
+
+    observation = executor.explore_page_window(
+        state,
+        anchor_page_ref=anchor.model_dump(),
+        before=1,
+        after=1,
+        decision_summary="inspect possible continuation pages",
+        step=5,
+    )
+
+    assert [item["physical_page"] for item in observation.payload["candidate_page_refs"]] == [1, 2, 3]
+    assert ("doc-a", REVISION, 1) in state.refs.pages
+    assert ("doc-a", REVISION, 3) in state.refs.pages

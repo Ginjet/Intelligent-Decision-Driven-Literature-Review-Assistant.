@@ -203,14 +203,14 @@ def _tool_turn(
     )
 
 
-def _answer_turn(text: str, citation_id: str) -> ModelTurn:
+def _answer_turn(text: str, observation_id: str) -> ModelTurn:
     answer = FinalAnswer.model_validate(
         {
             "status": "answered",
             "answer_blocks": [
                 {
                     "text": text,
-                    "citation_ids": [citation_id],
+                    "evidence_ids": [observation_id],
                     "claim_type": "direct",
                 }
             ],
@@ -367,7 +367,7 @@ def test_markdown_agent_reads_lines_and_returns_registered_citation(
                             "decision_summary": "read direct rollback evidence",
                         },
                     ),
-                    _answer_turn("Rollback the release safely.", "cite_001"),
+                        _answer_turn("Rollback the release safely.", "obs_001"),
                 ],
             )
             orchestrator, transport = _agent(
@@ -379,7 +379,7 @@ def test_markdown_agent_reads_lines_and_returns_registered_citation(
 
             result = orchestrator.run_question("How should the release be rolled back?")
 
-        citation = result.state.citations.require("cite_001")
+        citation = result.state.citations.require_evidence("obs_001")[0]
         assert result.answer.status == "answered"
         assert citation.source_kind == "markdown_lines"
         assert (citation.start_line, citation.end_line) == (4, 4)
@@ -484,7 +484,7 @@ def test_pdf_agent_replays_rendered_page_without_base64_in_trace(
                             "decision_summary": "inspect the rendered first page",
                         },
                     ),
-                    _answer_turn("The page reports quarterly evidence.", "cite_002"),
+                    _answer_turn("The page reports quarterly evidence.", "obs_002"),
                 ],
             )
             orchestrator, transport = _agent(
@@ -504,7 +504,7 @@ def test_pdf_agent_replays_rendered_page_without_base64_in_trace(
         assert expected_paths.issubset(set(transport.paths))
         assert any(
             "Quarterly report evidence" in str(record.get("text", ""))
-            for record in result.state.text_evidence.values()
+            for record in result.state.observations.as_list()
         )
         assert any(
             item.get("type") == "input_image"
@@ -517,7 +517,7 @@ def test_pdf_agent_replays_rendered_page_without_base64_in_trace(
             )
             if isinstance(item, dict)
         )
-        citation = result.state.citations.require("cite_002")
+        citation = result.state.citations.require_evidence("obs_002")[0]
         assert citation.source_kind == "rendered_page"
         assert citation.physical_page == 1
 
@@ -530,5 +530,73 @@ def test_pdf_agent_replays_rendered_page_without_base64_in_trace(
         trace_text = result.trace_path.read_text(encoding="utf-8")
         assert image_base64 not in trace_text
         assert "data_base64" not in trace_text
+    finally:
+        runtime.close()
+
+
+def test_pdf_node_descriptor_returns_visual_items_without_contract_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    asset_id = "asset-" + "a" * 64
+
+    def deterministic_pdf_tree(
+        source_path: str | Path, **_kwargs: object
+    ) -> dict[str, object]:
+        del source_path
+        return {
+            "doc_name": "visual-fixture.pdf",
+            "doc_description": "Deterministic visual descriptor fixture.",
+            "structure": [
+                {
+                    "node_id": "visual_root",
+                    "title": "Framework figure",
+                    "summary": "Overall method architecture.",
+                    "start_index": 1,
+                    "end_index": 1,
+                    "visual_refs": [{"visual_id": "v0001"}],
+                }
+            ],
+            "pages": [{"page": 1, "content": "Framework figure"}],
+            "parser_info": {"parser": "deterministic-test-boundary"},
+            "visual_index": [
+                {
+                    "visual_id": "v0001",
+                    "type": "image",
+                    "page": 1,
+                    "caption": "Overall method architecture.",
+                    "asset_id": asset_id,
+                }
+            ],
+            "parsed_blocks": [],
+            "parsed_assets": [],
+        }
+
+    monkeypatch.setattr(parser_module.pdf_tree, "page_index", deterministic_pdf_tree)
+    runtime = Runtime(tmp_path.parent / "visual-descriptor", settings=_offline_settings())
+    try:
+        with TestClient(create_app(runtime)) as http:
+            upload = http.post(
+                "/documents",
+                files={"file": ("visual-fixture.pdf", _valid_pdf_bytes(), "application/pdf")},
+                data={"mode": "auto"},
+            )
+            assert upload.status_code == 201, upload.text
+            document_ref = _document_ref(upload.json())
+            response = http.post(
+                "/agent/nodes/descriptors",
+                json={"node_refs": [_node_ref(document_ref, "visual_root")]},
+            )
+
+        assert response.status_code == 200, response.text
+        value = response.json()["results"][0]["value"]
+        assert value["visual_items"] == [
+            {
+                "visual_id": "v0001",
+                "type": "image",
+                "page": 1,
+                "caption": "Overall method architecture.",
+                "asset_id": asset_id,
+            }
+        ]
     finally:
         runtime.close()

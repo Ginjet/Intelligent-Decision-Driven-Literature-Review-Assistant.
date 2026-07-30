@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
+import json
 
 from .citations import CitationRegistry
 from .contracts import (
@@ -34,6 +37,8 @@ class CandidatePool:
 
 @dataclass(slots=True)
 class RefRegistry:
+    """Candidate locators returned or validated by PageIndex for this run."""
+
     documents: set[tuple[str, str]] = field(default_factory=set)
     nodes: set[tuple[str, str, str]] = field(default_factory=set)
     pages: set[tuple[str, str, int]] = field(default_factory=set)
@@ -47,7 +52,7 @@ class RefRegistry:
         key = (ref.doc_id, ref.document_revision)
         if key not in self.documents:
             raise ValueError(
-                "document_ref was not registered from a PageIndex result"
+                "document_ref was not registered as a PageIndex candidate locator"
             )
 
     def add_node(self, ref: NodeRef) -> None:
@@ -56,7 +61,7 @@ class RefRegistry:
     def require_node(self, ref: NodeRef) -> None:
         key = (ref.doc_id, ref.document_revision, ref.node_id)
         if key not in self.nodes:
-            raise ValueError("node_ref was not registered from a PageIndex result")
+            raise ValueError("node_ref was not registered as a PageIndex candidate locator")
 
     def add_page(self, ref: PageRef) -> None:
         self.pages.add((ref.doc_id, ref.document_revision, ref.physical_page))
@@ -64,7 +69,7 @@ class RefRegistry:
     def require_page(self, ref: PageRef) -> None:
         key = (ref.doc_id, ref.document_revision, ref.physical_page)
         if key not in self.pages:
-            raise ValueError("page_ref was not registered from a PageIndex result")
+            raise ValueError("page_ref was not registered as a PageIndex candidate locator")
 
     def add_line(self, ref: LineRangeRef) -> None:
         self.lines.add(
@@ -75,7 +80,7 @@ class RefRegistry:
         key = (ref.doc_id, ref.document_revision, ref.start_line, ref.end_line)
         if key not in self.lines:
             raise ValueError(
-                "line_range_ref was not registered from a PageIndex result"
+                "line_range_ref was not registered as a PageIndex candidate locator"
             )
 
     def add_asset(self, ref: AssetRef) -> None:
@@ -84,7 +89,7 @@ class RefRegistry:
     def require_asset(self, ref: AssetRef) -> None:
         key = (ref.doc_id, ref.document_revision, ref.asset_id)
         if key not in self.assets:
-            raise ValueError("asset_ref was not registered from a PageIndex result")
+            raise ValueError("asset_ref was not registered as a PageIndex candidate locator")
 
     def invalidate_document(self, doc_id: str, revision: str | None = None) -> None:
         """Remove refs made stale by a document revision conflict."""
@@ -102,18 +107,57 @@ class RefRegistry:
 
 
 @dataclass(slots=True)
+class ObservationRegistry:
+    """Store material the Agent has actually read or viewed, before acceptance."""
+
+    _values: dict[str, dict[str, object]] = field(default_factory=dict)
+    _identity_to_id: dict[str, str] = field(default_factory=dict)
+    _next_number: int = 1
+
+    def add(self, record: Mapping[str, object]) -> tuple[dict[str, object], bool]:
+        normalized = deepcopy(dict(record))
+        identity = json.dumps(
+            normalized,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+        )
+        existing_id = self._identity_to_id.get(identity)
+        if existing_id is not None:
+            return deepcopy(self._values[existing_id]), False
+        observation_id = f"obs_{self._next_number:03d}"
+        self._next_number += 1
+        stored = {"observation_id": observation_id, **normalized}
+        self._values[observation_id] = stored
+        self._identity_to_id[identity] = observation_id
+        return deepcopy(stored), True
+
+    def require(self, observation_id: str) -> dict[str, object]:
+        try:
+            return deepcopy(self._values[observation_id])
+        except KeyError as exc:
+            raise ValueError(f"Unknown observation_id: {observation_id}") from exc
+
+    def as_list(self) -> list[dict[str, object]]:
+        return [deepcopy(value) for value in self._values.values()]
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+
+@dataclass(slots=True)
 class AgentRunState:
     run_id: str
     original_question: str
     query_plan: QueryPlan | None = None
     candidate_pools: dict[str, CandidatePool] = field(default_factory=dict)
     refs: RefRegistry = field(default_factory=RefRegistry)
+    observations: ObservationRegistry = field(default_factory=ObservationRegistry)
     citations: CitationRegistry = field(default_factory=CitationRegistry)
     observed_nodes: dict[tuple[str, str, str], dict[str, object]] = field(
         default_factory=dict
     )
-    text_evidence: dict[str, dict[str, object]] = field(default_factory=dict)
-    visual_evidence: dict[str, dict[str, object]] = field(default_factory=dict)
     latest_assessment: EvidenceAssessment | None = None
     agent_action_count: int = 0
     no_progress_count: int = 0
@@ -129,8 +173,8 @@ class AgentRunState:
 class ProgressSnapshot:
     pool_cursors: tuple[tuple[str, int], ...]
     observed_node_count: int
-    text_evidence_count: int
-    visual_evidence_count: int
+    observation_count: int
+    accepted_evidence_count: int
     covered_aspects: tuple[str, ...]
     conflicts: tuple[str, ...]
 
@@ -145,8 +189,8 @@ def progress_snapshot(state: AgentRunState) -> ProgressSnapshot:
             )
         ),
         observed_node_count=len(state.observed_nodes),
-        text_evidence_count=len(state.text_evidence),
-        visual_evidence_count=len(state.visual_evidence),
+        observation_count=len(state.observations),
+        accepted_evidence_count=len(state.citations),
         covered_aspects=tuple(
             sorted(assessment.covered_aspects if assessment is not None else [])
         ),
@@ -159,6 +203,7 @@ def progress_snapshot(state: AgentRunState) -> ProgressSnapshot:
 __all__ = [
     "AgentRunState",
     "CandidatePool",
+    "ObservationRegistry",
     "ProgressSnapshot",
     "RefRegistry",
     "progress_snapshot",

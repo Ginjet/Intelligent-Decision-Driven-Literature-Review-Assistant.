@@ -26,13 +26,13 @@ def page_citation(citation_id: str = "cite_001") -> Citation:
     )
 
 
-def answered(citation_id: str = "cite_001") -> FinalAnswer:
+def answered(evidence_id: str = "obs_001") -> FinalAnswer:
     return FinalAnswer(
         status="answered",
         answer_blocks=[
             AnswerBlock(
                 text="The limit is 10.",
-                citation_ids=[citation_id],
+                evidence_ids=[evidence_id],
                 claim_type="direct",
             )
         ],
@@ -45,7 +45,16 @@ def answered(citation_id: str = "cite_001") -> FinalAnswer:
 
 def test_validate_answer_accepts_registered_page_citation() -> None:
     registry = CitationRegistry()
-    registry.add(page_citation())
+    registry.accept_observation(
+        "obs_001",
+        [
+            {
+                key: value
+                for key, value in page_citation().model_dump().items()
+                if key != "citation_id"
+            }
+        ],
+    )
 
     answer = answered()
 
@@ -53,9 +62,9 @@ def test_validate_answer_accepts_registered_page_citation() -> None:
     assert "Guide.pdf，第 12 页" in render_answer(answer, registry)
 
 
-def test_validate_answer_rejects_unregistered_citation() -> None:
-    with pytest.raises(ValueError, match="cite_999"):
-        validate_answer(answered("cite_999"), CitationRegistry())
+def test_validate_answer_rejects_unaccepted_observation() -> None:
+    with pytest.raises(ValueError, match="obs_999"):
+        validate_answer(answered("obs_999"), CitationRegistry())
 
 
 def test_registry_allocates_ids_and_deduplicates_source_identity() -> None:
@@ -80,7 +89,16 @@ def test_registry_allocates_ids_and_deduplicates_source_identity() -> None:
 
 def test_registry_rejects_citation_id_reuse_for_other_evidence() -> None:
     registry = CitationRegistry()
-    registry.add(page_citation())
+    registry.accept_observation(
+        "obs_001",
+        [
+            {
+                key: value
+                for key, value in page_citation().model_dump().items()
+                if key != "citation_id"
+            }
+        ],
+    )
 
     with pytest.raises(ValueError, match="already identifies"):
         registry.add(

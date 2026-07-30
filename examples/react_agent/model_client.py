@@ -586,7 +586,7 @@ class OpenAIChatModelClient:
         self,
         error: str,
         replay: list[dict[str, object]],
-        citations: list[dict[str, object]],
+        observations: list[dict[str, object]],
     ) -> ModelTurn:
         repair_replay = list(replay)
         repair_replay.append(
@@ -595,7 +595,7 @@ class OpenAIChatModelClient:
                     {
                         "instruction": "Correct the final answer once.",
                         "validation_error": error,
-                        "allowed_citations": citations,
+                        "allowed_observations": observations,
                     },
                     ensure_ascii=False,
                     sort_keys=True,
@@ -686,13 +686,15 @@ class OpenAIChatModelClient:
                 base64.b64decode(image.data_base64, validate=True)
             except (ValueError, base64.binascii.Error) as exc:
                 raise ModelSchemaError("Image attachment contains invalid base64") from exc
-        citation_ids = [image.citation_id for image in normalized_images]
+        observation_ids = [image.observation_id for image in normalized_images]
         content: list[dict[str, object]] = [
             {
                 "type": "input_text",
                 "text": (
-                    "Visual evidence attachments. Cite only these registered IDs: "
-                    + ", ".join(citation_ids)
+                    "Visual observation attachments. Decide whether they support the "
+                    "answer, then use only selected observation IDs in final "
+                    "evidence_ids: "
+                    + ", ".join(observation_ids)
                 ),
             }
         ]

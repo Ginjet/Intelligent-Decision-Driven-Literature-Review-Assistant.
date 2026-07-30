@@ -532,6 +532,14 @@ class BatchResponseSchema(_StrictResponseModel, Generic[ResponseValue]):
     results: list[BatchItemResponseSchema[ResponseValue]]
 
 
+class VisualItemSchema(_StrictResponseModel):
+    visual_id: PublicIdentifier
+    type: PublicIdentifier
+    page: PositiveInteger
+    caption: PublicText | Literal[""] = ""
+    asset_id: StableAssetId | MISSING = MISSING
+
+
 class NodeDescriptorSchema(_StrictResponseModel):
     doc_id: ManagedDocId
     node_id: SafeNodeId
@@ -539,6 +547,7 @@ class NodeDescriptorSchema(_StrictResponseModel):
     title: PublicText
     summary: PublicText | Literal[""] = ""
     visual_summary: PublicText | None = None
+    visual_items: list[VisualItemSchema] | None = None
     has_children: StrictBool
 
 
@@ -662,6 +671,7 @@ class TreeNodeResponseSchema(_StrictResponseModel):
     title: PublicText
     summary: PublicText | Literal[""] = ""
     visual_summary: PublicText | None = None
+    visual_items: list[VisualItemSchema] | None = None
     has_children: StrictBool
     nodes: list[TreeNodeResponseSchema] | None = None
 
@@ -671,6 +681,7 @@ class RootNodeResponseSchema(_StrictResponseModel):
     title: PublicText
     summary: PublicText | Literal[""] = ""
     visual_summary: PublicText | None = None
+    visual_items: list[VisualItemSchema] | None = None
     has_children: StrictBool
 
 

@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 
 from .contracts import Citation, FinalAnswer
 
 
 class CitationRegistry:
-    """Own the citations created from evidence read during one Agent run."""
+    """Own citations promoted from observations selected for the final answer."""
 
     def __init__(self) -> None:
         self._values: dict[str, Citation] = {}
         self._identity_to_id: dict[tuple[object, ...], str] = {}
+        self._evidence_to_citations: dict[str, tuple[str, ...]] = {}
         self._next_number = 1
 
     def __len__(self) -> int:
@@ -106,6 +107,43 @@ class CitationRegistry:
         except KeyError as exc:
             raise ValueError(f"Unknown citation_id: {citation_id}") from exc
 
+    def accept_observation(
+        self,
+        observation_id: str,
+        citation_sources: Sequence[Mapping[str, object]],
+    ) -> tuple[Citation, ...]:
+        """Promote one observed source set only after the Agent selects it."""
+
+        if not isinstance(observation_id, str) or not observation_id.strip():
+            raise ValueError("observation_id must be non-empty")
+        existing = self._evidence_to_citations.get(observation_id)
+        if existing is not None:
+            return tuple(self.require(citation_id) for citation_id in existing)
+        if not citation_sources:
+            raise ValueError("Observation does not contain a citable source")
+        citations: list[Citation] = []
+        for source in citation_sources:
+            if not isinstance(source, Mapping):
+                raise ValueError("Observation citation source must be an object")
+            citations.append(self.create(**dict(source)))
+        self._evidence_to_citations[observation_id] = tuple(
+            citation.citation_id for citation in citations
+        )
+        return tuple(citations)
+
+    def require_evidence(self, observation_id: str) -> tuple[Citation, ...]:
+        try:
+            citation_ids = self._evidence_to_citations[observation_id]
+        except KeyError as exc:
+            raise ValueError(f"Unaccepted evidence_id: {observation_id}") from exc
+        return tuple(self.require(citation_id) for citation_id in citation_ids)
+
+    def accepted_evidence(self) -> dict[str, list[str]]:
+        return {
+            observation_id: list(citation_ids)
+            for observation_id, citation_ids in self._evidence_to_citations.items()
+        }
+
     def as_list(self) -> list[dict[str, object]]:
         return [citation.model_dump() for citation in self._values.values()]
 
@@ -128,10 +166,10 @@ def validate_answer(answer: FinalAnswer, registry: CitationRegistry) -> None:
         )
 
     for block in answer.answer_blocks:
-        if not block.citation_ids:  # pragma: no cover - enforced by AnswerBlock
-            raise ValueError("Every answer block requires at least one citation")
-        for citation_id in block.citation_ids:
-            registry.require(citation_id)
+        if not block.evidence_ids:  # pragma: no cover - enforced by AnswerBlock
+            raise ValueError("Every answer block requires at least one evidence_id")
+        for evidence_id in block.evidence_ids:
+            registry.require_evidence(evidence_id)
 
 
 def _render_citation(citation: Citation) -> str:
@@ -150,8 +188,9 @@ def render_answer(answer: FinalAnswer, registry: CitationRegistry) -> str:
     for block in answer.answer_blocks:
         marker = "（推断）" if block.claim_type == "inference" else ""
         citations = "；".join(
-            _render_citation(registry.require(citation_id))
-            for citation_id in block.citation_ids
+            _render_citation(citation)
+            for evidence_id in block.evidence_ids
+            for citation in registry.require_evidence(evidence_id)
         )
         lines.append(f"{marker}{block.text} [{citations}]")
     if answer.status == "insufficient_evidence" and not lines:

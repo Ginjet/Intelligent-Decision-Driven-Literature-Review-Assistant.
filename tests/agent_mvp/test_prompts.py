@@ -18,7 +18,7 @@ def test_react_prompt_separates_navigation_evidence_and_citations() -> None:
         "read_node_text",
         "node_id",
         "evidence_id",
-        "citation_id",
+        "observation_id",
         "doc_id",
         "document_revision",
         "insufficient_evidence",
@@ -34,7 +34,7 @@ def test_finalize_prompt_repeats_evidence_boundary_rules() -> None:
         "root_nodes",
         "node_id",
         "evidence_id",
-        "citation_id",
+        "observation_id",
         "doc_id",
         "document_revision",
         "insufficient_evidence",
@@ -42,7 +42,7 @@ def test_finalize_prompt_repeats_evidence_boundary_rules() -> None:
         assert term in FINALIZE_PROMPT
 
     assert "are not evidence" in FINALIZE_PROMPT
-    assert "no registered citations" in FINALIZE_PROMPT
+    assert "no supporting observations" in FINALIZE_PROMPT
 
 
 def test_query_planner_requires_evidence_after_navigation() -> None:

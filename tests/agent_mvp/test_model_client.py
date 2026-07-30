@@ -360,7 +360,7 @@ def test_append_tool_result_preserves_call_id_and_adds_image(
             {
                 "media_type": "image/png",
                 "data_base64": "aW1hZ2U=",
-                "citation_id": "cite_001",
+                "observation_id": "obs_001",
             }
         ],
     )
