@@ -1,0 +1,370 @@
+# 本文件中的赋值是项目当前默认值；每项注释同时列出合法取值及其含义。
+# 用途：声明统一配置文件的结构版本，供加载器选择并校验配置格式。
+# 可选值：仅 1，表示当前统一配置格式；其他整数会被加载器拒绝。默认值：1。
+config_version = 1
+
+# Agent 模型选择与模型 Profile 配置。
+[agent.model]
+# 用途：选择 Agent 本次运行实际加载的模型 Profile。
+# 可选值：gpt（使用下方 OpenAI Profile）或 deepseek（使用下方 DeepSeek Profile）。 默认值：gpt。
+active_profile = "gpt"
+
+# OpenAI Agent 模型 Profile。
+[agent.model.profiles.gpt]
+
+# 用途：指定 GPT Profile 调用的生成模型，负责 Agent 决策、工具调用和最终回答。
+# 可选值：任意非空 LiteLLM/OpenAI 模型名；gpt-5.5 表示当前默认 Agent 模型。 默认值：gpt-5.5。
+model = "gpt-5.5"
+
+# 用途：指定 GPT Profile 发送模型请求的 API 根地址。
+# 可选值：任意非空 HTTP(S) API 根地址；该值表示直连 OpenAI v1 API。 默认值：https://api.openai.com/v1。
+base_url = "https://api.openai.com/v1"
+
+# 用途：指定 GPT Profile 与模型服务通信时使用的接口协议。
+# 可选值：仅 responses，表示使用 Responses API；Agent 当前不接受 chat_completions。 默认值：responses。
+wire_api = "responses"
+
+# 用途：控制 GPT Profile 在单次模型请求中投入的推理强度。
+# 可选值：low（低推理量）、medium（中等）、high（高）或 xhigh（最高）；须受所选模型支持。 默认值：xhigh。
+reasoning_effort = "xhigh"
+
+# 用途：控制 GPT Profile 是否允许模型供应商保存请求或响应。
+# 可选值：true（允许模型服务保存请求）或 false（不允许保存）。 默认值：false。
+store = false
+
+# 用途：指定 GPT Profile 从哪个环境变量读取 API Key，避免在 TOML 中保存密钥。
+# 可选值：任意非空环境变量名；此处表示从 OPENAI_API_KEY 读取密钥。 默认值：OPENAI_API_KEY。
+api_key_env = "OPENAI_API_KEY"
+
+# 用途：选择 GPT Profile 的结构化输出约束方式，供 Agent 可靠解析模型响应。
+# 可选值：json_schema（按 JSON Schema 严格输出）或 json_object（仅保证 JSON 对象）。 默认值：json_schema。
+structured_output = "json_schema"
+
+
+# OpenAI Agent 模型能力开关。
+[agent.model.profiles.gpt.capabilities]
+
+# 用途：声明 GPT Profile 是否支持 Agent 工具调用；关闭后模型不能访问 PageIndex 工具。
+# 可选值：true（允许 Agent 发起工具调用）或 false（模型只能生成文本结果）。 默认值：true。
+tool_calling = true
+
+# 用途：声明 GPT Profile 是否支持视觉输入，决定 Agent 能否向模型发送页面或资产图片。
+# 可选值：true（允许发送页面或资产图片）或 false（禁用视觉输入工具）。 默认值：true。
+vision = true
+
+
+# DeepSeek Agent 模型 Profile。
+[agent.model.profiles.deepseek]
+# 用途：指定 DeepSeek Profile 调用的生成模型，负责 Agent 决策、工具调用和最终回答。
+# 可选值：任意非空 LiteLLM 模型名；deepseek/ 前缀表示由 LiteLLM 路由到 DeepSeek。 默认值：deepseek/deepseek-v4-flash。
+model = "deepseek/deepseek-v4-flash"
+
+# 用途：指定 DeepSeek Profile 发送模型请求的 API 根地址。
+# 可选值：任意非空 HTTP(S) API 根地址；该值表示直连 DeepSeek API。 默认值：https://api.deepseek.com。
+base_url = "https://api.deepseek.com"
+
+# 用途：指定 DeepSeek Profile 在 Agent 内部采用的模型接口协议。
+# 可选值：仅 responses，表示 Agent 使用 Responses 结构并由 LiteLLM 转换供应商协议。 默认值：responses。
+wire_api = "responses"
+
+# 用途：控制 DeepSeek Profile 是否允许模型供应商保存请求或响应。
+# 可选值：true（允许模型服务保存请求）或 false（不允许保存）。 默认值：false。
+store = false
+
+# 用途：指定 DeepSeek Profile 从哪个环境变量读取 API Key，避免在 TOML 中保存密钥。
+# 可选值：任意非空环境变量名；此处表示从 DEEPSEEK_API_KEY 读取密钥。 默认值：DEEPSEEK_API_KEY。
+api_key_env = "DEEPSEEK_API_KEY"
+
+# 用途：选择 DeepSeek Profile 的结构化输出方式，供 Agent 校验模型响应。
+# 可选值：json_schema（严格 Schema）或 json_object（JSON 对象并由本地 Pydantic 校验）。 默认值：json_object。
+structured_output = "json_object"
+
+# DeepSeek Agent 模型能力开关。
+[agent.model.profiles.deepseek.capabilities]
+# 用途：声明 DeepSeek Profile 是否支持 Agent 工具调用；关闭后模型不能访问 PageIndex 工具。
+# 可选值：true（允许 Agent 发起工具调用）或 false（模型只能生成文本结果）。 默认值：true。
+tool_calling = true
+
+# 用途：声明 DeepSeek Profile 是否支持视觉输入，决定 Agent 能否向模型发送图片。
+# 可选值：true（允许视觉输入）或 false（禁用视觉输入；当前 DeepSeek Profile 使用此值）。 默认值：false。
+vision = false
+
+# Agent 访问 PageIndex HTTP API 的设置。
+[agent.pageindex]
+# 用途：指定 ReAct Agent 调用 PageIndex HTTP API 时使用的服务根地址。
+# 可选值：任意非空 HTTP(S) 根地址；该值表示访问本机 8000 端口的 PageIndex。 默认值：http://127.0.0.1:8000。
+base_url = "http://127.0.0.1:8000"
+
+# 用途：限制 Agent 等待单次 PageIndex HTTP 请求完成的最长时间。
+# 可选值：大于 0 的整数或小数秒数；数值越大越能容忍耗时的解析和证据请求。 默认值：120。
+timeout_seconds = 120
+
+# Agent 单次问答的运行限制。
+[agent.runtime]
+# 用途：限制一次问答中 Agent 可执行的思考、检索和证据操作总次数，防止无限循环。
+# 可选值：大于 0 的整数；表示一次问答最多执行多少个 Agent 动作。 默认值：12。
+max_agent_actions = 12
+
+# 用途：限制 Agent 连续执行但没有新增证据的次数，达到阈值后触发收尾。
+# 可选值：大于 0 的整数；表示连续多少次无新增证据后强制收尾。 默认值：3。
+max_no_progress_actions = 3
+
+# 用途：控制每批交给 Agent 评估的候选节点数量，影响决策粒度和上下文大小。
+# 可选值：大于 0 的整数；表示每批交给 Agent 判断的候选节点数。 默认值：5。
+candidate_batch_size = 5
+
+# Agent Trace 输出设置。
+[agent.trace]
+# 用途：控制终端输出的 Agent Trace 详细程度，便于观察运行过程或深入调试。
+# 可选值：summary（终端只显示摘要）或 full（终端显示完整脱敏事件）。 默认值：summary。
+console_detail = "summary"
+
+# 用途：控制是否把脱敏后的完整 Agent Trace 保存为 JSON 运行记录。
+# 可选值：true（保存脱敏 JSON Trace）或 false（不落盘 Trace）。 默认值：true。
+save_json = true
+
+# 用途：指定 Agent JSON Trace 的落盘目录，使运行记录集中在本地工作区。
+# 可选值：任意非空相对或绝对目录路径；建议使用 .local/agent-runs 保存本地运行记录。 默认值：.local/agent-runs。
+output_dir = ".local/agent-runs"
+
+# PageIndex 生成目录树元数据时使用的 LLM 设置。
+[pageindex.enrichment]
+# 用途：指定 PageIndex 构建目录树、摘要和文档描述时调用的增强 LLM。
+# 可选值：空字符串（不启用依赖 LLM 的增强）或任意 LiteLLM 模型名（启用该模型）。 默认值：空（未配置）。
+model = ""
+
+# 用途：指定 PageIndex 增强 LLM 的 API 根地址，用于连接供应商或兼容服务。
+# 可选值：空字符串（使用供应商默认地址）或 HTTP(S) API 根地址（使用自定义服务）。 默认值：空（未配置）。
+base_url = ""
+
+# 用途：指定 PageIndex 增强 LLM 使用的请求协议。
+# 可选值：chat_completions（Chat Completions 协议）或 responses（Responses 协议）。 默认值：chat_completions。
+wire_api = "chat_completions"
+# 用途：控制 PageIndex 增强 LLM 在目录和摘要生成时投入的推理强度。
+# 可选值：空字符串（服务端默认）或供应商支持的 low、medium、high、xhigh 等推理强度。 默认值：空（未配置）。
+reasoning_effort = ""
+
+# 用途：控制 PageIndex 增强请求是否允许模型供应商保存请求或响应。
+# 可选值：true（允许模型服务保存请求）或 false（不允许保存）。 默认值：false。
+store = false
+
+# 用途：指定 PageIndex 增强 LLM 从哪个环境变量读取 API Key，避免在 TOML 中保存密钥。
+# 可选值：空字符串（不显式传密钥）或任意环境变量名；此处从 OPENAI_API_KEY 读取。 默认值：OPENAI_API_KEY。
+api_key_env = "OPENAI_API_KEY"
+
+# 用途：控制检测 PDF 是否含目录时读取的前置页数，影响目录识别范围和调用成本。
+# 可选值：大于 0 的整数页数；表示检查文档目录时读取的前置页数。 默认值：20。
+toc_check_page_num = 20
+
+# 用途：限制索引树单个节点覆盖的页数，避免节点范围过大而降低定位精度。
+# 可选值：大于 0 的整数页数；表示单个树节点最多覆盖多少页。 默认值：10。
+max_page_num_each_node = 10
+
+# 用途：限制索引树单个节点容纳的文本 token 数，控制摘要质量和模型上下文大小。
+# 可选值：大于 0 的整数 token 数；表示单个树节点允许包含的文本上限。 默认值：20000。
+max_token_num_each_node = 20000
+
+
+# PDF 解析器设置。
+[pageindex.parser]
+# 用途：选择 PDF 的首选解析策略，决定使用内置解析器还是 MinerU。
+# 可选值：native（内置文本提取）、mineru（强制 MinerU，失败即报错）或 auto（先 MinerU 后回退）。 默认值：native。
+pdf_parser = "native"
+
+# 用途：选择 MinerU 首次解析 PDF 时使用的执行后端。
+# 可选值：pipeline（MinerU 传统流水线）或 hybrid-engine（混合引擎并使用批处理比例）。 默认值：pipeline。
+mineru_backend = "pipeline"
+
+# 用途：指定首选 MinerU 后端失败后是否以及如何进行 MinerU 内部重试。
+# 可选值：pipeline（首选 MinerU 后端失败时重试流水线）或 none（不重试其他 MinerU 后端）。 默认值：pipeline。
+mineru_fallback_backend = "pipeline"
+
+# 用途：指定 auto 模式下所有 MinerU 尝试失败后使用的 PageIndex 备用解析器。
+# 可选值：仅 native，表示 auto 模式中 MinerU 全部失败后使用内置解析器。 默认值：native。
+fallback_parser = "native"
+
+# 用途：控制 MinerU hybrid-engine 的混合批处理比例，以平衡吞吐量和资源占用。
+# 可选值：大于 0 的整数；仅 hybrid-engine 使用，数值表示 MinerU 混合批处理比例。 默认值：8。
+mineru_hybrid_batch_ratio = 8
+
+# 用途：选择将 MinerU 解析结果转换为 PageIndex 层次索引树的构建器。
+# 可选值：flash（使用新层次树构建器）或 legacy（使用旧 PageIndex 树构建流程）。 默认值：flash。
+mineru_tree_builder = "flash"
+
+# BM25 检索设置。
+[pageindex.search.bm25]
+# 用途：选择 BM25 关键词索引和打分的实现方式，影响索引格式与运行依赖。
+# 可选值：lucene（增量 SQLite/Lucene 风格实现）或 bm25s（使用 bm25s 持久化索引）。 默认值：lucene。
+method = "lucene"
+
+# 用途：控制词频增加对 BM25 得分的边际增益，影响重复关键词的权重。
+# 可选值：大于等于 0 的数；越大越保留高词频带来的增益，常用范围约 1.2 至 2.0。 默认值：1.5。
+k1 = 1.5
+
+# 用途：控制 BM25 对长短文档的归一化程度，避免长文本因包含更多词而天然占优。
+# 可选值：0 至 1；0 不做文档长度归一化，1 完全按文档长度归一化。 默认值：0.75。
+b = 0.75
+
+# 用途：提高节点标题词在 BM25 文本中的重复权重，增强标题精确命中的排名。
+# 可选值：大于等于 0 的整数；标题字段中每个词的 BM25 重复权重。默认值：3。
+title_weight = 3
+
+# 用途：提高完整标题路径词的重复权重，使祖先章节语义参与当前节点的关键词排名。
+# 可选值：大于等于 0 的整数；完整标题路径中每个词的 BM25 重复权重。默认值：2。
+title_path_weight = 2
+
+# 用途：设置正文和普通字段词的基础重复权重，作为标题权重的对照基线。
+# 可选值：大于等于 0 的整数；正文及其他普通字段中每个词的 BM25 重复权重。默认值：1。
+default_weight = 1
+
+# 用途：按用户请求的 top_k 扩大 BM25 内部候选池，为后续融合和重排保留余量。
+# 可选值：大于 0 的整数；将请求 top_k 扩大为内部候选池时使用的倍数。默认值：5。
+candidate_multiplier = 5
+
+# 用途：设置 BM25 内部候选池的最小规模，避免小 top_k 导致召回池过窄。
+# 可选值：大于 0 的整数；内部 BM25 候选池即使 top_k 很小时也至少保留的数量。默认值：50。
+candidate_min = 50
+
+# 用途：控制不同 BM25 粒度结果做倒数排名融合时的平滑程度。
+# 可选值：大于 0 的整数；BM25 多粒度结果做 RRF 融合时使用的平滑常数。默认值：60。
+rrf_k = 60
+
+# 用途：限制单条 BM25 命中摘要的字符长度，控制响应体和 Agent 上下文大小。
+# 可选值：大于 0 的整数字符数；单条搜索摘要允许返回的最大长度。默认值：1000。
+snippet_max_chars = 1000
+
+# 用途：限制单条 BM25 摘要拼接的命中片段数，避免零散片段挤占上下文。
+# 可选值：大于 0 的整数；单条搜索摘要最多拼接的命中文本片段数。默认值：2。
+snippet_max_fragments = 2
+
+# 用途：控制 Semantic 候选池额外并入多少条 BM25 结果，以补充关键词召回。
+# 可选值：0（不并入 BM25 候选）或正整数（向 Semantic 候选池追加 Top-N BM25 结果）。 默认值：0。
+union_top_k = 0
+
+# 用途：控制 Semantic 通道不可用时是否允许使用 BM25 结果继续完成检索。
+# 可选值：true（Semantic 不可用时允许回退 BM25）或 false（直接报告 Semantic 不可用）。 默认值：true。
+fallback_enabled = true
+
+# 向量检索设置。
+[pageindex.search.embedding]
+# 用途：选择查询和节点向量的生成后端，决定是否启用 Semantic 检索。
+# 可选值：ollama（当前已实现的本地服务）、none（禁用向量检索）、openai-compatible 或 huggingface（已通过配置校验但当前协调器尚未实现）。 默认值：ollama。
+provider = "ollama"
+
+# 用途：指定 Embedding 提供方实际加载或调用的向量模型。
+# 可选值：provider=none 时可为空，否则为提供方支持的非空模型名；此处使用 Ollama qwen3 模型。 默认值：qwen3-embedding:0.6b。
+model = "qwen3-embedding:0.6b"
+
+# 用途：指定 Embedding 服务地址；留空时由所选提供方使用其默认地址。
+# 可选值：空字符串（Ollama 使用 PAGEINDEX_OLLAMA_BASE_URL 或本机默认）或 HTTP(S) 服务地址。 默认值：空（未配置）。
+endpoint = ""
+
+# 用途：指定 Embedding 提供方从哪个环境变量读取服务鉴权凭据。
+# 可选值：空字符串（服务无需鉴权）或保存凭据的环境变量名（由对应 provider 使用）。 默认值：空（未配置）。
+credential_env = ""
+
+# 用途：声明 Embedding 模型输出的向量维度，用于创建和校验 FAISS 索引。
+# 可选值：大于 0 的整数，且必须与模型实际向量维度一致；维度不符会使索引构建失败。 默认值：1024。
+dimensions = 1024
+
+# 用途：限制单次 Embedding 服务请求的最长等待时间。
+# 可选值：大于 0 的整数或小数秒数；表示单次 Embedding HTTP 请求超时。 默认值：30。
+timeout = 30
+
+# 用途：控制一次发送给 Embedding 模型的文本条数，影响吞吐量和内存占用。
+# 可选值：大于 0 的整数；表示一次提交给 Embedding 服务的文本数量。 默认值：16。
+batch_size = 16
+
+# 用途：为用户查询添加检索任务指令，使查询向量更适合证据召回。
+# 可选值：任意非空文本（ollama 必填）或空字符串（仅非 ollama provider 可用）；用于构造查询向量指令。 默认值：Given a user question, retrieve relevant documents or sections that provide evidence for answering it.。
+query_instruction = "Given a user question, retrieve relevant documents or sections that provide evidence for answering it."
+
+# 用途：选择 FAISS 向量检索运行设备，影响索引搜索速度和硬件占用。
+# 可选值：cpu（强制 CPU）、gpu（强制 GPU）或 auto（有可用 GPU 时自动选择，否则 CPU）。 默认值：cpu。
+faiss_device = "cpu"
+
+
+# 分层检索和候选路由设置。
+[pageindex.search.routing]
+# 用途：限制文档层检索保留的候选数，为后续节点路由提供文档先验。
+# 可选值：0（不保留文档层候选）或正整数（文档层最多保留的候选数）。 默认值：20。
+document_candidates = 20
+
+# 用途：限制章节分支层保留的候选数，决定向下展开哪些索引树分支。
+# 可选值：0（不保留分支候选）或正整数（分支层最多保留的候选数）。 默认值：30。
+branch_candidates = 30
+
+# 用途：限制不经过分支展开而直接召回的叶节点数量，保留精确命中通道。
+# 可选值：0（禁用直接叶节点通道）或正整数（该通道最多保留的候选数）。 默认值：40。
+direct_leaf_candidates = 40
+
+# 用途：限制向量检索直接召回的叶节点数量，控制 Semantic 通道候选池规模。
+# 可选值：0（禁用 Semantic 叶节点通道）或正整数（该通道最多保留的候选数）。 默认值：40。
+semantic_leaf_candidates = 40
+
+# 用途：限制从命中分支展开并路由后保留的叶节点数量。
+# 可选值：0（不保留路由后叶节点）或正整数（路由后最多保留的候选数）。 默认值：40。
+routed_leaf_candidates = 40
+
+# 用途：限制每个命中分支可展开检查的后代节点总数，防止大分支耗尽候选预算。
+# 可选值：大于 0 的整数；表示每个命中分支最多展开多少个后代节点。 默认值：50。
+branch_descendant_limit = 50
+
+# 用途：限制分支命中后沿索引树向下展开的层数，控制搜索范围和成本。
+# 可选值：0（不向下展开）或正整数（分支检索允许展开的最大层数）。 默认值：4。
+branch_max_depth = 4
+
+# 用途：对更深层的路由候选施加分数衰减，平衡父级命中与深层细节。
+# 可选值：0 至 1；0 表示深层节点分数衰减为零，1 表示不随深度衰减。 默认值：0.85。
+depth_decay = 0.85
+
+# 用途：为文档层命中增加融合先验，使高相关文档中的节点获得额外权重。
+# 可选值：大于等于 0 的数；0 不增加文档先验，正数提高文档层结果的融合权重。 默认值：0.0。
+document_prior = 0.0
+
+# 用途：控制文档、分支、直接叶节点和 Semantic 通道做 RRF 融合时的平滑程度。
+# 可选值：大于 0 的整数；RRF 常数越大，各通道的名次差异对融合分数影响越平缓。 默认值：60。
+fusion_rrf_k = 60
+
+
+# 本地重排模型设置。
+[pageindex.search.reranker]
+# 用途：选择候选段落的重排后端，决定是否启用第二阶段相关性排序。
+# 可选值：huggingface（加载本地/Hub Transformers 模型）或 none（禁用；同时必须 required=false）。 默认值：huggingface。
+provider = "huggingface"
+
+# 用途：指定重排后端加载的 Hugging Face 模型或本地模型目录。
+# 可选值：provider=none 时可为空，否则为非空 Hugging Face 模型 ID 或本地模型路径。 默认值：Qwen/Qwen3-Reranker-0.6B。
+model = "Qwen/Qwen3-Reranker-0.6B"
+
+# 用途：固定重排模型的版本，避免上游模型更新导致排序结果漂移。
+# 可选值：provider=none 时可为空，否则为非空分支、标签或提交哈希；固定哈希可保证可复现。 默认值：e61197ed45024b0ed8a2d74b80b4d909f1255473。
+revision = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+
+# 用途：告诉重排模型应按什么证据标准判断查询与候选段落的相关性。
+# 可选值：任意非空文本（required=true 时必填）；用于说明什么样的段落应排在前面。 默认值：Given a user question, rank passages that provide direct evidence for answering it or determining that it is unsupported or unanswerable. Prefer direct evidence over passages that are merely topically related.。
+instruction = "Given a user question, rank passages that provide direct evidence for answering it or determining that it is unsupported or unanswerable. Prefer direct evidence over passages that are merely topically related."
+
+# 用途：限制重排模型对单个查询与段落组合处理的最大 token 长度。
+# 可选值：大于 0 的整数 token 数；超过该长度的查询-段落输入会被截断。 默认值：1024。
+max_length = 1024
+
+# 用途：控制重排推理批次大小，以平衡吞吐量和显存或内存消耗。
+# 可选值：大于 0 的整数；越大吞吐越高但显存或内存占用也越大。 默认值：4。
+batch_size = 4
+
+# 用途：选择重排模型权重和计算所使用的数值精度。
+# 可选值：auto（按设备选择）、float16/fp16、float32/fp32 或 bfloat16/bf16（两组别名含义相同）。 默认值：auto。
+dtype = "auto"
+
+# 用途：限制从第一阶段检索结果中送入重排模型的最大候选数量。
+# 可选值：大于 0 的整数；表示最多将多少个检索候选送入 Reranker。 默认值：40。
+candidates = 40
+
+# 用途：决定后端启动时是否把重排模型可用性作为硬性条件。
+# 可选值：true（启动时必须成功预加载 Reranker）或 false（允许 Reranker 不可用）。 默认值：true。
+required = true
+
+# 用途：决定调用方未显式指定时，重排失败能否返回未重排的降级结果。
+# 可选值：true（调用方未指定时也允许返回未重排结果）或 false（默认要求完整质量路径）。 默认值：false。
+allow_degraded = false

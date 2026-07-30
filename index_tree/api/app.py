@@ -12,6 +12,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 
+from ..config import load_project_environment
+
 from index_tree.domain.errors import PageIndexError
 from index_tree.runtime import Runtime
 
@@ -205,7 +207,7 @@ def error_response(error: PageIndexError) -> tuple[int, dict[str, Any]]:
 
 
 def _workspace_from_environment() -> Path:
-    value = os.environ.get("PAGEINDEX_WORKSPACE", "workspace").strip()
+    value = load_project_environment().get("PAGEINDEX_WORKSPACE", "workspace").strip()
     if not value:
         value = "workspace"
     return Path(value)

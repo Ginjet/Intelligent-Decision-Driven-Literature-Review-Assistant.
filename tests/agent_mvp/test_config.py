@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -5,9 +6,16 @@ import pytest
 from examples.react_agent.config import ConfigError, load_agent_config
 
 
-def test_load_agent_config_reads_toml_and_api_key(
-    tmp_path: Path, monkeypatch
-) -> None:
+@pytest.fixture(autouse=True)
+def _isolate_pageindex_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep repository-local defaults from leaking into temporary config tests."""
+
+    for name in tuple(os.environ):
+        if name.startswith("PAGEINDEX_"):
+            monkeypatch.delenv(name, raising=False)
+
+
+def test_load_agent_config_reads_toml_and_api_key(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "agent.toml"
     path.write_text(
         """
@@ -231,3 +239,103 @@ structured_output = "json_object"
     config = load_agent_config(path, environ={"DEEPSEEK_KEY": "secret"})
 
     assert config.model.structured_output == "json_object"
+
+
+def test_load_agent_config_reads_unified_project_toml(tmp_path: Path) -> None:
+    path = tmp_path / "pageindex.toml"
+    path.write_text(
+        """
+config_version = 1
+
+[agent.model]
+active_profile = "gpt"
+
+[agent.model.profiles.gpt]
+model = "gpt-5.5"
+base_url = "https://api.openai.com/v1"
+wire_api = "responses"
+api_key_env = "OPENAI_API_KEY"
+
+[agent.pageindex]
+base_url = "http://127.0.0.1:8000"
+
+[pageindex.parser]
+pdf_parser = "native"
+""".strip(),
+        encoding="utf-8",
+    )
+
+    config = load_agent_config(path, environ={"OPENAI_API_KEY": "secret"})
+
+    assert config.model.model == "gpt-5.5"
+    assert config.pageindex.base_url == "http://127.0.0.1:8000"
+
+
+def test_agent_environment_overrides_unified_profile_and_endpoint(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "pageindex.toml"
+    path.write_text(
+        """
+[agent.model]
+active_profile = "gpt"
+
+[agent.model.profiles.gpt]
+model = "gpt-5.5"
+base_url = "https://api.openai.com/v1"
+wire_api = "responses"
+api_key_env = "OPENAI_API_KEY"
+
+[agent.model.profiles.deepseek]
+model = "deepseek/deepseek-v4-flash"
+base_url = "https://api.deepseek.com"
+wire_api = "responses"
+api_key_env = "DEEPSEEK_API_KEY"
+""".strip(),
+        encoding="utf-8",
+    )
+
+    config = load_agent_config(
+        path,
+        environ={
+            "PAGEINDEX_AGENT_PROFILE": "deepseek",
+            "PAGEINDEX_AGENT_MODEL": "deepseek/deepseek-chat",
+            "PAGEINDEX_API_BASE_URL": "http://localhost:9000/",
+            "DEEPSEEK_API_KEY": "secret",
+        },
+    )
+
+    assert config.model.model == "deepseek/deepseek-chat"
+    assert config.model.base_url == "https://api.deepseek.com"
+    assert config.pageindex.base_url == "http://localhost:9000"
+
+
+def test_agent_default_config_path_can_come_from_shared_dotenv(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    path = config_dir / "custom.toml"
+    path.write_text(
+        """
+[agent.model]
+model = "m"
+base_url = "https://example.test/v1"
+wire_api = "responses"
+api_key_env = "TEST_KEY"
+""".strip(),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text(
+        "PAGEINDEX_CONFIG_FILE=config/custom.toml\n",
+        encoding="utf-8",
+    )
+    (config_dir / ".env").write_text("TEST_KEY=secret\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PAGEINDEX_CONFIG_FILE", raising=False)
+    monkeypatch.delenv("TEST_KEY", raising=False)
+
+    config = load_agent_config()
+
+    assert config.model.model == "m"
+    assert config.model.api_key == "secret"

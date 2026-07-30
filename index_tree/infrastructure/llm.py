@@ -5,56 +5,55 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 import litellm
-from dotenv import load_dotenv
 
+from ..config import load_project_environment, load_settings
 from ..domain.tree import structure_to_list
 
-
-load_dotenv()
-
-if not os.getenv("OPENAI_API_KEY"):
-    for alias in ("DEEPSEEK_API_KEY", "CHATGPT_API_KEY"):
-        if os.getenv(alias):
-            os.environ["OPENAI_API_KEY"] = os.environ[alias]
-            break
 
 litellm.drop_params = True
 
 
 def _llm_runtime_profile() -> dict[str, object]:
-    wire_api = os.getenv("PAGEINDEX_LLM_WIRE_API", "chat_completions").strip().lower()
-    reasoning_effort = os.getenv("PAGEINDEX_LLM_REASONING_EFFORT", "").strip()
-    store_value = os.getenv("PAGEINDEX_LLM_STORE")
-    store = None
-    if store_value is not None:
-        store = store_value.strip().lower() in {"1", "true", "yes", "on"}
+    settings = load_settings()
+    environment = load_project_environment()
+    api_key = environment.get(settings.llm_api_key_env, "").strip()
+    if not api_key and settings.llm_api_key_env == "OPENAI_API_KEY":
+        api_key = next(
+            (
+                environment[name].strip()
+                for name in ("DEEPSEEK_API_KEY", "CHATGPT_API_KEY")
+                if environment.get(name, "").strip()
+            ),
+            "",
+        )
     return {
-        "wire_api": wire_api,
-        "base_url": os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL") or None,
-        "reasoning_effort": reasoning_effort or None,
-        "store": store,
+        "wire_api": settings.llm_wire_api,
+        "base_url": settings.llm_base_url or None,
+        "reasoning_effort": settings.llm_reasoning_effort or None,
+        "store": settings.llm_store,
+        "api_key": api_key or None,
     }
 
 
 def _responses_kwargs(
     model: str | None,
     messages: Sequence[Mapping[str, object]],
+    profile: Mapping[str, object],
     max_output_tokens: int | None = None,
 ) -> dict[str, object]:
-    profile = _llm_runtime_profile()
     kwargs: dict[str, object] = {"model": model, "input": list(messages)}
     if profile["base_url"]:
         kwargs["base_url"] = profile["base_url"]
     if profile["reasoning_effort"]:
         kwargs["reasoning"] = {"effort": profile["reasoning_effort"]}
-    if profile["store"] is not None:
-        kwargs["store"] = profile["store"]
+    kwargs["store"] = profile["store"]
+    if profile["api_key"]:
+        kwargs["api_key"] = profile["api_key"]
     if max_output_tokens is not None:
         kwargs["max_output_tokens"] = max_output_tokens
     return kwargs
@@ -94,13 +93,15 @@ def llm_completion(
         if chat_history
         else [{"role": "user", "content": prompt}]
     )
+    profile = _llm_runtime_profile()
     for attempt in range(10):
         try:
-            if _llm_runtime_profile()["wire_api"] == "responses":
+            if profile["wire_api"] == "responses":
                 response = litellm.responses(
                     **_responses_kwargs(
                         model,
                         messages,
+                        profile,
                         max_output_tokens=max_output_tokens,
                     )
                 )
@@ -112,6 +113,9 @@ def llm_completion(
                     "messages": messages,
                     "temperature": 0,
                 }
+                for key in ("base_url", "api_key", "reasoning_effort", "store"):
+                    if profile[key] is not None:
+                        completion_kwargs[key] = profile[key]
                 if max_output_tokens is not None:
                     completion_kwargs["max_tokens"] = max_output_tokens
                 response = litellm.completion(**completion_kwargs)
@@ -134,18 +138,23 @@ async def llm_acompletion(model: str | None, prompt: str) -> str:
     if model:
         model = model.removeprefix("litellm/")
     messages = [{"role": "user", "content": prompt}]
+    profile = _llm_runtime_profile()
     for attempt in range(10):
         try:
-            if _llm_runtime_profile()["wire_api"] == "responses":
+            if profile["wire_api"] == "responses":
                 response = await litellm.aresponses(
-                    **_responses_kwargs(model, messages)
+                    **_responses_kwargs(model, messages, profile)
                 )
                 return response.output_text
-            response = await litellm.acompletion(
-                model=model,
-                messages=messages,
-                temperature=0,
-            )
+            completion_kwargs: dict[str, object] = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0,
+            }
+            for key in ("base_url", "api_key", "reasoning_effort", "store"):
+                if profile[key] is not None:
+                    completion_kwargs[key] = profile[key]
+            response = await litellm.acompletion(**completion_kwargs)
             return response.choices[0].message.content
         except Exception as exc:
             logging.error("Error: %s", exc)
@@ -215,7 +224,9 @@ def _node_summary_source(node: Mapping[str, Any]) -> str:
     raise ValueError("node has no text, child content, or title to summarize")
 
 
-async def generate_node_summary(node: Mapping[str, Any], model: str | None = None) -> str:
+async def generate_node_summary(
+    node: Mapping[str, Any], model: str | None = None
+) -> str:
     source = _node_summary_source(node)
     prompt = f"""You are given a part of a document, your task is to generate a description of the partial document about what are main points covered in the partial document.
 

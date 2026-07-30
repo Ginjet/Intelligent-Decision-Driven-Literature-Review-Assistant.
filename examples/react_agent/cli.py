@@ -119,8 +119,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("agent.toml"),
-        help="Path to the local Agent TOML configuration",
+        default=None,
+        help="Path to the shared PageIndex TOML configuration",
     )
     return parser
 

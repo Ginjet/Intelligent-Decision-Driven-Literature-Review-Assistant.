@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+from dotenv import dotenv_values
 
 
 DEFAULT_RERANKER_MODEL = "Qwen/Qwen3-Reranker-0.6B"
@@ -16,6 +18,61 @@ DEFAULT_RERANKER_INSTRUCTION = (
     "answering it or determining that it is unsupported or unanswerable. "
     "Prefer direct evidence over passages that are merely topically related."
 )
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "pageindex.toml"
+
+
+def _environment_anchor() -> Path:
+    candidate = Path.cwd() / "pageindex.toml"
+    if candidate.is_file() or candidate.with_name(".env").is_file():
+        return candidate
+    return DEFAULT_CONFIG_PATH
+
+
+def _default_config_path() -> Path:
+    candidate = Path.cwd() / "pageindex.toml"
+    return candidate if candidate.is_file() else DEFAULT_CONFIG_PATH
+
+
+def load_project_environment(
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Load the shared dotenv file, then overlay the process environment."""
+
+    if environ is not None:
+        return dict(environ)
+    source = _environment_anchor() if config_path is None else Path(config_path)
+    environment: dict[str, str] = {}
+    env_path = source.resolve().with_name(".env")
+    if env_path.is_file():
+        try:
+            parsed = dotenv_values(env_path, interpolate=False)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Could not load environment file: {env_path}") from exc
+        environment.update(
+            {
+                key: value
+                for key, value in parsed.items()
+                if isinstance(key, str) and isinstance(value, str)
+            }
+        )
+    environment.update(os.environ)
+    return environment
+
+
+def _resolve_config_path(
+    default_path: str | os.PathLike[str] | None,
+    environment: Mapping[str, str],
+) -> Path:
+    if default_path is not None:
+        return Path(default_path)
+    configured = environment.get("PAGEINDEX_CONFIG_FILE", "").strip()
+    if not configured:
+        return _default_config_path()
+    candidate = Path(configured)
+    return candidate if candidate.is_absolute() else Path.cwd() / candidate
 
 
 def _load_yaml(path: str | os.PathLike[str]) -> dict[str, Any]:
@@ -24,6 +81,132 @@ def _load_yaml(path: str | os.PathLike[str]) -> dict[str, Any]:
     if not isinstance(loaded, dict):
         raise ValueError("configuration file must contain a YAML object")
     return loaded
+
+
+def _load_project_toml(path: Path) -> dict[str, Any]:
+    try:
+        loaded = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"Could not load project config: {path}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError("project configuration must contain a TOML object")
+    unknown = set(loaded) - {"config_version", "agent", "pageindex"}
+    if unknown:
+        raise ValueError(f"Unknown project config keys: {unknown}")
+    if loaded.get("config_version", 1) != 1:
+        raise ValueError("config_version must be 1")
+    pageindex = loaded.get("pageindex", {})
+    if not isinstance(pageindex, dict):
+        raise ValueError("pageindex must be a TOML table")
+    return pageindex
+
+
+def _flatten_pageindex_config(values: Mapping[str, Any]) -> dict[str, Any]:
+    allowed_sections = {"enrichment", "parser", "search"}
+    unknown = set(values) - allowed_sections
+    if unknown:
+        raise ValueError(f"Unknown pageindex config sections: {unknown}")
+
+    flattened: dict[str, Any] = {}
+    section_prefixes = {
+        "enrichment": {
+            "model": "model",
+            "base_url": "llm_base_url",
+            "wire_api": "llm_wire_api",
+            "reasoning_effort": "llm_reasoning_effort",
+            "store": "llm_store",
+            "api_key_env": "llm_api_key_env",
+            "toc_check_page_num": "toc_check_page_num",
+            "max_page_num_each_node": "max_page_num_each_node",
+            "max_token_num_each_node": "max_token_num_each_node",
+        },
+        "parser": {
+            "pdf_parser": "pdf_parser",
+            "mineru_backend": "mineru_backend",
+            "mineru_fallback_backend": "mineru_fallback_backend",
+            "fallback_parser": "fallback_parser",
+            "mineru_hybrid_batch_ratio": "mineru_hybrid_batch_ratio",
+            "mineru_tree_builder": "mineru_tree_builder",
+        },
+    }
+    for section_name, key_map in section_prefixes.items():
+        section = values.get(section_name, {})
+        if not isinstance(section, Mapping):
+            raise ValueError(f"pageindex.{section_name} must be a TOML table")
+        unknown = set(section) - set(key_map)
+        if unknown:
+            raise ValueError(f"Unknown pageindex.{section_name} config keys: {unknown}")
+        flattened.update({key_map[key]: value for key, value in section.items()})
+
+    search = values.get("search", {})
+    if not isinstance(search, Mapping):
+        raise ValueError("pageindex.search must be a TOML table")
+    search_maps = {
+        "bm25": {
+            "method": "bm25_method",
+            "k1": "bm25_k1",
+            "b": "bm25_b",
+            "title_weight": "search_title_weight",
+            "title_path_weight": "search_title_path_weight",
+            "default_weight": "search_default_weight",
+            "candidate_multiplier": "search_candidate_multiplier",
+            "candidate_min": "search_candidate_min",
+            "rrf_k": "search_rrf_k",
+            "snippet_max_chars": "search_snippet_max_chars",
+            "snippet_max_fragments": "search_snippet_max_fragments",
+            "union_top_k": "bm25_union_top_k",
+            "fallback_enabled": "bm25_fallback_enabled",
+        },
+        "embedding": {
+            "provider": "embedding_provider",
+            "model": "embedding_model",
+            "endpoint": "embedding_endpoint",
+            "credential_env": "embedding_credential_env",
+            "dimensions": "embedding_dimensions",
+            "timeout": "embedding_timeout",
+            "batch_size": "embedding_batch_size",
+            "query_instruction": "embedding_query_instruction",
+            "faiss_device": "faiss_device",
+        },
+        "routing": {
+            "document_candidates": "search_document_candidates",
+            "branch_candidates": "search_branch_candidates",
+            "direct_leaf_candidates": "search_direct_leaf_candidates",
+            "semantic_leaf_candidates": "search_semantic_leaf_candidates",
+            "routed_leaf_candidates": "search_routed_leaf_candidates",
+            "branch_descendant_limit": "search_branch_descendant_limit",
+            "branch_max_depth": "search_branch_max_depth",
+            "depth_decay": "search_depth_decay",
+            "document_prior": "search_document_prior",
+            "fusion_rrf_k": "search_fusion_rrf_k",
+        },
+        "reranker": {
+            "provider": "reranker_provider",
+            "model": "reranker_model",
+            "revision": "reranker_revision",
+            "instruction": "reranker_instruction",
+            "max_length": "reranker_max_length",
+            "batch_size": "reranker_batch_size",
+            "dtype": "reranker_dtype",
+            "candidates": "reranker_candidates",
+            "required": "reranker_required",
+            "allow_degraded": "allow_degraded",
+        },
+    }
+    unknown = set(search) - set(search_maps)
+    if unknown:
+        raise ValueError(f"Unknown pageindex.search config sections: {unknown}")
+    for section_name, key_map in search_maps.items():
+        section = search.get(section_name, {})
+        if not isinstance(section, Mapping):
+            raise ValueError(f"pageindex.search.{section_name} must be a TOML table")
+        unknown = set(section) - set(key_map)
+        if unknown:
+            raise ValueError(
+                f"Unknown pageindex.search.{section_name} config keys: {unknown}"
+            )
+        flattened.update({key_map[key]: value for key, value in section.items()})
+    return flattened
 
 
 def _require_string(values: dict[str, Any], key: str) -> str:
@@ -64,9 +247,7 @@ def _parse_bool_env(value: str, env_name: str) -> bool:
         return True
     if normalized in {"0", "false", "no", "off"}:
         return False
-    raise ValueError(
-        f"{env_name} must be one of true/false, 1/0, yes/no, or on/off"
-    )
+    raise ValueError(f"{env_name} must be one of true/false, 1/0, yes/no, or on/off")
 
 
 def _validate_search_values(values: dict[str, Any]) -> None:
@@ -103,9 +284,7 @@ def _validate_search_values(values: dict[str, Any]) -> None:
     ):
         values[key] = _require_string(values, key)
 
-    if values["reranker_provider"] != "none" and not values[
-        "reranker_revision"
-    ]:
+    if values["reranker_provider"] != "none" and not values["reranker_revision"]:
         raise ValueError(
             "reranker_revision is required when reranker_provider is enabled"
         )
@@ -144,9 +323,10 @@ def _validate_search_values(values: dict[str, Any]) -> None:
     if faiss_device not in {"cpu", "gpu", "auto"}:
         raise ValueError("faiss_device must be one of ['auto', 'cpu', 'gpu']")
     values["faiss_device"] = faiss_device
-    if values["embedding_provider"] == "ollama" and not values[
-        "embedding_query_instruction"
-    ]:
+    if (
+        values["embedding_provider"] == "ollama"
+        and not values["embedding_query_instruction"]
+    ):
         raise ValueError(
             "embedding_query_instruction is required when embedding_provider is ollama"
         )
@@ -155,6 +335,11 @@ def _validate_search_values(values: dict[str, Any]) -> None:
 @dataclass(frozen=True, slots=True)
 class BackendSettings:
     model: str = ""
+    llm_base_url: str = ""
+    llm_wire_api: str = "chat_completions"
+    llm_reasoning_effort: str = ""
+    llm_store: bool = False
+    llm_api_key_env: str = "OPENAI_API_KEY"
     toc_check_page_num: int = 20
     max_page_num_each_node: int = 10
     max_token_num_each_node: int = 20_000
@@ -218,7 +403,21 @@ class BackendSettings:
     def __post_init__(self) -> None:
         values = self.to_dict()
         values["model"] = _require_string(values, "model")
-        values["mineru_tree_builder"] = _require_string(values, "mineru_tree_builder").casefold()
+        for key in (
+            "llm_base_url",
+            "llm_wire_api",
+            "llm_reasoning_effort",
+            "llm_api_key_env",
+        ):
+            values[key] = _require_string(values, key)
+        if values["llm_wire_api"] not in {"chat_completions", "responses"}:
+            raise ValueError(
+                "llm_wire_api must be one of ['chat_completions', 'responses']"
+            )
+        _require_bool(values, "llm_store")
+        values["mineru_tree_builder"] = _require_string(
+            values, "mineru_tree_builder"
+        ).casefold()
         if values["mineru_tree_builder"] not in {"flash", "legacy"}:
             raise ValueError("mineru_tree_builder must be one of ['flash', 'legacy']")
         _require_bool(values, "reranker_required")
@@ -245,6 +444,11 @@ class BackendSettings:
 
 _BACKEND_ENV_KEYS = {
     "model": ("PAGEINDEX_LLM_MODEL", "str"),
+    "llm_base_url": ("PAGEINDEX_LLM_BASE_URL", "str"),
+    "llm_wire_api": ("PAGEINDEX_LLM_WIRE_API", "str"),
+    "llm_reasoning_effort": ("PAGEINDEX_LLM_REASONING_EFFORT", "str"),
+    "llm_store": ("PAGEINDEX_LLM_STORE", "bool"),
+    "llm_api_key_env": ("PAGEINDEX_LLM_API_KEY_ENV", "str"),
     "pdf_parser": ("PAGEINDEX_PDF_PARSER", "str"),
     "mineru_backend": ("PAGEINDEX_MINERU_BACKEND", "str"),
     "mineru_fallback_backend": ("PAGEINDEX_MINERU_FALLBACK_BACKEND", "str"),
@@ -295,12 +499,16 @@ def load_settings(
     environ: Mapping[str, str] | None = None,
 ) -> BackendSettings:
     defaults = BackendSettings().to_dict()
-    config_path = (
-        Path(__file__).with_name("config.yaml")
-        if default_path is None
-        else Path(default_path)
+    initial_environment = load_project_environment(environ=environ)
+    config_path = _resolve_config_path(default_path, initial_environment)
+    environment = load_project_environment(
+        config_path=config_path,
+        environ=environ,
     )
-    configured = _load_yaml(config_path)
+    if config_path.suffix.casefold() in {".yaml", ".yml"}:
+        configured = _load_yaml(config_path)
+    else:
+        configured = _flatten_pageindex_config(_load_project_toml(config_path))
     unknown = set(configured) - set(defaults)
     if unknown:
         raise ValueError(f"Unknown config keys: {unknown}")
@@ -311,7 +519,6 @@ def load_settings(
     if unknown:
         raise ValueError(f"Unknown config keys: {unknown}")
 
-    environment = os.environ if environ is None else environ
     for key, (env_name, value_type) in _BACKEND_ENV_KEYS.items():
         if key in user_values:
             continue
@@ -334,8 +541,17 @@ def load_settings(
             defaults[key] = raw_value
 
     defaults.update(user_values)
+    if not str(defaults["llm_base_url"]).strip():
+        defaults["llm_base_url"] = (
+            environment.get("OPENAI_API_BASE", "").strip()
+            or environment.get("OPENAI_BASE_URL", "").strip()
+        )
+    defaults["llm_base_url"] = str(defaults["llm_base_url"]).rstrip("/")
     endpoint = str(defaults["embedding_endpoint"]).strip()
-    if str(defaults["embedding_provider"]).strip().casefold() == "ollama" and not endpoint:
+    if (
+        str(defaults["embedding_provider"]).strip().casefold() == "ollama"
+        and not endpoint
+    ):
         endpoint = (
             environment.get("PAGEINDEX_OLLAMA_BASE_URL", "").strip()
             or "http://127.0.0.1:11434"
@@ -349,5 +565,7 @@ __all__ = [
     "DEFAULT_RERANKER_INSTRUCTION",
     "DEFAULT_RERANKER_MODEL",
     "DEFAULT_RERANKER_REVISION",
+    "DEFAULT_CONFIG_PATH",
+    "load_project_environment",
     "load_settings",
 ]

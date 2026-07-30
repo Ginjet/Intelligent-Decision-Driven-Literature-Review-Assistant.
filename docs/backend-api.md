@@ -20,7 +20,10 @@ uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8
 ```
 
 `PAGEINDEX_WORKSPACE` defaults to `workspace` when it is unset or empty. The
-server creates one shared runtime for that workspace and closes it on shutdown.
+backend reads the root `pageindex.toml` and its adjacent `.env`; process
+environment variables override `.env`. The same two files also configure the
+example ReAct Agent. The server creates one shared runtime for that workspace
+and closes it on shutdown.
 Before accepting requests, the application preflights the configured reranker.
 When `PAGEINDEX_RERANKER_REQUIRED=true`, a model or runtime initialization
 failure aborts startup with the original failure recorded in the server log.

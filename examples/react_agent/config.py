@@ -116,6 +116,15 @@ def _positive_number(value: object, field: str) -> float:
     return result
 
 
+def _environment_bool(value: str, field: str) -> bool:
+    normalized = value.strip().casefold()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{field} must be a boolean")
+
+
 def _load_environment(source: Path) -> Mapping[str, str]:
     """Load the adjacent dotenv file, with process variables taking precedence."""
 
@@ -134,6 +143,13 @@ def _load_environment(source: Path) -> Mapping[str, str]:
 
     file_values.update(os.environ)
     return file_values
+
+
+def _default_config_path() -> Path:
+    default = Path("pageindex.toml")
+    environment = _load_environment(default)
+    configured = environment.get("PAGEINDEX_CONFIG_FILE", "").strip()
+    return Path(configured) if configured else default
 
 
 def _select_model_config(
@@ -158,9 +174,7 @@ def _select_model_config(
     # silently merged API key or endpoint makes profile selection ambiguous.
     shared_capabilities = model.get("capabilities")
     if set(model) - {"active_profile", "profiles", "capabilities"}:
-        raise ConfigError(
-            "model.profiles cannot be combined with flat model settings"
-        )
+        raise ConfigError("model.profiles cannot be combined with flat model settings")
     shared: Mapping[str, object] | None = None
     if shared_capabilities is not None:
         shared = _table(shared_capabilities, "model.capabilities")
@@ -168,9 +182,7 @@ def _select_model_config(
     profiles = _table(profiles_value, "model.profiles")
     if not profiles:
         raise ConfigError("model.profiles must contain at least one profile")
-    active_name = _non_empty_string(
-        model.get("active_profile"), "model.active_profile"
-    )
+    active_name = _non_empty_string(model.get("active_profile"), "model.active_profile")
     for name, value in profiles.items():
         if not isinstance(name, str) or not name.strip():
             raise ConfigError("model.profiles names must be non-empty strings")
@@ -178,9 +190,7 @@ def _select_model_config(
         _reject_unknown(profile, _MODEL_FIELDS, f"model.profiles.{name}")
     if active_name not in profiles:
         raise ConfigError(f"Unknown active model profile: {active_name}")
-    selected = dict(
-        _table(profiles[active_name], f"model.profiles.{active_name}")
-    )
+    selected = dict(_table(profiles[active_name], f"model.profiles.{active_name}"))
     if shared is not None:
         profile_capabilities = selected.get("capabilities")
         if profile_capabilities is None:
@@ -197,27 +207,60 @@ def _select_model_config(
 
 
 def load_agent_config(
-    path: str | Path,
+    path: str | Path | None = None,
     *,
     environ: Mapping[str, str] | None = None,
 ) -> AgentConfig:
-    source = Path(path)
+    source = _default_config_path() if path is None else Path(path)
     try:
         raw = tomllib.loads(source.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"Could not load Agent config: {source}") from exc
 
-    _reject_unknown(raw, {"model", "pageindex", "runtime", "trace"}, "config")
-    model = _select_model_config(_table(raw.get("model"), "model"))
+    env = _load_environment(source) if environ is None else dict(environ)
+    if "agent" in raw:
+        _reject_unknown(raw, {"config_version", "agent", "pageindex"}, "config")
+        if raw.get("config_version", 1) != 1:
+            raise ConfigError("config_version must be 1")
+        agent = _table(raw.get("agent"), "agent")
+        _reject_unknown(agent, {"model", "pageindex", "runtime", "trace"}, "agent")
+    else:
+        _reject_unknown(raw, {"model", "pageindex", "runtime", "trace"}, "config")
+        agent = raw
+
+    model_table = dict(_table(agent.get("model"), "agent.model"))
+    active_profile = env.get("PAGEINDEX_AGENT_PROFILE", "").strip()
+    if active_profile:
+        model_table["active_profile"] = active_profile
+    model = dict(_select_model_config(model_table))
+    string_overrides = {
+        "PAGEINDEX_AGENT_MODEL": "model",
+        "PAGEINDEX_AGENT_MODEL_BASE_URL": "base_url",
+        "PAGEINDEX_AGENT_WIRE_API": "wire_api",
+        "PAGEINDEX_AGENT_REASONING_EFFORT": "reasoning_effort",
+        "PAGEINDEX_AGENT_API_KEY_ENV": "api_key_env",
+        "PAGEINDEX_AGENT_STRUCTURED_OUTPUT": "structured_output",
+    }
+    for env_name, field in string_overrides.items():
+        value = env.get(env_name, "").strip()
+        if value:
+            model[field] = value
+    store_override = env.get("PAGEINDEX_AGENT_STORE", "").strip()
+    if store_override:
+        model["store"] = _environment_bool(store_override, "PAGEINDEX_AGENT_STORE")
+
     capabilities = _table(model.get("capabilities", {}), "model.capabilities")
     _reject_unknown(
         capabilities,
         {"tool_calling", "vision"},
         "model.capabilities",
     )
-    pageindex = _table(raw.get("pageindex", {}), "pageindex")
+    pageindex = dict(_table(agent.get("pageindex", {}), "agent.pageindex"))
+    api_base_url = env.get("PAGEINDEX_API_BASE_URL", "").strip()
+    if api_base_url:
+        pageindex["base_url"] = api_base_url
     _reject_unknown(pageindex, {"base_url", "timeout_seconds"}, "pageindex")
-    runtime = _table(raw.get("runtime", {}), "runtime")
+    runtime = _table(agent.get("runtime", {}), "runtime")
     _reject_unknown(
         runtime,
         {
@@ -227,7 +270,7 @@ def load_agent_config(
         },
         "runtime",
     )
-    trace = _table(raw.get("trace", {}), "trace")
+    trace = _table(agent.get("trace", {}), "trace")
     _reject_unknown(
         trace,
         {"console_detail", "save_json", "output_dir"},
@@ -237,15 +280,12 @@ def load_agent_config(
     key_name = _non_empty_string(
         model.get("api_key_env", "OPENAI_API_KEY"), "model.api_key_env"
     )
-    env = _load_environment(source) if environ is None else environ
     api_key_value = env.get(key_name, "")
     api_key = api_key_value.strip() if isinstance(api_key_value, str) else ""
     if not api_key:
         raise ConfigError(f"Missing API key environment variable: {key_name}")
 
-    wire_api = _non_empty_string(
-        model.get("wire_api", "responses"), "model.wire_api"
-    )
+    wire_api = _non_empty_string(model.get("wire_api", "responses"), "model.wire_api")
     if wire_api != "responses":
         raise ConfigError("model.wire_api must be 'responses'")
     structured_output = _non_empty_string(

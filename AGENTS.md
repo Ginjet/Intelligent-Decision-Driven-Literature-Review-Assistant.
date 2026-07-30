@@ -93,7 +93,6 @@ leftovers separately. Do not use `.gitignore` as permanent storage for clutter.
 This repository should use CodeGraph for code exploration. Before exploring code, check whether `.codegraph/` exists at the repo root. If it is missing, manually run `codegraph init` to create the index, then use `codegraph_explore` or `codegraph explore "<query>"` before falling back to text search or direct file reads. Fall back only if CodeGraph indexing fails or the tool is unavailable.
 
 When changing Agent RAG behavior or APIs, first read
-`docs/superpowers/specs/2026-07-17-pageindex-agent-rag-backend-refactor-design.md` and
 `docs/backend-api.md`. Keep PageIndex as an identity, navigation, and evidence service; task state,
 sufficiency decisions, tree-search strategy, VLM use, and final answers belong to the calling Agent
 unless an approved design explicitly changes that boundary.

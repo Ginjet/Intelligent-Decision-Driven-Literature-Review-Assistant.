@@ -7,23 +7,21 @@
 
 ## 配置
 
-将示例配置复制为本地配置文件，只修改其中的非敏感设置：
+Agent 和后端共用根目录 `pageindex.toml` 与 `.env`。非敏感设置修改
+`pageindex.toml`，密钥和本机覆盖值写入不提交的 `.env`。`pageindex.toml`
+中的每个配置项都带有中文注释。
 
-```powershell
-Copy-Item examples/react_agent/agent.example.toml examples/react_agent/agent.toml
-```
-
-`agent.toml` 支持模型 Profile。修改 `[model]` 下的 `active_profile` 即可切换模型：
+修改 `[agent.model]` 下的 `active_profile` 即可切换模型：
 
 ```toml
-[model]
+[agent.model]
 active_profile = "gpt"       # 或 "deepseek"
 ```
 
 每个 Profile 独立配置 `model`、`base_url`、`api_key_env`、`structured_output` 和能力开关。
 GPT Profile 通常使用 `json_schema`；DeepSeek Profile 可使用 `json_object`，Agent
 仍会在本地用 Pydantic 严格校验结果。API Key
-放在与 `agent.toml` 同目录的 `.env` 中，不要写入 `agent.toml` 或提交这两个本地文件：
+放在根目录 `.env` 中，不要写入 `pageindex.toml` 或提交 `.env`：
 
 ```dotenv
 OPENAI_API_KEY=...
@@ -39,10 +37,10 @@ DeepSeek 的模型名、端点和能力以
 
 ## 启动
 
-在一个终端中启动 PageIndex 后端（使用后端自己的根目录 `.env`）：
+在一个终端中启动 PageIndex 后端：
 
 ```powershell
-uv run uvicorn index_tree.api.app:create_app --factory --env-file .env --host 127.0.0.1 --port 8000
+uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 首次问答前，通过后端上传至少一个 Markdown 或 PDF 文档：
@@ -52,10 +50,10 @@ curl.exe -sS -X POST http://127.0.0.1:8000/documents `
   -F "file=@.\examples\react_agent\README.md" -F "mode=auto"
 ```
 
-在另一个终端中启动 Agent。Agent 会自动读取配置文件同目录的 `.env`：
+在另一个终端中启动 Agent。默认会读取根目录 `pageindex.toml` 和 `.env`：
 
 ```powershell
-uv run python -m examples.react_agent --config examples/react_agent/agent.toml
+uv run python -m examples.react_agent
 ```
 
 启动时会校验 TOML 配置和 API Key，创建 HTTP 客户端，并在发起任何模型请求前
@@ -80,7 +78,7 @@ Agent 会在以下情况停止：生成通过引用校验的答案、明确判�
 
 ## Trace 与引用
 
-Trace 默认写入配置项 `trace.output_dir` 指定的目录，即
+Trace 默认写入配置项 `agent.trace.output_dir` 指定的目录，即
 `.local/agent-runs/<run_id>.json`。其中包含结构化查询计划、显式决策摘要、工具结果、HTTP
 状态、证据元数据、引用以及 token/耗时信息。API Key、Authorization header、加密
 reasoning 内容和图片 base64 始终会被脱敏。图片只会在内存中转换为 Responses

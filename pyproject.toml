@@ -51,11 +51,15 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["index_tree"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"pageindex.toml" = "pageindex.toml"
+
 [tool.hatch.build.targets.sdist]
 include = [
     "/.env.example",
     "/.python-version",
     "/LICENSE",
+    "/pageindex.toml",
     "/README.md",
     "/SECURITY.md",
     "/THIRD_PARTY_NOTICES.md",

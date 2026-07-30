@@ -26,6 +26,13 @@ uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8
 authentication or TLS and should remain bound to loopback unless a suitable
 security layer is placed in front of it. See [`SECURITY.md`](../SECURITY.md).
 
+The root [`pageindex.toml`](../pageindex.toml) is the shared, versioned source
+for Agent and backend settings. The adjacent `.env` is the single local source
+for credentials, machine-specific endpoints, and temporary overrides. Every
+setting in `pageindex.toml` and `.env.example` has a Chinese comment. Precedence
+is code defaults, TOML, `.env`, process environment, then explicit Python or CLI
+arguments.
+
 ## Runtime capabilities
 
 The required runtime depends on the capabilities enabled for a deployment.
@@ -62,7 +69,7 @@ by absolute path does not itself update `PATH`; a custom launcher must prepend
 
 Parser selection and MinerU backend options are `BackendSettings` values. They
 can be supplied through a settings mapping when constructing `Runtime`, or
-through the project defaults in `index_tree/config.yaml`. MinerU's own runtime
+through `[pageindex.parser]` in `pageindex.toml`. MinerU's own runtime
 variables, such as `MINERU_DEVICE_MODE` and `MINERU_MODEL_SOURCE`, are interpreted
 by MinerU. Do not hard-code machine-specific cache paths in PageIndex settings or
 public documentation.
@@ -134,14 +141,22 @@ available and any network or model error is surfaced by startup preflight.
 
 ## LLM and secrets
 
-Document tree generation can use the model selected by `PAGEINDEX_LLM_MODEL`.
+Document tree generation uses `[pageindex.enrichment]` and can be overridden by
+the corresponding `PAGEINDEX_LLM_*` environment variables.
 Provider credentials belong in process environment variables or a local `.env`
 file based on `.env.example`. Never commit a populated `.env`, API keys, access
 tokens, private model URLs containing credentials, or local cache paths.
 
+The enrichment overrides are `PAGEINDEX_LLM_MODEL`,
+`PAGEINDEX_LLM_BASE_URL`, `PAGEINDEX_LLM_WIRE_API`,
+`PAGEINDEX_LLM_REASONING_EFFORT`, `PAGEINDEX_LLM_STORE`, and
+`PAGEINDEX_LLM_API_KEY_ENV`. Agent model selection and transport use the
+separate `PAGEINDEX_AGENT_*` overrides documented item by item in
+`.env.example`.
+
 Explicit `BackendSettings` mapping values take precedence over supported
 environment overrides. Environment values take precedence over
-`index_tree/config.yaml`, which in turn takes precedence over dataclass defaults.
+`pageindex.toml`, which in turn takes precedence over dataclass defaults.
 Unknown mapping keys are rejected by `load_settings()`.
 
 ## Installation verification

@@ -1,27 +1,120 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
-import index_tree.config as config_module
 from index_tree.config import load_settings
 
 
-def test_yaml_defaults_are_not_replaced_by_hidden_overrides(monkeypatch) -> None:
-    monkeypatch.setattr(
-        config_module,
-        "_load_yaml",
-        lambda _path: {
-            "reranker_provider": "none",
-            "reranker_required": False,
-            "allow_degraded": True,
-        },
+@pytest.fixture(autouse=True)
+def _isolate_pageindex_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep repository-local defaults from leaking into temporary config tests."""
+
+    aliases = {"OPENAI_API_BASE", "OPENAI_BASE_URL"}
+    for name in tuple(os.environ):
+        if name.startswith("PAGEINDEX_") or name in aliases:
+            monkeypatch.delenv(name, raising=False)
+
+
+def test_toml_defaults_are_not_replaced_by_hidden_overrides(tmp_path: Path) -> None:
+    path = tmp_path / "pageindex.toml"
+    path.write_text(
+        """
+[pageindex.search.reranker]
+provider = "none"
+required = false
+allow_degraded = true
+""".strip(),
+        encoding="utf-8",
     )
 
-    settings = load_settings(environ={})
+    settings = load_settings(default_path=path, environ={})
 
     assert settings.reranker_provider == "none"
     assert settings.reranker_required is False
     assert settings.allow_degraded is True
+
+
+def test_project_toml_loads_complete_bm25_defaults() -> None:
+    settings = load_settings(environ={})
+
+    assert settings.search_title_weight == 3
+    assert settings.search_title_path_weight == 2
+    assert settings.search_default_weight == 1
+    assert settings.search_candidate_multiplier == 5
+    assert settings.search_candidate_min == 50
+    assert settings.search_rrf_k == 60
+    assert settings.search_snippet_max_chars == 1000
+    assert settings.search_snippet_max_fragments == 2
+
+
+def test_shared_dotenv_overrides_toml(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "pageindex.toml"
+    path.write_text(
+        """
+[pageindex.parser]
+pdf_parser = "native"
+""".strip(),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text(
+        "PAGEINDEX_PDF_PARSER=mineru\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PAGEINDEX_PDF_PARSER", raising=False)
+
+    settings = load_settings(default_path=path)
+
+    assert settings.pdf_parser == "mineru"
+
+
+def test_default_backend_config_uses_current_project_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "pageindex.toml").write_text(
+        """
+[pageindex.parser]
+pdf_parser = "native"
+""".strip(),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text(
+        "PAGEINDEX_PDF_PARSER=mineru\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PAGEINDEX_CONFIG_FILE", raising=False)
+    monkeypatch.delenv("PAGEINDEX_PDF_PARSER", raising=False)
+
+    settings = load_settings()
+
+    assert settings.pdf_parser == "mineru"
+
+
+def test_backend_config_path_can_come_from_shared_dotenv(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "custom.toml").write_text(
+        """
+[pageindex.parser]
+pdf_parser = "mineru"
+""".strip(),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text(
+        "PAGEINDEX_CONFIG_FILE=config/custom.toml\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PAGEINDEX_CONFIG_FILE", raising=False)
+
+    settings = load_settings()
+
+    assert settings.pdf_parser == "mineru"
 
 
 def test_capability_environment_overrides_are_typed() -> None:

@@ -43,10 +43,16 @@ ollama pull qwen3-embedding:0.6b
 
 ## 配置
 
-复制 `.env.example` 中需要的变量到本地 `.env`，不要提交真实密钥。常用变量包括：
+核心配置统一位于根目录 `pageindex.toml`，其中的 `[agent.*]` 配置 ReAct
+Agent，`[pageindex.*]` 配置后端解析、检索和元数据生成。每个配置项都带有中文注释。
+
+复制 `.env.example` 中需要的变量到根目录本地 `.env`，不要提交真实密钥。
+`.env` 同时供 Agent 和后端读取，适合保存密钥、本机服务地址及临时覆盖值。常用变量包括：
 
 ```text
 PAGEINDEX_WORKSPACE
+PAGEINDEX_AGENT_PROFILE
+PAGEINDEX_API_BASE_URL
 PAGEINDEX_OLLAMA_BASE_URL
 PAGEINDEX_LLM_MODEL
 PAGEINDEX_RERANKER_PROVIDER
@@ -55,7 +61,8 @@ PAGEINDEX_RERANKER_REQUIRED
 PAGEINDEX_ALLOW_DEGRADED
 ```
 
-解析和搜索的默认值位于 `index_tree/config.yaml`。完整运行环境和 parser 选择说明见
+配置优先级为：代码默认值 < `pageindex.toml` < 根目录 `.env` < 进程环境变量
+< 显式 Python 参数或命令行参数。完整运行环境和 parser 选择说明见
 [运行环境](docs/backend-environment.md)。
 
 ## 启动服务
