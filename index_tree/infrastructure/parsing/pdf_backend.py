@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1170,8 +1171,355 @@ def _parse_mineru_with_fallback(
     raise error
 
 
-def parse_native_pdf_pages(doc, model=None) -> PDFParseResult:
+_NATIVE_CROP_DPI = 200
+_NATIVE_CAPTION_PREFIX_RE = re.compile(
+    r"^\s*(?:figure|fig\.?|table)(?:\s|[:.)#-]|$)|^\s*[图表]",
+    re.IGNORECASE,
+)
+
+
+def _open_native_pdf(doc):
+    """Open the same PDF input for native visual extraction."""
+
+    if isinstance(doc, BytesIO):
+        position = doc.tell()
+        try:
+            doc.seek(0)
+            source = doc.read()
+        finally:
+            doc.seek(position)
+        return pymupdf.open(stream=source, filetype="pdf")
+    if isinstance(doc, (str, Path)):
+        return pymupdf.open(str(doc))
+    raise ValueError("native visual extraction requires a PDF path or BytesIO")
+
+
+def _normalize_native_bbox(value, page_rect) -> list[float] | None:
+    """Normalize a PyMuPDF bbox and reject invalid or out-of-page values."""
+
+    raw_value = list(value) if isinstance(value, tuple) else value
+    bbox, _warning = _normalize_bbox(raw_value)
+    if bbox is None:
+        return None
+    coordinates = [float(item) for item in bbox]
+    if not all(math.isfinite(item) for item in coordinates):
+        return None
+    left, top, right, bottom = coordinates
+    if left >= right or top >= bottom:
+        return None
+    if (
+        left < float(page_rect.x0)
+        or top < float(page_rect.y0)
+        or right > float(page_rect.x1)
+        or bottom > float(page_rect.y1)
+    ):
+        return None
+    return [round(item, 3) for item in coordinates]
+
+
+def _native_text_lines(page_data: dict, page_rect) -> list[dict]:
+    """Extract text-layer lines with their display bboxes."""
+
+    lines = []
+    for block_index, block in enumerate(page_data.get("blocks", []) or []):
+        if not isinstance(block, dict) or block.get("type") != 0:
+            continue
+        for line_index, line in enumerate(block.get("lines", []) or []):
+            if not isinstance(line, dict):
+                continue
+            text = "".join(
+                str(span.get("text", ""))
+                for span in line.get("spans", []) or []
+                if isinstance(span, dict)
+            ).strip()
+            bbox = _normalize_native_bbox(line.get("bbox"), page_rect)
+            if not text or bbox is None:
+                continue
+            lines.append(
+                {
+                    "text": text,
+                    "bbox": bbox,
+                    "block_index": block_index,
+                    "line_index": line_index,
+                }
+            )
+    return lines
+
+
+def _native_horizontal_match(first_bbox, second_bbox) -> bool:
+    first_left, _first_top, first_right, _first_bottom = first_bbox
+    second_left, _second_top, second_right, _second_bottom = second_bbox
+    overlap = min(first_right, second_right) - max(first_left, second_left)
+    if overlap > 0:
+        return True
+    first_center = (first_left + first_right) / 2
+    second_center = (second_left + second_right) / 2
+    return abs(first_center - second_center) <= max(
+        first_right - first_left,
+        second_right - second_left,
+    ) * 0.25
+
+
+def _native_same_text_column(first_bbox, second_bbox) -> bool:
+    """Allow captions whose line box sits beside, rather than over, an image."""
+
+    first_left, _first_top, first_right, _first_bottom = first_bbox
+    second_left, _second_top, second_right, _second_bottom = second_bbox
+    first_center = (first_left + first_right) / 2
+    second_center = (second_left + second_right) / 2
+    return abs(first_center - second_center) <= max(
+        first_right - first_left,
+        second_right - second_left,
+    )
+
+
+def _native_caption_candidates(lines: list[dict]) -> list[dict]:
+    candidates = []
+    for line_index, line in enumerate(lines):
+        if not _NATIVE_CAPTION_PREFIX_RE.match(line["text"]):
+            continue
+        caption_lines = [line]
+        previous = line
+        for following in lines[line_index + 1 :]:
+            if following["block_index"] != line["block_index"]:
+                break
+            if following["line_index"] != previous["line_index"] + 1:
+                break
+            if _NATIVE_CAPTION_PREFIX_RE.match(following["text"]):
+                break
+            previous_bbox = previous["bbox"]
+            following_bbox = following["bbox"]
+            line_height = max(previous_bbox[3] - previous_bbox[1], 1.0)
+            if following_bbox[1] - previous_bbox[3] > max(6.0, line_height * 1.75):
+                break
+            if not _native_horizontal_match(previous_bbox, following_bbox):
+                break
+            caption_lines.append(following)
+            previous = following
+        candidates.append(
+            {
+                "text": " ".join(item["text"] for item in caption_lines),
+                "bbox": [
+                    min(item["bbox"][0] for item in caption_lines),
+                    min(item["bbox"][1] for item in caption_lines),
+                    max(item["bbox"][2] for item in caption_lines),
+                    max(item["bbox"][3] for item in caption_lines),
+                ],
+            }
+        )
+    return candidates
+
+
+def _native_caption_for_bbox(image_bbox, lines: list[dict]) -> str:
+    candidates = _native_caption_candidates(lines)
+    if not candidates:
+        return ""
+
+    below = []
+    above = []
+    same_column_matches = []
+    image_top, image_bottom = image_bbox[1], image_bbox[3]
+    for candidate in candidates:
+        left, top, right, bottom = candidate["bbox"]
+        horizontal_match = _native_horizontal_match(image_bbox, candidate["bbox"])
+        same_column = _native_same_text_column(image_bbox, candidate["bbox"])
+        if not horizontal_match and not same_column:
+            continue
+        if top >= image_bottom:
+            below.append((top - image_bottom, left, candidate["text"]))
+        elif bottom <= image_top:
+            above.append((image_top - bottom, left, candidate["text"]))
+        else:
+            same_column_matches.append(
+                (
+                    abs((top + bottom) / 2 - (image_top + image_bottom) / 2),
+                    left,
+                    candidate["text"],
+                )
+            )
+    for candidates_in_position in (below, above, same_column_matches):
+        if candidates_in_position:
+            candidates_in_position.sort(key=lambda item: (item[0], item[1], item[2]))
+            return candidates_in_position[0][2]
+    return ""
+
+
+def _render_native_crop(page, bbox, destination: Path) -> None:
+    clip = pymupdf.Rect(*bbox)
+    pixmap = page.get_pixmap(clip=clip, dpi=_NATIVE_CROP_DPI, alpha=False)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(pixmap.tobytes(output="png"))
+
+
+def _native_parsed_blocks(
+    page_list: list[tuple[str, int]],
+    visual_index: list[dict],
+) -> list[dict]:
+    """Keep native text blocks and add ordered image blocks per page."""
+
+    blocks = _page_list_to_parsed_blocks(page_list)
+    page_orders = {page: 1 for page in range(1, len(page_list) + 1)}
+    for visual in visual_index:
+        page = visual["page"]
+        page_orders[page] = page_orders.get(page, 1) + 1
+        block = {
+            "page": page,
+            "block_id": f"p{page:04d}-b{page_orders[page]:04d}",
+            "content_type": "image",
+            "text": visual.get("caption", ""),
+            "bbox": visual["bbox"],
+        }
+        asset_id = visual.get("asset_id")
+        if isinstance(asset_id, str) and asset_id:
+            block["asset_id"] = asset_id
+        blocks.append(block)
+    blocks.sort(key=lambda item: (item["page"], item["block_id"]))
+    return blocks
+
+
+def _extract_native_visuals(
+    doc,
+    *,
+    page_count: int,
+    asset_staging: str | Path | None,
+) -> tuple[list[dict], list[dict], dict[str, int | float]]:
+    """Extract native image visuals and publish assets transactionally."""
+
+    extraction_started = time.perf_counter()
+    visual_index = []
+    parsed_assets = []
+    extracted_count = 0
+    seen_bboxes = set()
+
+    with tempfile.TemporaryDirectory(prefix="pageindex-native-") as temp_dir:
+        attempt_staging = Path(temp_dir) / "_a" if asset_staging is not None else None
+        if attempt_staging is not None:
+            attempt_staging.mkdir(parents=True, exist_ok=True)
+        document = _open_native_pdf(doc)
+        try:
+            for page_idx, page in enumerate(document):
+                if page_idx >= page_count:
+                    break
+                page_data = page.get_text("dict")
+                text_lines = _native_text_lines(page_data, page.rect)
+                for block in page_data.get("blocks", []) or []:
+                    if not isinstance(block, dict) or block.get("type") != 1:
+                        continue
+                    extracted_count += 1
+                    bbox = _normalize_native_bbox(block.get("bbox"), page.rect)
+                    if bbox is None:
+                        continue
+                    bbox_key = (page_idx + 1, tuple(bbox))
+                    if bbox_key in seen_bboxes:
+                        continue
+                    seen_bboxes.add(bbox_key)
+                    visual_number = len(visual_index) + 1
+                    page_number = page_idx + 1
+                    caption = _native_caption_for_bbox(bbox, text_lines)
+                    asset_id = stable_asset_id(
+                        "native-pdf",
+                        page=page_number,
+                        item_index=visual_number - 1,
+                        content_type="image",
+                        bbox=bbox,
+                    )
+                    warnings = []
+                    if asset_staging is None:
+                        metadata = unavailable_asset_metadata(
+                            asset_id,
+                            content_type="image",
+                            page=page_number,
+                            bbox=bbox,
+                            reason="asset_staging_not_configured",
+                        )
+                        warnings.append("asset_staging_not_configured")
+                    else:
+                        crop_path = attempt_staging / f"native-v{visual_number:04d}.png"
+                        try:
+                            _render_native_crop(page, bbox, crop_path)
+                            metadata = stage_asset(
+                                crop_path,
+                                attempt_staging,
+                                asset_id,
+                                content_type="image",
+                                page=page_number,
+                                bbox=bbox,
+                                metadata={
+                                    "source_backend": "native",
+                                    "caption": caption,
+                                },
+                            )
+                        except Exception:
+                            metadata = unavailable_asset_metadata(
+                                asset_id,
+                                content_type="image",
+                                page=page_number,
+                                bbox=bbox,
+                                reason="native_asset_staging_failed",
+                            )
+                            warnings.append("native_asset_staging_failed")
+                    metadata["source_backend"] = "native"
+                    metadata["caption"] = caption
+                    parsed_assets.append(metadata)
+                    visual = {
+                        "visual_id": f"v{visual_number:04d}",
+                        "type": "image",
+                        "page": page_number,
+                        "page_idx": page_idx,
+                        "bbox": bbox,
+                        "caption": caption,
+                        "footnote": "",
+                        "text": "",
+                        "table_body": "",
+                        "latex": "",
+                        "source_backend": "native",
+                        "img_path": metadata.get("relative_path"),
+                        "needs_vlm": True,
+                        "search_text": _build_search_text("image", caption),
+                        "warnings": warnings,
+                        "asset_id": asset_id,
+                    }
+                    visual_index.append(visual)
+        finally:
+            try:
+                document.close()
+            except Exception:
+                pass
+
+        if asset_staging is not None:
+            write_asset_manifest(attempt_staging, parsed_assets)
+            publish_asset_staging(
+                attempt_staging,
+                asset_staging,
+                assets=parsed_assets,
+            )
+
+    available_count = sum(1 for asset in parsed_assets if asset.get("available") is True)
+    diagnostics = {
+        "native_visual_extracted_count": extracted_count,
+        "native_visual_deduplicated_count": len(visual_index),
+        "native_asset_available_count": available_count,
+        "native_asset_unavailable_count": len(parsed_assets) - available_count,
+        "native_visual_extraction_ms": round(
+            (time.perf_counter() - extraction_started) * 1000,
+            3,
+        ),
+    }
+    return visual_index, parsed_assets, diagnostics
+
+
+def parse_native_pdf_pages(
+    doc,
+    model=None,
+    asset_staging: str | Path | None = None,
+) -> PDFParseResult:
     page_list = get_page_tokens(doc, model=model)
+    visual_index, parsed_assets, native_diagnostics = _extract_native_visuals(
+        doc,
+        page_count=len(page_list),
+        asset_staging=asset_staging,
+    )
+    parsed_blocks = _native_parsed_blocks(page_list, visual_index)
     return PDFParseResult(
         page_list=page_list,
         pages=_page_list_to_pages(page_list),
@@ -1180,10 +1528,11 @@ def parse_native_pdf_pages(doc, model=None) -> PDFParseResult:
             "parser_backend": "native",
             "fallback_chain": ["native"],
             "fallback_reason": None,
+            **native_diagnostics,
         },
-        visual_index=[],
-        parsed_blocks=_page_list_to_parsed_blocks(page_list),
-        parsed_assets=[],
+        visual_index=visual_index,
+        parsed_blocks=parsed_blocks,
+        parsed_assets=parsed_assets,
     )
 
 
@@ -1209,7 +1558,11 @@ def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> 
         return timings_ms
 
     if parser == "native":
-        return parse_native_pdf_pages(doc, model=model)
+        return parse_native_pdf_pages(
+            doc,
+            model=model,
+            asset_staging=asset_staging,
+        )
 
     if parser == "mineru":
         _ensure_mineru_available(doc)
@@ -1285,7 +1638,11 @@ def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> 
             mineru_timings_ms["upload_write_ms"] = round(float(upload_write_ms), 3)
         if mineru_timings_ms and logger:
             logger.info({"mineru_timings_ms": mineru_timings_ms})
-        native = parse_native_pdf_pages(doc, model=model)
+        native = parse_native_pdf_pages(
+            doc,
+            model=model,
+            asset_staging=asset_staging,
+        )
         mineru_chain = getattr(exc, "fallback_chain", None)
         if mineru_chain is None:
             mineru_chain = [mineru_backend]
