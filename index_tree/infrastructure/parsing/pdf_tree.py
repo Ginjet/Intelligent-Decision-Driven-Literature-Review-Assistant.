@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+import time
 from io import BytesIO
 
 from ...config import load_settings
@@ -1332,6 +1333,7 @@ def page_index_main(
     parsed_asset_staging=None,
     source_hash=None,
     checkpoint_root=None,
+    upload_write_ms=None,
 ):
     logger = JsonLogger(doc)
 
@@ -1364,6 +1366,7 @@ def page_index_main(
     checkpoint_doc_description = None
     if checkpoint_result is None:
         print('Parsing PDF...')
+        parse_started = time.perf_counter()
         parse_result = parse_pdf_pages(
             doc,
             model=opt.model,
@@ -1374,10 +1377,26 @@ def page_index_main(
             mineru_hybrid_batch_ratio=opt.mineru_hybrid_batch_ratio,
             parsed_asset_staging=parsed_asset_staging,
             logger=logger,
+            upload_write_ms=upload_write_ms,
         )
         page_list = parse_result.page_list
         pages = parse_result.pages
         parser_info = parse_result.parser_info
+        mineru_timings_ms = dict(
+            parser_info.get("timings_ms")
+            or parser_info.get("mineru_timings_ms")
+            or {}
+        )
+        mineru_timings_ms["parse_pdf_pages_ms"] = round(
+            (time.perf_counter() - parse_started) * 1000,
+            3,
+        )
+        if mineru_timings_ms:
+            if parser_info.get("parser") == "mineru":
+                parser_info["timings_ms"] = mineru_timings_ms
+            else:
+                parser_info["mineru_timings_ms"] = mineru_timings_ms
+            logger.info({"mineru_timings_ms": mineru_timings_ms})
         visual_index = getattr(parse_result, "visual_index", [])
         parsed_blocks = getattr(parse_result, "parsed_blocks", [])
         parsed_assets = getattr(parse_result, "parsed_assets", [])
@@ -1572,11 +1591,18 @@ def page_index(doc, model=None, toc_check_page_num=None, max_page_num_each_node=
                if_add_node_id=None, if_add_node_summary=None, if_add_doc_description=None, if_add_node_text=None,
                pdf_parser=None, mineru_backend=None, mineru_fallback_backend=None,
                fallback_parser=None, mineru_hybrid_batch_ratio=None, mineru_tree_builder=None, return_page_content=None,
-               parsed_asset_staging=None, source_hash=None, checkpoint_root=None):
+               parsed_asset_staging=None, source_hash=None, checkpoint_root=None,
+               upload_write_ms=None):
 
     user_opt = {
         arg: value for arg, value in locals().items()
-        if arg not in {"doc", "parsed_asset_staging", "source_hash", "checkpoint_root"}
+        if arg not in {
+            "doc",
+            "parsed_asset_staging",
+            "source_hash",
+            "checkpoint_root",
+            "upload_write_ms",
+        }
         and value is not None
     }
     opt = load_settings(user_opt)
@@ -1586,6 +1612,7 @@ def page_index(doc, model=None, toc_check_page_num=None, max_page_num_each_node=
         parsed_asset_staging=parsed_asset_staging,
         source_hash=source_hash,
         checkpoint_root=checkpoint_root,
+        upload_write_ms=upload_write_ms,
     )
 
 

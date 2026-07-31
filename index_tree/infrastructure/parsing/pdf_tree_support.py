@@ -14,7 +14,7 @@ class JsonLogger:
         current_time = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.filename = f"{get_pdf_name(file_path)}_{current_time}.json"
         self.log_data: list[object] = []
-        Path("logs").mkdir(exist_ok=True)
+        Path(".local", "runtime", "pdf-logs").mkdir(parents=True, exist_ok=True)
 
     def log(self, level, message, **kwargs):
         del level, kwargs
@@ -41,7 +41,7 @@ class JsonLogger:
         self.log("ERROR", message, **kwargs)
 
     def _filepath(self) -> Path:
-        return Path("logs", self.filename)
+        return Path(".local", "runtime", "pdf-logs", self.filename)
 
 
 def add_node_text(node, pdf_pages) -> None:

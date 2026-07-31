@@ -9,11 +9,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 import litellm
 import pymupdf
 import PyPDF2
 
+from ...config import load_project_environment
 from ..assets import (
     publish_asset_staging,
     stage_asset,
@@ -88,6 +90,7 @@ class MinerUParseOutput:
     parsed_blocks: list[dict] = field(default_factory=list)
     parsed_assets: list[dict] = field(default_factory=list)
     mineru_blocks: tuple[MinerUBlock, ...] = ()
+    timings_ms: dict[str, float] = field(default_factory=dict)
 
 
 class PDFParserError(Exception):
@@ -200,15 +203,38 @@ def _ensure_mineru_available(doc):
         raise MinerUUnavailableError("MinerU parser requested but MinerU is not installed")
 
 
-def _run_mineru_backend(pdf_path: str, output_dir, backend: str, batch_ratio: int):
+def _run_mineru_backend(
+    pdf_path: str,
+    output_dir,
+    backend: str,
+    batch_ratio: int,
+    timings_ms: dict[str, float] | None = None,
+):
     env = os.environ.copy()
+    project_environment = load_project_environment()
+    for key, value in project_environment.items():
+        if key.startswith("MINERU_") and isinstance(value, str):
+            env[key] = value
     # MinerU 3.4.2 treats an explicitly empty value as an invalid torch device.
     if not env.get("MINERU_DEVICE_MODE", "").strip():
         env.pop("MINERU_DEVICE_MODE", None)
     if backend == "hybrid-engine":
         env["MINERU_HYBRID_BATCH_RATIO"] = str(batch_ratio)
     command = ["mineru", "-p", pdf_path, "-o", str(output_dir), "-b", backend]
-    return subprocess.run(command, capture_output=True, text=True, env=env, check=False)
+    started = time.perf_counter()
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if timings_ms is not None:
+        timings_ms["mineru_process_ms"] = round(
+            (time.perf_counter() - started) * 1000,
+            3,
+        )
+    return completed
 
 
 def _get_pdf_page_count(pdf_path: str) -> int:
@@ -960,13 +986,28 @@ def _parse_mineru_backend_output(
     batch_ratio: int,
     asset_staging: str | Path | None = None,
 ) -> MinerUParseOutput:
+    timings_ms: dict[str, float] = {}
+    parse_started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="pageindex-mineru-") as temp_dir:
         try:
-            completed = _run_mineru_backend(pdf_path, temp_dir, backend, batch_ratio)
+            completed = _run_mineru_backend(
+                pdf_path,
+                temp_dir,
+                backend,
+                batch_ratio,
+                timings_ms,
+            )
         except Exception as exc:
-            raise MinerUParserError(f"{backend} failed to run: {exc}") from exc
+            error = MinerUParserError(f"{backend} failed to run: {exc}")
+            error.mineru_timings_ms = dict(timings_ms)
+            raise error from exc
         if completed.returncode != 0:
-            raise MinerUParserError(f"{backend} failed: {completed.stderr or completed.stdout}")
+            error = MinerUParserError(
+                f"{backend} failed: {completed.stderr or completed.stdout}"
+            )
+            error.mineru_timings_ms = dict(timings_ms)
+            raise error
+        conversion_started = time.perf_counter()
         content_path = _find_content_list(temp_dir)
         content_v2_path = _find_content_list_v2(temp_dir)
         middle_path = _find_mineru_artifact(temp_dir, "_middle.json")
@@ -1034,6 +1075,7 @@ def _parse_mineru_backend_output(
                 parsed_blocks=parsed_blocks,
                 parsed_assets=parsed_assets,
                 mineru_blocks=mineru_blocks,
+                timings_ms=dict(timings_ms),
             )
             if asset_staging is not None:
                 publish_asset_staging(
@@ -1041,13 +1083,33 @@ def _parse_mineru_backend_output(
                     asset_staging,
                     assets=parsed_assets,
                 )
+            output.timings_ms.update(
+                {
+                    "mineru_output_conversion_ms": round(
+                        (time.perf_counter() - conversion_started) * 1000,
+                        3,
+                    ),
+                    "mineru_backend_total_ms": round(
+                        (time.perf_counter() - parse_started) * 1000,
+                        3,
+                    ),
+                }
+            )
             return output
         except PDFPageCountMismatchError as exc:
-            raise PDFPageCountMismatchError(f"{backend} page count mismatch: {exc}") from exc
+            error = PDFPageCountMismatchError(
+                f"{backend} page count mismatch: {exc}"
+            )
+            error.mineru_timings_ms = dict(timings_ms)
+            raise error from exc
         except PDFParserError:
             raise
         except Exception as exc:
-            raise MinerUParserError(f"{backend} could not convert content_list JSON: {exc}") from exc
+            error = MinerUParserError(
+                f"{backend} could not convert content_list JSON: {exc}"
+            )
+            error.mineru_timings_ms = dict(timings_ms)
+            raise error from exc
 
 
 def _parse_mineru_backend(pdf_path: str, backend: str, batch_ratio: int):
@@ -1068,6 +1130,7 @@ def _parse_mineru_with_fallback(
         backends.append(fallback_backend)
 
     backend_errors = []
+    last_timings_ms: dict[str, float] = {}
     for backend in backends:
         fallback_chain.append(backend)
         if (
@@ -1087,11 +1150,7 @@ def _parse_mineru_with_fallback(
                 asset_staging=asset_staging,
             )
             return (
-                output.page_texts,
-                output.visual_index,
-                output.parsed_blocks,
-                output.parsed_assets,
-                output.mineru_blocks,
+                output,
                 backend,
                 fallback_chain,
                 fallback_reason,
@@ -1101,11 +1160,13 @@ def _parse_mineru_with_fallback(
             raise
         except MinerUParserError as exc:
             fallback_reason = str(exc)
+            last_timings_ms = dict(getattr(exc, "mineru_timings_ms", {}))
             backend_errors.append((backend, fallback_reason))
 
     error_summary = "; ".join(f"{backend}: {error}" for backend, error in backend_errors)
     error = MinerUParserError(f"MinerU backends failed: {error_summary}")
     error.fallback_chain = list(fallback_chain)
+    error.mineru_timings_ms = last_timings_ms
     raise error
 
 
@@ -1133,29 +1194,40 @@ def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> 
     fallback_parser = validate_fallback_parser(kwargs.get("fallback_parser"))
     batch_ratio = validate_mineru_hybrid_batch_ratio(kwargs.get("mineru_hybrid_batch_ratio"))
     asset_staging = kwargs.get("parsed_asset_staging")
+    upload_write_ms = kwargs.get("upload_write_ms")
+
+    def _timings_for(output: MinerUParseOutput, started: float) -> dict[str, float]:
+        timings_ms = dict(output.timings_ms)
+        if isinstance(upload_write_ms, (int, float)) and not isinstance(
+            upload_write_ms, bool
+        ):
+            timings_ms["upload_write_ms"] = round(float(upload_write_ms), 3)
+        timings_ms["mineru_parse_result_ms"] = round(
+            (time.perf_counter() - started) * 1000,
+            3,
+        )
+        return timings_ms
 
     if parser == "native":
         return parse_native_pdf_pages(doc, model=model)
 
     if parser == "mineru":
         _ensure_mineru_available(doc)
-        (
-            page_texts,
-            visual_index,
-            parsed_blocks,
-            parsed_assets,
-            mineru_blocks,
-            parser_backend,
-            fallback_chain,
-            fallback_reason,
-        ) = _parse_mineru_with_fallback(
+        parse_started = time.perf_counter()
+        output, parser_backend, fallback_chain, fallback_reason = _parse_mineru_with_fallback(
             str(doc),
             mineru_backend,
             mineru_fallback_backend,
             batch_ratio,
             asset_staging=asset_staging,
         )
-        page_list = _page_texts_to_page_list(page_texts, model=model)
+        token_started = time.perf_counter()
+        page_list = _page_texts_to_page_list(output.page_texts, model=model)
+        timings_ms = _timings_for(output, parse_started)
+        timings_ms["mineru_page_token_count_ms"] = round(
+            (time.perf_counter() - token_started) * 1000,
+            3,
+        )
         return PDFParseResult(
             page_list=page_list,
             pages=_page_list_to_pages(page_list),
@@ -1164,32 +1236,31 @@ def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> 
                 "parser_backend": parser_backend,
                 "fallback_chain": fallback_chain,
                 "fallback_reason": fallback_reason,
+                "timings_ms": timings_ms,
             },
-            visual_index=visual_index,
-            parsed_blocks=parsed_blocks,
-            parsed_assets=parsed_assets,
-            mineru_blocks=mineru_blocks,
+            visual_index=output.visual_index,
+            parsed_blocks=output.parsed_blocks,
+            parsed_assets=output.parsed_assets,
+            mineru_blocks=output.mineru_blocks,
         )
 
     try:
         _ensure_mineru_available(doc)
-        (
-            page_texts,
-            visual_index,
-            parsed_blocks,
-            parsed_assets,
-            mineru_blocks,
-            backend,
-            chain,
-            reason,
-        ) = _parse_mineru_with_fallback(
+        parse_started = time.perf_counter()
+        output, backend, chain, reason = _parse_mineru_with_fallback(
             str(doc),
             mineru_backend,
             mineru_fallback_backend,
             batch_ratio,
             asset_staging=asset_staging,
         )
-        page_list = _page_texts_to_page_list(page_texts, model=model)
+        token_started = time.perf_counter()
+        page_list = _page_texts_to_page_list(output.page_texts, model=model)
+        timings_ms = _timings_for(output, parse_started)
+        timings_ms["mineru_page_token_count_ms"] = round(
+            (time.perf_counter() - token_started) * 1000,
+            3,
+        )
         return PDFParseResult(
             page_list=page_list,
             pages=_page_list_to_pages(page_list),
@@ -1198,14 +1269,22 @@ def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> 
                 "parser_backend": backend,
                 "fallback_chain": chain,
                 "fallback_reason": reason,
+                "timings_ms": timings_ms,
             },
-            visual_index=visual_index,
-            parsed_blocks=parsed_blocks,
-            parsed_assets=parsed_assets,
-            mineru_blocks=mineru_blocks,
+            visual_index=output.visual_index,
+            parsed_blocks=output.parsed_blocks,
+            parsed_assets=output.parsed_assets,
+            mineru_blocks=output.mineru_blocks,
         )
     except PDFParserError as exc:
         _log_parser_warning(logger, str(exc))
+        mineru_timings_ms = dict(getattr(exc, "mineru_timings_ms", {}))
+        if isinstance(upload_write_ms, (int, float)) and not isinstance(
+            upload_write_ms, bool
+        ):
+            mineru_timings_ms["upload_write_ms"] = round(float(upload_write_ms), 3)
+        if mineru_timings_ms and logger:
+            logger.info({"mineru_timings_ms": mineru_timings_ms})
         native = parse_native_pdf_pages(doc, model=model)
         mineru_chain = getattr(exc, "fallback_chain", None)
         if mineru_chain is None:
@@ -1214,4 +1293,6 @@ def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> 
                 mineru_chain.append(mineru_fallback_backend)
         native.parser_info["fallback_chain"] = [*mineru_chain, fallback_parser]
         native.parser_info["fallback_reason"] = str(exc)
+        if mineru_timings_ms:
+            native.parser_info["mineru_timings_ms"] = mineru_timings_ms
         return native

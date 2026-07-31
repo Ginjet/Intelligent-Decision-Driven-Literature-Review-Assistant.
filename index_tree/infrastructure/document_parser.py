@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import hashlib
 import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -113,7 +114,9 @@ class BackendDocumentParser:
         with tempfile.TemporaryDirectory(prefix="pageindex-parse-") as temp_dir:
             suffix = ".pdf" if document_type == "pdf" else ".md"
             source_path = Path(temp_dir) / f"source{suffix}"
+            upload_started = time.perf_counter()
             source_path.write_bytes(upload.content)
+            upload_write_ms = (time.perf_counter() - upload_started) * 1000
             if document_type == "pdf":
                 asset_destination = None
                 if assets_root is not None:
@@ -139,6 +142,7 @@ class BackendDocumentParser:
                         parsed_asset_staging=asset_destination,
                         source_hash=source_hash,
                         checkpoint_root=self.checkpoint_root,
+                        upload_write_ms=upload_write_ms,
                     )
                 )
                 pages = result.get("pages") or []
