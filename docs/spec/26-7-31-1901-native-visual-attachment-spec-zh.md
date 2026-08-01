@@ -1,6 +1,10 @@
 # Native PDF 图片挂载规范
 
-状态：Draft
+状态：已完成
+
+本规范对应的 native visual、图片资产、parsed block、caption 和 evidence
+contract 工作已完成。后续的 PDFium 坐标统一、Flash 标题锚点和 MinerU 范围
+一致性工作由新的 native PDFium spec 与 execution plan 管理。
 
 ## 问题陈述
 

@@ -1,6 +1,10 @@
 # Native PDF 正文图片挂载一致性改造计划
 
-状态：待实施
+状态：已完成
+
+本计划对应的旧版 page-range 挂载一致性方案已被新的 PDFium/Flash/MinerU
+execution plan 取代。新的实施范围和步骤见：
+docs/plan/26-7-31-native-pdfium-visual-attachment-execution-plan-zh.md
 
 ## 1. 计划定位
 
