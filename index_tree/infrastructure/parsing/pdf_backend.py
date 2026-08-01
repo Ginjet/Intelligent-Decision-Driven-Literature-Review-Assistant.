@@ -15,8 +15,15 @@ import time
 import litellm
 import pymupdf
 import PyPDF2
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_raw
 
 from ...config import load_project_environment
+from ...pdfium_geometry import (
+    PdfiumPageGeometry,
+    canonical_bbox_from_pdfium,
+    pdfium_bbox_from_canonical,
+)
 from ..assets import (
     publish_asset_staging,
     stage_asset,
@@ -1188,14 +1195,14 @@ def _open_native_pdf(doc):
             source = doc.read()
         finally:
             doc.seek(position)
-        return pymupdf.open(stream=source, filetype="pdf")
+        return pdfium.PdfDocument(BytesIO(source))
     if isinstance(doc, (str, Path)):
-        return pymupdf.open(str(doc))
+        return pdfium.PdfDocument(str(doc))
     raise ValueError("native visual extraction requires a PDF path or BytesIO")
 
 
 def _normalize_native_bbox(value, page_rect) -> list[float] | None:
-    """Normalize a PyMuPDF bbox and reject invalid or out-of-page values."""
+    """Normalize an existing canonical bbox for legacy callers and tests."""
 
     raw_value = list(value) if isinstance(value, tuple) else value
     bbox, _warning = _normalize_bbox(raw_value)
@@ -1217,32 +1224,37 @@ def _normalize_native_bbox(value, page_rect) -> list[float] | None:
     return [round(item, 3) for item in coordinates]
 
 
-def _native_text_lines(page_data: dict, page_rect) -> list[dict]:
-    """Extract text-layer lines with their display bboxes."""
+def _pdfium_text_lines(page, geometry: PdfiumPageGeometry) -> list[dict]:
+    """Extract deterministic text-object candidates in the native coordinate frame."""
 
     lines = []
-    for block_index, block in enumerate(page_data.get("blocks", []) or []):
-        if not isinstance(block, dict) or block.get("type") != 0:
-            continue
-        for line_index, line in enumerate(block.get("lines", []) or []):
-            if not isinstance(line, dict):
+    text_page = page.get_textpage()
+    try:
+        objects = page.get_objects(
+            filter=[pdfium_raw.FPDF_PAGEOBJ_TEXT],
+            textpage=text_page,
+        )
+        for line_index, text_object in enumerate(objects):
+            try:
+                text = text_object.extract().strip()
+                bbox = canonical_bbox_from_pdfium(
+                    text_object.get_bounds(),
+                    geometry,
+                )
+            except Exception:
                 continue
-            text = "".join(
-                str(span.get("text", ""))
-                for span in line.get("spans", []) or []
-                if isinstance(span, dict)
-            ).strip()
-            bbox = _normalize_native_bbox(line.get("bbox"), page_rect)
             if not text or bbox is None:
                 continue
             lines.append(
                 {
                     "text": text,
                     "bbox": bbox,
-                    "block_index": block_index,
+                    "block_index": 0,
                     "line_index": line_index,
                 }
             )
+    finally:
+        text_page.close()
     return lines
 
 
@@ -1345,10 +1357,46 @@ def _native_caption_for_bbox(image_bbox, lines: list[dict]) -> str:
 
 
 def _render_native_crop(page, bbox, destination: Path) -> None:
-    clip = pymupdf.Rect(*bbox)
-    pixmap = page.get_pixmap(clip=clip, dpi=_NATIVE_CROP_DPI, alpha=False)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(pixmap.tobytes(output="png"))
+    """Render and crop a canonical page region using PDFium."""
+
+    geometry = PdfiumPageGeometry.from_page(page)
+    if pdfium_bbox_from_canonical(bbox, geometry) is None:
+        raise ValueError("native crop bbox is outside the PDFium page")
+    scale = _NATIVE_CROP_DPI / 72.0
+    bitmap = page.render(
+        scale=scale,
+        rotation=geometry.rotation,
+        fill_color=(255, 255, 255, 255),
+    )
+    try:
+        image = bitmap.to_pil().convert("RGB")
+        left, top, right, bottom = bbox
+        pixel_box = (
+            max(0, int(math.floor(left * scale))),
+            max(0, int(math.floor(top * scale))),
+            min(image.width, int(math.ceil(right * scale))),
+            min(image.height, int(math.ceil(bottom * scale))),
+        )
+        if pixel_box[2] <= pixel_box[0] or pixel_box[3] <= pixel_box[1]:
+            raise ValueError("native crop bbox rendered to an empty image")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        image.crop(pixel_box).save(destination, format="PNG")
+    finally:
+        bitmap.close()
+
+
+def _pdfium_object_bbox(image_object) -> tuple[float, float, float, float] | None:
+    """Return an image object's page-space bbox, including Form transforms."""
+
+    try:
+        matrix = image_object.get_matrix()
+        container = getattr(image_object, "container", None)
+        while container is not None:
+            matrix = matrix.multiply(container.get_matrix())
+            container = getattr(container, "container", None)
+        return matrix.on_rect(0.0, 0.0, 1.0, 1.0)
+    except Exception:
+        return None
 
 
 def _native_parsed_blocks(
@@ -1389,6 +1437,7 @@ def _extract_native_visuals(
     visual_index = []
     parsed_assets = []
     extracted_count = 0
+    invalid_bbox_count = 0
     seen_bboxes = set()
 
     with tempfile.TemporaryDirectory(prefix="pageindex-native-") as temp_dir:
@@ -1400,14 +1449,19 @@ def _extract_native_visuals(
             for page_idx, page in enumerate(document):
                 if page_idx >= page_count:
                     break
-                page_data = page.get_text("dict")
-                text_lines = _native_text_lines(page_data, page.rect)
-                for block in page_data.get("blocks", []) or []:
-                    if not isinstance(block, dict) or block.get("type") != 1:
-                        continue
+                geometry = PdfiumPageGeometry.from_page(page)
+                text_lines = _pdfium_text_lines(page, geometry)
+                for image_object in page.get_objects(
+                    filter=[pdfium_raw.FPDF_PAGEOBJ_IMAGE],
+                ):
                     extracted_count += 1
-                    bbox = _normalize_native_bbox(block.get("bbox"), page.rect)
+                    object_bbox = _pdfium_object_bbox(image_object)
+                    bbox = canonical_bbox_from_pdfium(
+                        object_bbox,
+                        geometry,
+                    )
                     if bbox is None:
+                        invalid_bbox_count += 1
                         continue
                     bbox_key = (page_idx + 1, tuple(bbox))
                     if bbox_key in seen_bboxes:
@@ -1498,6 +1552,7 @@ def _extract_native_visuals(
     diagnostics = {
         "native_visual_extracted_count": extracted_count,
         "native_visual_deduplicated_count": len(visual_index),
+        "native_visual_invalid_bbox_count": invalid_bbox_count,
         "native_asset_available_count": available_count,
         "native_asset_unavailable_count": len(parsed_assets) - available_count,
         "native_visual_extraction_ms": round(
