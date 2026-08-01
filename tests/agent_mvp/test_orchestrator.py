@@ -33,16 +33,28 @@ def _plan() -> QueryPlan:
 
 
 def _tool_turn(name: str, call_id: str, **arguments: object) -> ModelTurn:
+    return _tool_turn_group((
+        (name, call_id, arguments),
+    ))
+
+
+def _tool_turn_group(
+    calls: tuple[tuple[str, str, dict[str, object]], ...],
+) -> ModelTurn:
     return ModelTurn(
-        tool_calls=(ToolCall(call_id=call_id, name=name, arguments=arguments),),
+        tool_calls=tuple(
+            ToolCall(call_id=call_id, name=name, arguments=arguments)
+            for name, call_id, arguments in calls
+        ),
         final_answer=None,
-        output_items=(
+        output_items=tuple(
             {
                 "type": "function_call",
                 "name": name,
                 "call_id": call_id,
                 "arguments": json.dumps(arguments),
-            },
+            }
+            for name, call_id, arguments in calls
         ),
         input_tokens=1,
         output_tokens=1,
@@ -87,6 +99,7 @@ class ScriptedModel:
         self.plan_repair_count = 0
         self.answer_repair_count = 0
         self.forced_finalize_count = 0
+        self.forced_replay: list[dict[str, object]] | None = None
         self.plan_error: str | None = None
 
     def plan_question(self, question: str) -> QueryPlan:
@@ -132,6 +145,7 @@ class ScriptedModel:
 
     def forced_finalize(self, replay: list[dict[str, object]]) -> ModelTurn:
         self.forced_finalize_count += 1
+        self.forced_replay = replay
         return self.decide(replay, [])
 
     @staticmethod
@@ -148,25 +162,41 @@ class ScriptedModel:
         payload: dict[str, object],
         images: list[dict[str, object]],
     ) -> None:
-        replay.append(
-            {
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": json.dumps(payload),
-            }
+        ScriptedModel.append_tool_results(
+            replay,
+            [{"call_id": call_id, "payload": payload, "images": images}],
         )
+
+    @staticmethod
+    def append_tool_results(
+        replay: list[dict[str, object]],
+        results: list[dict[str, object]],
+    ) -> None:
+        for result in results:
+            replay.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": result["call_id"],
+                    "output": json.dumps(result["payload"]),
+                }
+            )
+        for result in results:
+            for image in result["images"]:
+                replay.append({"role": "user", "content": [image]})
 
 
 @dataclass(frozen=True, slots=True)
 class Call:
     name: str
     arguments: dict[str, object]
+    step: int
 
 
 class ScriptedTools:
     def __init__(self) -> None:
         self.calls: list[Call] = []
         self.search_call_count = 0
+        self.fail_next = False
 
     def specs(self) -> list[dict[str, object]]:
         return [{"type": "function", "name": "search_documents", "parameters": {}}]
@@ -218,7 +248,10 @@ class ScriptedTools:
         *,
         step: int,
     ) -> ToolObservation:
-        self.calls.append(Call(name, arguments))
+        self.calls.append(Call(name, arguments, step))
+        if self.fail_next:
+            self.fail_next = False
+            raise ValueError("scripted contract failure")
         if name == "inspect_more_candidates":
             pool = state.candidate_pools[str(arguments["pool_id"])]
             candidates = pool.take_next(int(arguments["count"]))
@@ -280,34 +313,136 @@ def test_run_question_bootstraps_search_then_reads_text_and_answers(
     assert result.state.agent_action_count == 1
 
 
-def test_invalid_multi_call_is_repaired_once(trace_recorder):
+def test_valid_multi_call_executes_in_order_without_repair(trace_recorder):
     model = ScriptedModel(
         [
-            ModelTurn(
-                tool_calls=(
-                    ToolCall(call_id="a", name="x", arguments={}),
-                    ToolCall(call_id="b", name="y", arguments={}),
-                ),
-                final_answer=None,
-                output_items=(),
-                input_tokens=1,
-                output_tokens=1,
+            _tool_turn_group(
+                (
+                    ("read_node_text", "call_a", {
+                        "node_refs": [_node_ref()],
+                        "decision_summary": "read first",
+                    }),
+                    ("read_node_text", "call_b", {
+                        "node_refs": [_node_ref()],
+                        "decision_summary": "read second",
+                    }),
+                )
+            ),
+            _answer("Evidence.", ["obs_001"]),
+        ]
+    )
+    tools = ScriptedTools()
+    result = _orchestrator(model, tools, trace_recorder).run_question("question")
+    assert model.repair_count == 0
+    assert result.answer.status == "answered"
+    assert [(call.name, call.step) for call in tools.calls] == [
+        ("read_node_text", 1),
+        ("read_node_text", 2),
+    ]
+    assert result.state.agent_action_count == 2
+
+
+def test_duplicate_call_id_is_repaired_before_execution(trace_recorder):
+    invalid = _tool_turn_group(
+        (
+            ("first", "duplicate", {}),
+            ("second", "duplicate", {}),
+        )
+    )
+    model = ScriptedModel(
+        [invalid, _tool_turn("read_node_text", "repaired", node_refs=[_node_ref()]),
+         _answer("Evidence.", ["obs_001"])]
+    )
+    tools = ScriptedTools()
+    result = _orchestrator(model, tools, trace_recorder).run_question("question")
+    assert result.answer.status == "answered"
+    assert model.repair_count == 1
+    assert [call.name for call in tools.calls] == ["read_node_text"]
+
+
+def test_multi_call_cannot_exceed_remaining_action_budget(trace_recorder):
+    model = ScriptedModel(
+        [
+            _tool_turn_group(
+                (
+                    ("first", "call_a", {}),
+                    ("second", "call_b", {}),
+                )
             ),
             _answer("No evidence.", [], status="insufficient_evidence"),
         ]
     )
     tools = ScriptedTools()
-    result = _orchestrator(model, tools, trace_recorder).run_question("question")
-    assert model.repair_count == 1
+    result = _orchestrator(
+        model,
+        tools,
+        trace_recorder,
+        max_actions=1,
+    ).run_question("question")
+
     assert result.answer.status == "insufficient_evidence"
-    payload = json.loads(result.trace_path.read_text(encoding="utf-8"))
-    model_errors = [
-        event for event in payload["events"] if event["event"] == "model_error"
-    ]
-    assert model_errors[0]["phase"] == "react"
-    assert model_errors[0]["error"]["message"] == (
-        "Each ReAct turn must contain only one tool call"
+    assert model.repair_count == 1
+    assert tools.calls == []
+    assert result.state.agent_action_count == 0
+
+
+def test_forced_finalize_waits_for_all_group_outputs(trace_recorder):
+    model = ScriptedModel(
+        [
+            _tool_turn_group(
+                (
+                    ("read_node_text", "call_a", {
+                        "node_refs": [_node_ref()],
+                        "decision_summary": "read first",
+                    }),
+                    ("read_node_text", "call_b", {
+                        "node_refs": [_node_ref()],
+                        "decision_summary": "read duplicate",
+                    }),
+                )
+            ),
+            _answer("Evidence.", ["obs_001"]),
+        ]
     )
+    tools = ScriptedTools()
+    result = _orchestrator(
+        model,
+        tools,
+        trace_recorder,
+        max_no_progress=1,
+    ).run_question("question")
+
+    assert result.stop_reason == "no_progress_limit"
+    assert model.forced_finalize_count == 1
+    assert model.forced_replay is not None
+    assert [
+        item["call_id"]
+        for item in model.forced_replay
+        if item.get("type") == "function_call_output"
+    ] == ["call_a", "call_b"]
+
+
+def test_failed_call_does_not_cancel_later_call(trace_recorder):
+    model = ScriptedModel(
+        [
+            _tool_turn_group(
+                (
+                    ("broken", "call_a", {"decision_summary": "fail"}),
+                    ("read_node_text", "call_b", {
+                        "node_refs": [_node_ref()],
+                        "decision_summary": "read evidence",
+                    }),
+                )
+            ),
+            _answer("Evidence.", ["obs_001"]),
+        ]
+    )
+    tools = ScriptedTools()
+    tools.fail_next = True
+    result = _orchestrator(model, tools, trace_recorder).run_question("question")
+    assert result.answer.status == "answered"
+    assert [call.step for call in tools.calls] == [1, 2]
+    assert result.state.agent_action_count == 2
 
 
 def test_invalid_query_plan_is_repaired_once(trace_recorder):

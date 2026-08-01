@@ -131,12 +131,17 @@ class ScriptedModel:
         payload: dict[str, object],
         images: list[dict[str, object]],
     ) -> None:
-        OpenAIChatModelClient.append_tool_result(
+        ScriptedModel.append_tool_results(
             replay,
-            call_id=call_id,
-            payload=payload,
-            images=images,
+            [{"call_id": call_id, "payload": payload, "images": images}],
         )
+
+    @staticmethod
+    def append_tool_results(
+        replay: list[dict[str, object]],
+        results: list[dict[str, object]],
+    ) -> None:
+        OpenAIChatModelClient.append_tool_results(replay, results)
 
 
 class _OfflineToolExecutor(ToolExecutor):
@@ -182,10 +187,19 @@ def _tool_turn(
     name: str,
     arguments: dict[str, object],
 ) -> ModelTurn:
+    return _tool_turn_group(((call_id, name, arguments),))
+
+
+def _tool_turn_group(
+    calls: tuple[tuple[str, str, dict[str, object]], ...],
+) -> ModelTurn:
     return ModelTurn(
-        tool_calls=(ToolCall(call_id=call_id, name=name, arguments=arguments),),
+        tool_calls=tuple(
+            ToolCall(call_id=call_id, name=name, arguments=arguments)
+            for call_id, name, arguments in calls
+        ),
         final_answer=None,
-        output_items=(
+        output_items=tuple(
             {
                 "type": "function_call",
                 "call_id": call_id,
@@ -196,7 +210,8 @@ def _tool_turn(
                     sort_keys=True,
                     separators=(",", ":"),
                 ),
-            },
+            }
+            for call_id, name, arguments in calls
         ),
         input_tokens=10,
         output_tokens=5,
@@ -359,13 +374,25 @@ def test_markdown_agent_reads_lines_and_returns_registered_citation(
                     preserved_terms=["rollback"],
                 ),
                 [
-                    _tool_turn(
-                        "call_read_md",
-                        "read_node_text",
-                        {
-                            "node_refs": [rollback_ref],
-                            "decision_summary": "read direct rollback evidence",
-                        },
+                    _tool_turn_group(
+                        (
+                            (
+                                "call_read_md_a",
+                                "read_node_text",
+                                {
+                                    "node_refs": [rollback_ref],
+                                    "decision_summary": "read direct rollback evidence",
+                                },
+                            ),
+                            (
+                                "call_read_md_b",
+                                "read_node_text",
+                                {
+                                    "node_refs": [rollback_ref],
+                                    "decision_summary": "confirm direct rollback evidence",
+                                },
+                            ),
+                        )
                     ),
                         _answer_turn("Rollback the release safely.", "obs_001"),
                 ],

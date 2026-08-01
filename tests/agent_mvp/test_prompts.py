@@ -5,10 +5,12 @@ from examples.react_agent.prompts import (
 )
 
 
-def test_react_prompt_enforces_sequential_single_tool_calls() -> None:
-    assert "exactly one tool call" in REACT_PROMPT
-    assert "never call tools in parallel" in REACT_PROMPT
-    assert "stop and wait" in REACT_PROMPT
+def test_react_prompt_enforces_sequential_independent_tool_calls() -> None:
+    assert "one or more independent tool calls" in REACT_PROMPT
+    assert "strictly in the returned order, one at a time" in REACT_PROMPT
+    assert "one sibling's result" in REACT_PROMPT
+    assert "already present in the replay" in REACT_PROMPT
+    assert "list arguments" in REACT_PROMPT
     assert "must contain no tool call" in REACT_PROMPT
 
 

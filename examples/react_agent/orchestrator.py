@@ -234,7 +234,8 @@ class AgentOrchestrator:
     ) -> AgentRunResult:
         specs = self.tools.specs()
         while True:
-            turn = self._next_turn(state, replay, specs)
+            remaining_actions = self.runtime.max_agent_actions - state.agent_action_count
+            turn = self._next_turn(state, replay, specs, remaining_actions)
             self._append_output_items(replay, turn)
 
             if turn.final_answer is not None:
@@ -245,60 +246,75 @@ class AgentOrchestrator:
                     stop_reason=answer.status,
                 )
 
-            call = turn.tool_calls[0]
-            state.agent_action_count += 1
-            step = state.agent_action_count
-            before = progress_snapshot(state)
-            fingerprint = self._action_fingerprint(call.name, call.arguments)
-            repeated_action = fingerprint in seen_fingerprints
-            seen_fingerprints.add(fingerprint)
+            tool_results: list[dict[str, object]] = []
+            for call in turn.tool_calls:
+                state.agent_action_count += 1
+                step = state.agent_action_count
+                before = progress_snapshot(state)
+                fingerprint = self._action_fingerprint(call.name, call.arguments)
+                repeated_action = fingerprint in seen_fingerprints
+                seen_fingerprints.add(fingerprint)
 
-            tool_started = time.perf_counter()
-            try:
-                observation = self.tools.execute(
-                    call.name,
-                    dict(call.arguments),
-                    state,
-                    step=step,
-                )
-            except (TypeError, ValueError) as exc:
-                observation = ToolObservation(
-                    payload={
-                        "tool_error": {
-                            "code": "tool_contract_error",
-                            "message": str(exc),
-                            "retryable": False,
-                        }
-                    },
-                    made_progress=False,
-                )
-                reason = call.arguments.get("decision_summary")
-                if not isinstance(reason, str) or not reason.strip():
-                    reason = "invalid tool call"
-                trace_start = getattr(self.trace, "tool_started", None)
-                trace_failed = getattr(self.trace, "tool_failed", None)
-                if callable(trace_start):
-                    trace_start(step, call.name, dict(call.arguments), reason)
-                if callable(trace_failed):
-                    trace_failed(
-                        step,
+                tool_started = time.perf_counter()
+                try:
+                    observation = self.tools.execute(
                         call.name,
-                        (time.perf_counter() - tool_started) * 1000,
-                        dict(observation.payload["tool_error"]),
+                        dict(call.arguments),
+                        state,
+                        step=step,
                     )
+                except (TypeError, ValueError) as exc:
+                    observation = ToolObservation(
+                        payload={
+                            "tool_error": {
+                                "code": "tool_contract_error",
+                                "message": str(exc),
+                                "retryable": False,
+                            }
+                        },
+                        made_progress=False,
+                    )
+                    reason = call.arguments.get("decision_summary")
+                    if not isinstance(reason, str) or not reason.strip():
+                        reason = "invalid tool call"
+                    trace_start = getattr(self.trace, "tool_started", None)
+                    trace_failed = getattr(self.trace, "tool_failed", None)
+                    if callable(trace_start):
+                        trace_start(step, call.name, dict(call.arguments), reason)
+                    if callable(trace_failed):
+                        trace_failed(
+                            step,
+                            call.name,
+                            (time.perf_counter() - tool_started) * 1000,
+                            dict(observation.payload["tool_error"]),
+                        )
 
-            after = progress_snapshot(state)
-            made_progress = (
-                observation.made_progress
-                and before != after
-                and not repeated_action
-            )
-            if made_progress:
-                state.no_progress_count = 0
-            else:
-                state.no_progress_count += 1
+                after = progress_snapshot(state)
+                made_progress = (
+                    observation.made_progress
+                    and before != after
+                    and not repeated_action
+                )
+                if made_progress:
+                    state.no_progress_count = 0
+                else:
+                    state.no_progress_count += 1
+                tool_results.append(
+                    {
+                        "call_id": call.call_id,
+                        "payload": observation.payload,
+                        "images": [
+                            {
+                                "media_type": image.media_type,
+                                "data_base64": image.data_base64,
+                                "observation_id": image.observation_id,
+                            }
+                            for image in observation.images
+                        ],
+                    }
+                )
 
-            self._append_tool_result(replay, call.call_id, observation)
+            self._append_tool_results(replay, tool_results)
 
             if state.agent_action_count >= self.runtime.max_agent_actions:
                 return self._forced_finalize(state, replay, "action_limit")
@@ -310,11 +326,12 @@ class AgentOrchestrator:
         state: AgentRunState,
         replay: list[dict[str, object]],
         specs: list[dict[str, object]],
+        remaining_actions: int,
     ) -> ModelTurn:
         started = time.perf_counter()
         try:
             turn = self.model.decide(replay, specs)
-            self._validate_turn(turn)
+            self._validate_turn(turn, remaining_actions)
             self._trace_model(
                 "react",
                 (time.perf_counter() - started) * 1000,
@@ -340,7 +357,7 @@ class AgentOrchestrator:
                 )
             try:
                 repaired = repair(str(exc), replay, specs)
-                self._validate_turn(repaired)
+                self._validate_turn(repaired, remaining_actions)
                 self._trace_model(
                     "react_repair",
                     (time.perf_counter() - started) * 1000,
@@ -367,18 +384,29 @@ class AgentOrchestrator:
                 )
 
     @staticmethod
-    def _validate_turn(turn: object) -> None:
+    def _validate_turn(turn: object, remaining_actions: int) -> None:
         tool_calls = getattr(turn, "tool_calls", None)
         final_answer = getattr(turn, "final_answer", None)
         if not isinstance(tool_calls, tuple):
             raise TypeError("ModelTurn.tool_calls must be a tuple")
-        if len(tool_calls) == 1 and final_answer is None:
+        if len(tool_calls) >= 1 and final_answer is None:
+            call_ids: list[str] = []
+            for call in tool_calls:
+                call_id = getattr(call, "call_id", None)
+                if not isinstance(call_id, str) or not call_id.strip():
+                    raise ValueError("Every tool call must have a non-empty call ID")
+                call_ids.append(call_id)
+            if len(set(call_ids)) != len(call_ids):
+                raise ValueError("Tool call IDs must be unique within a turn")
+            if len(tool_calls) > remaining_actions:
+                raise ValueError(
+                    "Tool call count exceeds remaining action budget "
+                    f"({remaining_actions})"
+                )
             return
         if len(tool_calls) == 0 and final_answer is not None:
             return
-        if len(tool_calls) > 1:
-            raise ValueError("Each ReAct turn must contain only one tool call")
-        if len(tool_calls) == 1:
+        if len(tool_calls) > 0:
             raise ValueError("A turn cannot contain both a tool call and an answer")
         raise ValueError("A turn must contain one tool call or one final answer")
 
@@ -396,63 +424,64 @@ class AgentOrchestrator:
         for item in turn.output_items:
             replay.append(dict(item))
 
-    def _append_tool_result(
+    def _append_tool_results(
         self,
         replay: list[dict[str, object]],
-        call_id: str,
-        observation: ToolObservation,
+        results: list[dict[str, object]],
     ) -> None:
-        images = [
-            {
-                "media_type": image.media_type,
-                "data_base64": image.data_base64,
-                "observation_id": image.observation_id,
-            }
-            for image in observation.images
-        ]
+        append_group = getattr(self.model, "append_tool_results", None)
+        if callable(append_group):
+            append_group(replay, results)
+            return
+
         append = getattr(self.model, "append_tool_result", None)
-        if callable(append):
+        if callable(append) and len(results) == 1:
+            result = results[0]
             append(
                 replay,
-                call_id=call_id,
-                payload=observation.payload,
-                images=images,
+                call_id=result["call_id"],
+                payload=result["payload"],
+                images=result["images"],
             )
             return
 
-        replay.append(
-            {
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": json.dumps(
-                    observation.payload,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            }
-        )
-        for image in images:
+        # Keep compatibility with minimal scripted clients while preserving
+        # the Chat Completions ordering rule for multi-call turns.
+        for result in results:
             replay.append(
                 {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": (
-                                "Visual observation "
-                                f"{image['observation_id']}."
-                            ),
-                        },
-                        {
-                            "type": "input_image",
-                            "image_url": (
-                                f"data:{image['media_type']};base64,"
-                                f"{image['data_base64']}"
-                            ),
-                        },
-                    ],
+                    "type": "function_call_output",
+                    "call_id": result["call_id"],
+                    "output": json.dumps(
+                        result["payload"],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
                 }
             )
+        for result in results:
+            for image in result["images"]:
+                replay.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": (
+                                    "Visual observation "
+                                    f"{image['observation_id']}."
+                                ),
+                            },
+                            {
+                                "type": "input_image",
+                                "image_url": (
+                                    f"data:{image['media_type']};base64,"
+                                    f"{image['data_base64']}"
+                                ),
+                            },
+                        ],
+                    }
+                )
 
     def _validated_answer(
         self,

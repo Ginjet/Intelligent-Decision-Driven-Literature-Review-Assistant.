@@ -205,6 +205,38 @@ def test_decide_parses_one_function_call(
             },
         }
     ]
+    assert transport.requests[0]["parallel_tool_calls"] is True
+
+
+def test_decide_parses_multiple_function_calls_in_provider_order(
+    transport: FakeChatCompletionsTransport,
+    settings: ModelSettings,
+) -> None:
+    transport.queue_output(
+        [
+            {
+                "type": "function_call",
+                "name": "get_node_descriptors",
+                "call_id": "call_a",
+                "arguments": '{"node_refs":[{"node_id":"n1"}]}',
+            },
+            {
+                "type": "function_call",
+                "name": "read_node_text",
+                "call_id": "call_b",
+                "arguments": '{"node_refs":[{"node_id":"n2"}]}',
+            },
+        ]
+    )
+    client = OpenAIChatModelClient(settings, transport=transport)
+
+    turn = client.decide([], [])
+
+    assert [(call.call_id, call.name, call.arguments) for call in turn.tool_calls] == [
+        ("call_a", "get_node_descriptors", {"node_refs": [{"node_id": "n1"}]}),
+        ("call_b", "read_node_text", {"node_refs": [{"node_id": "n2"}]}),
+    ]
+    assert turn.final_answer is None
 
 
 def test_decide_ignores_null_output_text_from_chat_bridge(
@@ -373,6 +405,89 @@ def test_append_tool_result_preserves_call_id_and_adds_image(
     assert replay[1]["role"] == "user"
     assert replay[1]["content"][1]["type"] == "input_image"
     assert "aW1hZ2U=" not in replay[0]["output"]
+
+
+def test_append_tool_results_write_all_outputs_before_visual_messages(
+    transport: FakeChatCompletionsTransport,
+    settings: ModelSettings,
+) -> None:
+    client = OpenAIChatModelClient(settings, transport=transport)
+    replay: list[dict[str, object]] = [
+        {"type": "function_call", "call_id": "call_a", "name": "first", "arguments": "{}"},
+        {"type": "function_call", "call_id": "call_b", "name": "second", "arguments": "{}"},
+    ]
+
+    client.append_tool_results(
+        replay,
+        [
+            {
+                "call_id": "call_a",
+                "payload": {"value": "a"},
+                "images": [
+                    {
+                        "media_type": "image/png",
+                        "data_base64": "aW1hZ2U=",
+                        "observation_id": "obs_001",
+                    }
+                ],
+            },
+            {"call_id": "call_b", "payload": {"value": "b"}, "images": []},
+        ],
+    )
+
+    assert [item.get("type") for item in replay[2:4]] == [
+        "function_call_output",
+        "function_call_output",
+    ]
+    assert replay[2]["call_id"] == "call_a"
+    assert replay[3]["call_id"] == "call_b"
+    assert replay[4]["role"] == "user"
+    assert replay[4]["content"][0]["text"].endswith("obs_001")
+
+
+def test_append_tool_results_rejects_image_base64_in_payload(
+    transport: FakeChatCompletionsTransport,
+    settings: ModelSettings,
+) -> None:
+    client = OpenAIChatModelClient(settings, transport=transport)
+
+    with pytest.raises(ModelSchemaError, match="must not contain image base64"):
+        client.append_tool_results(
+            [],
+            [{"call_id": "call_a", "payload": {"data_base64": "leak"}, "images": []}],
+        )
+
+
+def test_append_tool_results_preserves_duplicate_observation_ids(
+    transport: FakeChatCompletionsTransport,
+    settings: ModelSettings,
+) -> None:
+    client = OpenAIChatModelClient(settings, transport=transport)
+    image = {
+        "media_type": "image/png",
+        "data_base64": "aW1hZ2U=",
+        "observation_id": "obs_001",
+    }
+    replay: list[dict[str, object]] = []
+
+    client.append_tool_results(
+        replay,
+        [
+            {"call_id": "call_a", "payload": {}, "images": [image]},
+            {"call_id": "call_b", "payload": {}, "images": [image]},
+        ],
+    )
+
+    assert [item["call_id"] for item in replay[:2]] == ["call_a", "call_b"]
+    assert [
+        entry["content"][0]["text"]
+        for entry in replay[2:]
+    ] == [
+        "Visual observation attachments. Decide whether they support the answer, "
+        "then use only selected observation IDs in final evidence_ids: obs_001",
+        "Visual observation attachments. Decide whether they support the answer, "
+        "then use only selected observation IDs in final evidence_ids: obs_001",
+    ]
 
 
 def test_initial_replay_contains_plan_and_bootstrap_without_image_bytes(

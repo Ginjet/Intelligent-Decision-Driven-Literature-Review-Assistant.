@@ -340,7 +340,9 @@ class OpenAIChatModelClient:
                     "Model configuration does not allow function tools"
                 )
             request["tools"] = [_chat_tool_spec(tool) for tool in tools]
-            request["parallel_tool_calls"] = False
+            # This only allows the provider to return multiple calls. The
+            # orchestrator still executes them one at a time in model order.
+            request["parallel_tool_calls"] = True
 
         raw = self.transport.create(**request)
         response = _object(raw, "Chat Completions result")
@@ -658,56 +660,89 @@ class OpenAIChatModelClient:
         payload: dict[str, object],
         images: Sequence[ImageInput | dict[str, object]],
     ) -> None:
-        if not isinstance(call_id, str) or not call_id.strip():
-            raise ValueError("call_id must be non-empty")
-        normalized_payload = _object(payload, "tool result payload")
-        if _contains_key(normalized_payload, "data_base64"):
-            raise ModelSchemaError("Tool replay payload must not contain image base64")
-        replay.append(
-            {
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": json.dumps(
-                    normalized_payload,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-            }
+        OpenAIChatModelClient.append_tool_results(
+            replay,
+            [
+                {
+                    "call_id": call_id,
+                    "payload": payload,
+                    "images": images,
+                }
+            ],
         )
-        if not images:
-            return
-        normalized_images = [
-            image if isinstance(image, ImageInput) else ImageInput.model_validate(image)
-            for image in images
-        ]
-        for image in normalized_images:
-            try:
-                base64.b64decode(image.data_base64, validate=True)
-            except (ValueError, base64.binascii.Error) as exc:
-                raise ModelSchemaError("Image attachment contains invalid base64") from exc
-        observation_ids = [image.observation_id for image in normalized_images]
-        content: list[dict[str, object]] = [
-            {
-                "type": "input_text",
-                "text": (
-                    "Visual observation attachments. Decide whether they support the "
-                    "answer, then use only selected observation IDs in final "
-                    "evidence_ids: "
-                    + ", ".join(observation_ids)
-                ),
-            }
-        ]
-        content.extend(
-            {
-                "type": "input_image",
-                "image_url": (
-                    f"data:{image.media_type};base64,{image.data_base64}"
-                ),
-            }
-            for image in normalized_images
-        )
-        replay.append({"role": "user", "content": content})
+
+    @staticmethod
+    def append_tool_results(
+        replay: list[dict[str, object]],
+        results: Sequence[Mapping[str, object]],
+    ) -> None:
+        """Append a complete tool turn without splitting tool outputs by images."""
+
+        normalized_results: list[tuple[str, dict[str, object], list[ImageInput]]] = []
+        seen_call_ids: set[str] = set()
+        for result in results:
+            call_id = result.get("call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ValueError("call_id must be non-empty")
+            if call_id in seen_call_ids:
+                raise ModelSchemaError("Tool replay call IDs must be unique")
+            seen_call_ids.add(call_id)
+            payload = _object(result.get("payload"), "tool result payload")
+            if _contains_key(payload, "data_base64"):
+                raise ModelSchemaError("Tool replay payload must not contain image base64")
+            raw_images = result.get("images", [])
+            if not isinstance(raw_images, Sequence) or isinstance(
+                raw_images, (str, bytes, bytearray)
+            ):
+                raise ModelSchemaError("Tool replay images must be a sequence")
+            normalized_images = [
+                image if isinstance(image, ImageInput) else ImageInput.model_validate(image)
+                for image in raw_images
+            ]
+            for image in normalized_images:
+                try:
+                    base64.b64decode(image.data_base64, validate=True)
+                except (ValueError, base64.binascii.Error) as exc:
+                    raise ModelSchemaError("Image attachment contains invalid base64") from exc
+            normalized_results.append((call_id, payload, normalized_images))
+
+        for call_id, payload, _images in normalized_results:
+            replay.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                }
+            )
+
+        for _call_id, _payload, images in normalized_results:
+            if not images:
+                continue
+            observation_ids = [image.observation_id for image in images]
+            content: list[dict[str, object]] = [
+                {
+                    "type": "input_text",
+                    "text": (
+                        "Visual observation attachments. Decide whether they support the "
+                        "answer, then use only selected observation IDs in final "
+                        "evidence_ids: "
+                        + ", ".join(observation_ids)
+                    ),
+                }
+            ]
+            content.extend(
+                {
+                    "type": "input_image",
+                    "image_url": f"data:{image.media_type};base64,{image.data_base64}",
+                }
+                for image in images
+            )
+            replay.append({"role": "user", "content": content})
 
 
 def _contains_key(value: object, target: str) -> bool:
