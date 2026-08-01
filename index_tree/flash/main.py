@@ -123,6 +123,8 @@ def page_by_block_lookup(pages, block) -> Optional[PageView]:
 
 def extract_toc(
     doc_handle: Union[str, Path, BytesIO],
+    *,
+    include_diagnostics: bool = False,
 ) -> dict:
     """Run the full pipeline. Returns a dict shaped like:: { "doc_name": "...", "doc_title": "...", "structure": [ {"title": "...", "start_index": 1, "end_index": 3, "nodes": [...]}, ... ] } """
     # ----- 1) Parse PDF -> flat spans per page --------------------------
@@ -164,7 +166,13 @@ def extract_toc(
             doc_name = Path(str(doc_handle)).name
         else:
             doc_name = "document.pdf"
-        return {"doc_name": doc_name, "doc_title": None, "structure": []}
+        result = {"doc_name": doc_name, "doc_title": None, "structure": []}
+        if include_diagnostics:
+            result["_range_diagnostics"] = {
+                "range_containment_correction_count": 0,
+                "invalid_range_count": 0,
+            }
+        return result
 
     # ----- 5) Classification: header / footer / watermark / TOC pages ---
     detect_header_footer(HeaderFooterContext(doc, 1))                              # HEADER
@@ -273,8 +281,19 @@ def extract_toc(
             and compute_max_heading_gap(outline_nodes, 1)["max_gap"] > (0.65 if doc.secondary_slot.tertiary_slot == 4 else 0.85) * page_count
         ):
             outline_nodes = []
+    range_diagnostics = {
+        "range_containment_correction_count": 0,
+        "invalid_range_count": 0,
+    }
     if outline_nodes:
-        structure = outline_to_dict_tree(outline_nodes, total_pages=len(pages))
+        if include_diagnostics:
+            structure, range_diagnostics = outline_to_dict_tree(
+                outline_nodes,
+                total_pages=len(pages),
+                return_diagnostics=True,
+            )
+        else:
+            structure = outline_to_dict_tree(outline_nodes, total_pages=len(pages))
     else:
         structure = []
 
@@ -284,11 +303,14 @@ def extract_toc(
     else:
         doc_name = "document.pdf"
 
-    return {
+    result = {
         "doc_name": doc_name,
         "doc_title": doc_title,
         "structure": structure,
     }
+    if include_diagnostics:
+        result["_range_diagnostics"] = range_diagnostics
+    return result
 
 
 __all__ = ["extract_toc", "DocumentState", "find_references", "mark_references"]

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from index_tree.api.app import create_app
 from index_tree.config import BackendSettings
+from index_tree.flash.api import page_index_flash
 from index_tree.infrastructure import document_parser as parser_module
 from index_tree.infrastructure.parsing import pdf_backend, pdf_tree
 from index_tree.infrastructure.parsing.pdf_backend import (
@@ -560,6 +561,98 @@ def test_native_flash_tree_attaches_visual_locator(
     ]
     assert node["visual_ref_count"] == 1
     assert node["visual_pages"] == [1]
+    assert result["parser_info"]["unique_page_fallback_visual_ref_count"] == 1
+    removed_parser_key = "flash_" + "heading_" + "anchor_count"
+    assert removed_parser_key not in result["parser_info"]
+
+
+def test_page_index_flash_public_shape_has_no_owner_metadata() -> None:
+    result = page_index_flash(io.BytesIO(_pdf_bytes()))
+
+    assert set(result) == {"doc_name", "doc_title", "structure"}
+
+
+def test_native_flash_tree_uses_common_ancestor_without_heading_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "native-common-ancestor.pdf"
+    source.write_bytes(_pdf_bytes())
+
+    def deterministic_flash(_doc: object) -> dict[str, object]:
+        return {
+            "doc_title": "Native fixture",
+            "structure": [
+                {
+                    "title": "Native root",
+                    "node_id": "root",
+                    "start_index": 1,
+                    "end_index": 2,
+                    "nodes": [
+                        {"title": "Left", "node_id": "left", "start_index": 1, "end_index": 2},
+                        {"title": "Right", "node_id": "right", "start_index": 1, "end_index": 2},
+                    ],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(pdf_tree, "page_index_flash", deterministic_flash)
+    result = pdf_tree.page_index(
+        str(source),
+        model="",
+        pdf_parser="native",
+        if_add_node_id="yes",
+        if_add_node_summary="no",
+        if_add_doc_description="no",
+        if_add_node_text="no",
+        return_page_content=True,
+        parsed_asset_staging=tmp_path / "assets",
+    )
+
+    root = result["structure"][0]
+    assert [ref["visual_id"] for ref in root["visual_refs"]] == ["v0001"]
+    assert all("visual_refs" not in child for child in root["nodes"])
+    assert result["parser_info"]["common_ancestor_visual_ref_count"] == 1
+    assert result["parser_info"]["ambiguous_page_visual_ref_count"] == 1
+    removed_diagnostic_key = "heading_" + "anchor_visual_ref_count"
+    assert removed_diagnostic_key not in result["parser_info"]
+
+
+def test_native_flash_tree_retains_visual_when_roots_have_no_common_node(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "native-document-level.pdf"
+    source.write_bytes(_pdf_bytes())
+
+    def deterministic_flash(_doc: object) -> dict[str, object]:
+        return {
+            "doc_title": "Native fixture",
+            "structure": [
+                {"title": "Left root", "node_id": "left", "start_index": 1, "end_index": 2},
+                {"title": "Right root", "node_id": "right", "start_index": 1, "end_index": 2},
+            ],
+        }
+
+    monkeypatch.setattr(pdf_tree, "page_index_flash", deterministic_flash)
+    result = pdf_tree.page_index(
+        str(source),
+        model="",
+        pdf_parser="native",
+        if_add_node_id="yes",
+        if_add_node_summary="no",
+        if_add_doc_description="no",
+        if_add_node_text="no",
+        return_page_content=True,
+        parsed_asset_staging=tmp_path / "assets",
+    )
+
+    assert all("visual_refs" not in node for node in result["structure"])
+    assert len(result["visual_index"]) == 1
+    assert len(result["parsed_assets"]) == 1
+    assert any(block["content_type"] == "image" for block in result["parsed_blocks"])
+    assert result["parser_info"]["unattached_visual_ref_count"] == 1
+    assert result["parser_info"]["ambiguous_page_visual_ref_count"] == 1
 
 
 def test_native_evidence_pages_and_assets_share_existing_contract(

@@ -68,9 +68,9 @@ def _validate_pdf(pdf):
     return pdf
 
 
-def page_index_flash(pdf) -> dict:
+def page_index_flash(pdf, *, _include_diagnostics: bool = False) -> dict:
     """Build a PageIndex tree structure from a PDF using layout statistics, without an LLM. Args: pdf: path to a PDF file (``str`` or ``pathlib.Path``) or an in-memory binary stream (``io.BytesIO``). Returns: dict with keys ``doc_name``, ``doc_title`` and ``structure`` (a list of nested ``{"title", "start_index", "end_index", "nodes"}`` dicts; page indexes are 1-based). """
-    return extract_toc(_validate_pdf(pdf))
+    return extract_toc(_validate_pdf(pdf), include_diagnostics=_include_diagnostics)
 
 
 __all__ = ["page_index_flash"]

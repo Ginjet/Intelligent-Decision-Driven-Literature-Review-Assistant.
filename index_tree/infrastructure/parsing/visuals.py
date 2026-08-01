@@ -71,31 +71,82 @@ def clean_visual_ref(item, page_count=None):
     return cleaned
 
 
-def _node_covers_page(node, page):
-    start = _coerce_positive_int(node.get("start_index"))
-    end = _coerce_positive_int(node.get("end_index"))
-    if start is None or end is None:
-        return False
-    return start <= page <= end
+def _node_range(node, page_count=None):
+    start = node.get("start_index")
+    end = node.get("end_index")
+    if (
+        isinstance(start, bool)
+        or not isinstance(start, int)
+        or isinstance(end, bool)
+        or not isinstance(end, int)
+        or start < 1
+        or end < start
+        or (page_count is not None and end > page_count)
+    ):
+        return None
+    return start, end
+
+
+def _node_covers_page(node, page, page_count=None):
+    node_range = _node_range(node, page_count=page_count)
+    return node_range is not None and node_range[0] <= page <= node_range[1]
+
+
+def _walk_nodes(value, *, parent_id=None, depth=1):
+    if isinstance(value, list):
+        for item in value:
+            yield from _walk_nodes(item, parent_id=parent_id, depth=depth)
+        return
+    if not isinstance(value, dict):
+        return
+    node_id = value.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        node_id = None
+    yield value, node_id, parent_id, depth
+    for child in value.get("nodes", []) or []:
+        yield from _walk_nodes(child, parent_id=node_id, depth=depth + 1)
+
+
+def _common_ancestor(node_ids, parent_by_id):
+    ids = [node_id for node_id in node_ids if node_id in parent_by_id]
+    if not ids:
+        return None
+    first_path = []
+    current = ids[0]
+    while current is not None:
+        first_path.append(current)
+        current = parent_by_id.get(current)
+    other_paths = []
+    for node_id in ids[1:]:
+        path = []
+        current = node_id
+        while current is not None:
+            path.append(current)
+            current = parent_by_id.get(current)
+        other_paths.append(set(path))
+    for candidate in first_path:
+        if all(candidate in path for path in other_paths):
+            return candidate
+    return None
+
+
+def _covering_nodes(records, page, page_count=None):
+    return [
+        record
+        for record in records
+        if record[1] is not None
+        if _node_covers_page(record[0], page, page_count=page_count)
+    ]
 
 
 def find_deepest_covering_node(structure, page):
-    if isinstance(structure, list):
-        for item in structure:
-            match = find_deepest_covering_node(item, page)
-            if match is not None:
-                return match
+    records = list(_walk_nodes(structure))
+    candidates = _covering_nodes(records, page)
+    if not candidates:
         return None
-
-    if not isinstance(structure, dict) or not _node_covers_page(structure, page):
-        return None
-
-    for child in structure.get("nodes", []) or []:
-        match = find_deepest_covering_node(child, page)
-        if match is not None:
-            return match
-
-    return structure
+    deepest = max(record[3] for record in candidates)
+    matches = [record for record in candidates if record[3] == deepest]
+    return matches[0][0] if len(matches) == 1 else None
 
 
 def _display_type(visual_type):
@@ -199,39 +250,79 @@ def _aggregate_visual_fields(node):
     return total_count, type_counts, pages
 
 
+def clear_attachment_modes(structure):
+    """Remove transient owner-selection metadata before public serialization."""
+
+    if isinstance(structure, list):
+        for item in structure:
+            clear_attachment_modes(item)
+        return
+    if not isinstance(structure, dict):
+        return
+    for ref in structure.get("visual_refs", []) or []:
+        if isinstance(ref, dict):
+            ref.pop("attachment_mode", None)
+    for child in structure.get("nodes", []) or []:
+        clear_attachment_modes(child)
+
+
+def _page_fallback_owner(candidates, parent_by_id, node_by_id):
+    if not candidates:
+        return None, False
+    deepest = max(record[3] for record in candidates)
+    matches = [record for record in candidates if record[3] == deepest]
+    if len(matches) == 1:
+        return matches[0][0], False
+    common_id = _common_ancestor(
+        [record[1] for record in matches],
+        parent_by_id,
+    )
+    if common_id is None:
+        return None, True
+    return node_by_id.get(common_id), True
+
+
 def attach_visual_evidence(
     structure,
     visual_index,
     page_count=None,
     owner_node_ids: Mapping[str, str] | None = None,
+    include_extended_diagnostics: bool = False,
 ):
-    """Attach visuals to their deterministic block owner when one is known."""
+    """Attach visuals using direct owner, page range, and tree hierarchy evidence."""
 
     diagnostics = {
         "direct_visual_ref_count": 0,
         "page_fallback_visual_ref_count": 0,
         "unattached_visual_ref_count": 0,
     }
+    extended = include_extended_diagnostics
+    if extended:
+        diagnostics.update(
+            {
+                "unique_page_fallback_visual_ref_count": 0,
+                "common_ancestor_visual_ref_count": 0,
+                "ambiguous_page_visual_ref_count": 0,
+                "invalid_range_count": 0,
+                "range_containment_correction_count": 0,
+            }
+        )
     if not visual_index:
         return VisualAttachmentResult(structure, diagnostics)
 
     _clear_visual_fields(structure)
-    node_by_id = {}
-
-    def index_nodes(value):
-        if isinstance(value, list):
-            for item in value:
-                index_nodes(item)
-            return
-        if not isinstance(value, dict):
-            return
-        node_id = value.get("node_id")
-        if isinstance(node_id, str):
-            node_by_id[node_id] = value
-        for child in value.get("nodes", []) or []:
-            index_nodes(child)
-
-    index_nodes(structure)
+    records = list(_walk_nodes(structure))
+    node_by_id = {record[1]: record[0] for record in records if record[1]}
+    parent_by_id = {
+        record[1]: record[2]
+        for record in records
+        if record[1]
+    }
+    if extended:
+        diagnostics["invalid_range_count"] = sum(
+            _node_range(record[0], page_count=page_count) is None
+            for record in records
+        )
     owners = owner_node_ids or {}
     seen_visual_ids = set()
 
@@ -243,8 +334,23 @@ def attach_visual_evidence(
         owner = node_by_id.get(owners.get(ref["visual_id"], ""))
         mode = "direct_block"
         if owner is None:
-            owner = find_deepest_covering_node(structure, ref["page"])
-            mode = "page_fallback"
+            candidates = _covering_nodes(
+                records,
+                ref["page"],
+                page_count=page_count,
+            )
+            owner, ambiguous = _page_fallback_owner(
+                candidates,
+                parent_by_id,
+                node_by_id,
+            )
+            if ambiguous and extended:
+                diagnostics["ambiguous_page_visual_ref_count"] += 1
+            if owner is None:
+                seen_visual_ids.add(ref["visual_id"])
+                diagnostics["unattached_visual_ref_count"] += 1
+                continue
+            mode = "common_ancestor" if ambiguous else "page_fallback"
         seen_visual_ids.add(ref["visual_id"])
         if owner is None:
             diagnostics["unattached_visual_ref_count"] += 1
@@ -254,8 +360,13 @@ def attach_visual_evidence(
         owner.setdefault("visual_refs", []).append(ref)
         if mode == "direct_block":
             diagnostics["direct_visual_ref_count"] += 1
+        elif mode == "common_ancestor":
+            if extended:
+                diagnostics["common_ancestor_visual_ref_count"] += 1
         else:
             diagnostics["page_fallback_visual_ref_count"] += 1
+            if extended:
+                diagnostics["unique_page_fallback_visual_ref_count"] += 1
 
     if isinstance(structure, list):
         for item in structure:
@@ -275,19 +386,6 @@ def enrich_tree_with_visual_evidence(structure, visual_index, page_count=None):
         visual_index,
         page_count=page_count,
     ).structure
-
-    def clear_attachment_modes(value):
-        if isinstance(value, list):
-            for item in value:
-                clear_attachment_modes(item)
-            return
-        if not isinstance(value, dict):
-            return
-        for ref in value.get("visual_refs", []) or []:
-            if isinstance(ref, dict):
-                ref.pop("attachment_mode", None)
-        for child in value.get("nodes", []) or []:
-            clear_attachment_modes(child)
 
     clear_attachment_modes(result)
     return result

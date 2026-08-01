@@ -90,6 +90,7 @@ class _SerializedTree:
     node_id_by_source: Mapping[str, str]
     direct_block_ids: dict[str, tuple[str, ...]]
     depth_by_source: Mapping[str, int]
+    range_containment_correction_count: int
 
 
 def build_mineru_tree(
@@ -134,6 +135,7 @@ def build_mineru_tree(
             anchors=partition.anchors,
             direct_source_ids=partition.direct_block_ids,
             block_by_id=block_by_id,
+            page_count=page_count,
         )
         hierarchy_mode = "full"
     except _HIERARCHY_DATA_ERRORS as exc:
@@ -147,6 +149,7 @@ def build_mineru_tree(
             anchors=partition.anchors,
             direct_source_ids=partition.direct_block_ids,
             block_by_id=block_by_id,
+            page_count=page_count,
         )
         hierarchy_mode = "shallow_fallback"
 
@@ -639,6 +642,7 @@ def _serialize_tree(
     anchors: Sequence[_NavigationAnchor],
     direct_source_ids: Mapping[str, tuple[str, ...]],
     block_by_id: Mapping[str, MinerUBlock],
+    page_count: int,
 ) -> _SerializedTree:
     source_ids = [item.source_id for item in headings]
     if len(source_ids) > 10_000:
@@ -696,26 +700,35 @@ def _serialize_tree(
     }
     heading_by_source = {item.source_id: item for item in headings}
     anchor_by_source = {item.source_id: item for item in anchors}
+    range_containment_correction_count = 0
 
     def serialize(source_id: str) -> dict:
+        nonlocal range_containment_correction_count
         heading = heading_by_source[source_id]
         block_ids = direct_source_ids[source_id]
         direct_blocks = [block_by_id[block_id] for block_id in block_ids]
+        direct_end = direct_blocks[-1].page if direct_blocks else heading.page
         node: dict[str, Any] = {
             "title": heading.title,
             "node_id": node_id_by_source[source_id],
             "start_index": anchor_by_source[source_id].source_block.page,
-            "end_index": (
-                direct_blocks[-1].page if direct_blocks else heading.page
-            ),
+            "end_index": direct_end,
             "text": _direct_text(direct_blocks),
         }
         nested = [serialize(child) for child in children[source_id]]
+        child_end = max(
+            (child["end_index"] for child in nested),
+            default=direct_end,
+        )
+        if child_end > direct_end:
+            node["end_index"] = child_end
+            range_containment_correction_count += 1
         if nested:
             node["nodes"] = nested
         return node
 
     structure = [serialize(source_id) for source_id in roots]
+    _validate_serialized_ranges(structure, page_count)
     direct_by_node = {
         node_id_by_source[source_id]: tuple(direct_source_ids[source_id])
         for source_id in dfs_source_ids
@@ -725,6 +738,7 @@ def _serialize_tree(
         node_id_by_source=node_id_by_source,
         direct_block_ids=direct_by_node,
         depth_by_source=depth_by_source,
+        range_containment_correction_count=range_containment_correction_count,
     )
 
 
@@ -735,6 +749,29 @@ def _direct_text(blocks: Sequence[MinerUBlock]) -> str:
         if _content_type(item) not in _BOILERPLATE_TYPES and item.text.strip()
     ]
     return "\n\n".join(parts)
+
+
+def _validate_serialized_ranges(nodes: Sequence[Mapping[str, Any]], page_count: int) -> None:
+    for node in nodes:
+        start = node.get("start_index")
+        end = node.get("end_index")
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or start < 1
+            or end < start
+            or end > page_count
+        ):
+            raise ValueError("MinerU tree contains an invalid page range")
+        for child in node.get("nodes", []) or []:
+            if (
+                child.get("start_index", 0) < start
+                or child.get("end_index", 0) > end
+            ):
+                raise ValueError("MinerU parent range does not cover child")
+        _validate_serialized_ranges(node.get("nodes", []) or [], page_count)
 
 
 def _single_node_fallback(
@@ -790,6 +827,8 @@ def _single_node_fallback(
         "ambiguous_heading_count": 0,
         "correction_count": 0,
         "direct_visual_ref_count": len(visual_owners),
+        "invalid_range_count": 0,
+        "range_containment_correction_count": 0,
         "tree_llm_call_count": 0,
         "mineru_title_retention": 1.0,
         "content_coverage": 1.0,
@@ -936,6 +975,8 @@ def _build_diagnostics(
         "ambiguous_heading_count": ambiguous_count,
         "correction_count": correction_count,
         "direct_visual_ref_count": len(visual_owners),
+        "invalid_range_count": 0,
+        "range_containment_correction_count": serialized.range_containment_correction_count,
         "tree_llm_call_count": 0,
         "mineru_title_retention": (
             1.0

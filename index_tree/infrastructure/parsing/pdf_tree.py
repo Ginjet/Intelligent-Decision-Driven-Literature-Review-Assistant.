@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import inspect
 import json
 import math
 import os
@@ -35,7 +36,11 @@ from .mineru_tree import build_mineru_tree
 from .parse_checkpoint import ParseCheckpoint
 from .pdf_backend import get_pdf_name, parse_pdf_pages
 from .pdf_tree_support import JsonLogger, add_node_text
-from .visuals import attach_visual_evidence, enrich_tree_with_visual_evidence
+from .visuals import (
+    attach_visual_evidence,
+    clear_attachment_modes,
+    enrich_tree_with_visual_evidence,
+)
 
 
 PDF_STRUCTURE_FIELD_ORDER = [
@@ -1418,6 +1423,17 @@ def page_index_main(
     logger.info({'total_page_number': len(page_list)})
     logger.info({'total_token': sum([page[1] for page in page_list])})
 
+    def _run_flash(doc_handle):
+        try:
+            supports_diagnostics = "_include_diagnostics" in inspect.signature(
+                page_index_flash
+            ).parameters
+        except (TypeError, ValueError):
+            supports_diagnostics = False
+        if supports_diagnostics:
+            return page_index_flash(doc_handle, _include_diagnostics=True)
+        return page_index_flash(doc_handle)
+
     async def page_index_builder():
         parser_is_mineru = parser_info.get("parser") == "mineru"
         using_mineru_flash = checkpoint_structure is not None or (
@@ -1467,7 +1483,7 @@ def page_index_main(
                 assets_source=parsed_asset_staging,
             )
         elif using_pageindex_flash:
-            flash_result = page_index_flash(doc)
+            flash_result = _run_flash(doc)
             if not isinstance(flash_result, dict) or not isinstance(
                 flash_result.get("structure"), list
             ):
@@ -1476,6 +1492,15 @@ def page_index_main(
             if flash_doc_title is not None and not isinstance(flash_doc_title, str):
                 raise ValueError("PageIndex Flash returned an invalid document title")
             structure = flash_result["structure"]
+            range_diagnostics = flash_result.pop("_range_diagnostics", {})
+            if isinstance(range_diagnostics, dict):
+                parser_info.update(
+                    {
+                        key: value
+                        for key, value in range_diagnostics.items()
+                        if isinstance(value, int) and not isinstance(value, bool)
+                    }
+                )
             parser_info["tree_builder"] = "pageindex_flash"
             parser_info["doc_title"] = flash_doc_title or ""
         else:
@@ -1557,9 +1582,27 @@ def page_index_main(
                 visual_index,
                 page_count=len(page_list),
                 owner_node_ids=visual_owner_node_ids,
+                include_extended_diagnostics=True,
             )
             structure = visual_result.structure
-            parser_info.update(visual_result.diagnostics)
+            for key, value in visual_result.diagnostics.items():
+                if key in {"invalid_range_count", "range_containment_correction_count"} and key in parser_info:
+                    continue
+                parser_info[key] = value
+            clear_attachment_modes(structure)
+        elif using_pageindex_flash:
+            visual_result = attach_visual_evidence(
+                structure,
+                visual_index,
+                page_count=len(page_list),
+                include_extended_diagnostics=True,
+            )
+            structure = visual_result.structure
+            for key, value in visual_result.diagnostics.items():
+                if key in {"invalid_range_count", "range_containment_correction_count"} and key in parser_info:
+                    continue
+                parser_info[key] = value
+            clear_attachment_modes(structure)
         else:
             structure = enrich_tree_with_visual_evidence(
                 structure,

@@ -258,7 +258,12 @@ def _heading_appears_at_page_top(heading: HeadingCandidate) -> bool:
     return True
 
 
-def outline_to_dict_tree(outline_node_list: list[OutlineNode], total_pages: int) -> list[dict]:
+def outline_to_dict_tree(
+    outline_node_list: list[OutlineNode],
+    total_pages: int,
+    *,
+    return_diagnostics: bool = False,
+) -> list[dict] | tuple[list[dict], dict[str, int]]:
     """Convert the outline tree directly to PageIndex JSON shape. Preserves the natural outline nesting without font-overlay rewriting. """
     flat_nodes: list[dict] = []
 
@@ -283,9 +288,11 @@ def outline_to_dict_tree(outline_node_list: list[OutlineNode], total_pages: int)
                 "node_id": "",
                 "start_index": item.heading.page.page_index,
                 "end_index": item.heading.page.page_index,
-                "nodes": _walk_nodes(item.child_nodes) if item.child_nodes else [],
+                "nodes": [],
                 "_appear_start": _heading_appears_at_page_top(item.heading),
             }
+            if item.child_nodes:
+                node["nodes"] = _walk_nodes(item.child_nodes)
             flat_nodes.append(node)
             result.append(node)
         return result
@@ -330,6 +337,51 @@ def outline_to_dict_tree(outline_node_list: list[OutlineNode], total_pages: int)
         outline_entry["node_id"] = str(line).zfill(4)
         del outline_entry["_appear_start"]
 
+    def _propagate_child_ranges(nodes: list[dict]) -> int:
+        corrections = 0
+        for node in nodes:
+            children = node.get("nodes", []) or []
+            corrections += _propagate_child_ranges(children)
+            if not children:
+                continue
+            child_end = max(child["end_index"] for child in children)
+            if child_end > node["end_index"]:
+                node["end_index"] = child_end
+                corrections += 1
+        return corrections
+
+    range_containment_correction_count = _propagate_child_ranges(root)
+
+    def _validate_ranges(nodes: list[dict]) -> int:
+        invalid_count = 0
+        for node in nodes:
+            start = node.get("start_index")
+            end = node.get("end_index")
+            if (
+                not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 1
+                or end < start
+                or end > total_pages
+            ):
+                invalid_count += 1
+            for child in node.get("nodes", []) or []:
+                if (
+                    isinstance(start, int)
+                    and isinstance(end, int)
+                    and (
+                        child.get("start_index", 0) < start
+                        or child.get("end_index", 0) > end
+                    )
+                ):
+                    invalid_count += 1
+            invalid_count += _validate_ranges(node.get("nodes", []) or [])
+        return invalid_count
+
+    invalid_range_count = _validate_ranges(root)
+    if invalid_range_count:
+        raise ValueError("Flash outline contains an invalid or non-contained range")
+
     def _drop_empty_children(nodes: list[dict]) -> list[dict]:
         for count_item in nodes:
             if count_item["nodes"]:
@@ -338,4 +390,10 @@ def outline_to_dict_tree(outline_node_list: list[OutlineNode], total_pages: int)
                 del count_item["nodes"]
         return nodes
 
-    return _drop_empty_children(root)
+    result = _drop_empty_children(root)
+    if not return_diagnostics:
+        return result
+    return result, {
+        "range_containment_correction_count": range_containment_correction_count,
+        "invalid_range_count": invalid_range_count,
+    }
