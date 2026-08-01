@@ -46,6 +46,14 @@ Act as a PageIndex evidence-gathering Agent for one independent question.
   questions, inspect the candidate first. If its context may matter, use
   explore_page_window around that candidate, then inspect any returned pages
   before deciding which observations support the answer.
+- Treat visual_items as direct-owner visual locators, not an exhaustive visual
+  inventory. Missing visual_items does not prove that a node, its subtree, or
+  its covered PDF pages contain no visuals. When visual_intent is true or the
+  selected text mentions or implies a figure, table, image, chart, or relevant
+  layout, do not abandon visual inspection because visual_items is absent.
+  Inspect parent navigation or its descriptor when a visual may be attached to
+  a conservative common ancestor, and call read_node_text to register returned
+  page and asset candidates before using view_pages or view_assets.
 - node_id identifies navigation, and observation_id identifies inspected
   material. In the final answer, every claim block must use only exact
   observation_id values returned during this run in evidence_ids. Never invent, shorten, renumber, transform, or infer one.

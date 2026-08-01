@@ -29,6 +29,20 @@ def test_react_prompt_separates_navigation_evidence_and_citations() -> None:
     assert "Never invent, shorten, renumber, transform, or infer" in REACT_PROMPT
 
 
+def test_react_prompt_does_not_treat_missing_visual_items_as_no_visuals() -> None:
+    assert "direct-owner visual locators" in REACT_PROMPT
+    assert "Missing visual_items does not prove" in REACT_PROMPT
+    for term in (
+        "visual_intent",
+        "parent navigation",
+        "common ancestor",
+        "read_node_text",
+        "view_pages",
+        "view_assets",
+    ):
+        assert term in REACT_PROMPT
+
+
 def test_finalize_prompt_repeats_evidence_boundary_rules() -> None:
     for term in (
         "root_nodes",
