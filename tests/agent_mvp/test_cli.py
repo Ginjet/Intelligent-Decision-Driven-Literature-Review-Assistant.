@@ -5,7 +5,15 @@ from __future__ import annotations
 from io import StringIO
 from pathlib import Path
 
+import examples.react_agent.cli as cli_module
 from examples.react_agent.cli import run_repl
+from examples.react_agent.config import (
+    AgentConfig,
+    ModelSettings,
+    PageIndexSettings,
+    RuntimeSettings,
+    TraceSettings,
+)
 from examples.react_agent.contracts import FinalAnswer
 from examples.react_agent.orchestrator import AgentRunResult
 from examples.react_agent.state import AgentRunState
@@ -17,11 +25,11 @@ class FakeTrace:
 
 
 class FakeOrchestrator:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, save_trace: bool = True) -> None:
         self.trace = FakeTrace()
         self.questions: list[str] = []
         self.states: list[AgentRunState] = []
-        self._trace_path = tmp_path / "fake-run.json"
+        self._trace_path = tmp_path / "fake-run.json" if save_trace else None
 
     @property
     def states_are_distinct(self) -> bool:
@@ -73,3 +81,53 @@ def test_trace_command_changes_console_detail(tmp_path):
 
     assert orchestrator.trace.console_detail == "full"
     assert "questions=0" in output_stream.getvalue()
+
+
+def test_repl_reports_when_json_trace_saving_is_disabled(tmp_path):
+    orchestrator = FakeOrchestrator(tmp_path, save_trace=False)
+    input_stream = StringIO("question\n/exit\n")
+    output_stream = StringIO()
+
+    run_repl(orchestrator, input_stream=input_stream, output_stream=output_stream)
+
+    output = output_stream.getvalue()
+    assert "TRACE NOT SAVED (disabled)" in output
+    assert "TRACE SAVED None" not in output
+
+
+def test_build_orchestrator_applies_trace_save_json(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        cli_module,
+        "OpenAIChatModelClient",
+        lambda _settings: object(),
+    )
+    config = AgentConfig(
+        model=ModelSettings(
+            model="test-model",
+            base_url="https://model.example/v1",
+            wire_api="chat_completions",
+            reasoning_effort=None,
+            store=False,
+            api_key="test-key",
+            tool_calling=True,
+            vision=False,
+        ),
+        pageindex=PageIndexSettings(
+            base_url="http://pageindex.test",
+            timeout_seconds=30,
+        ),
+        runtime=RuntimeSettings(
+            max_agent_actions=12,
+            max_no_progress_actions=3,
+            candidate_batch_size=5,
+        ),
+        trace=TraceSettings(
+            console_detail="summary",
+            save_json=False,
+            output_dir=tmp_path / "traces",
+        ),
+    )
+
+    _, trace = cli_module._build_orchestrator(config)
+
+    assert trace.save_json is False

@@ -141,7 +141,10 @@ uv run python examples/backend_agent_client.py `
 ```
 
 需要由模型自主规划检索、导航、证据读取和引用时，使用
-[`examples/react_agent`](examples/react_agent/README.md) 中的终端 ReAct Agent。
+[`examples/react_agent`](examples/react_agent/README.md) 中的终端 ReAct Agent。它支持
+文本与视觉证据、引用校验和独立问答状态，也能接收模型在同一轮返回的多个独立工具
+调用；当前执行策略严格按模型顺序串行运行，并优先使用后端批量接口，不会在本地并发
+占用 embedding 或 reranker 资源。
 
 ## Python 接口
 

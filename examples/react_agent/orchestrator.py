@@ -1,4 +1,4 @@
-"""Fixed bootstrap and explicit single-action ReAct orchestration."""
+"""Fixed bootstrap and ordered serial ReAct tool orchestration."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class AgentRunResult:
 
     state: AgentRunState
     answer: FinalAnswer
-    trace_path: Path
+    trace_path: Path | None
     stop_reason: str
 
 
@@ -408,7 +408,7 @@ class AgentOrchestrator:
             return
         if len(tool_calls) > 0:
             raise ValueError("A turn cannot contain both a tool call and an answer")
-        raise ValueError("A turn must contain one tool call or one final answer")
+        raise ValueError("A turn must contain one or more tool calls or one final answer")
 
     def _append_output_items(
         self,
@@ -748,10 +748,10 @@ class AgentOrchestrator:
                 f"status={result.answer.status} "
                 f"stop_reason={result.stop_reason} "
                 f"actions={result.state.agent_action_count} "
-                f"trace={result.trace_path}"
+                f"trace={result.trace_path or 'disabled'}"
             )
         if self._last_error is not None:
-            trace = self._last_error.trace_path or "unavailable"
+            trace = self._last_error.trace_path or "disabled"
             return (
                 f"status=failed stop_reason={self._last_error.code} "
                 f"trace={trace}"

@@ -23,6 +23,22 @@ explicit product boundary, not an authentication bypass. Reports about a
 remote deployment should describe the additional controls in front of the
 service and how the issue crosses those controls.
 
+## Model provider boundary
+
+Configured model and embedding endpoints are separate trust boundaries. The
+backend may send document-derived text to an embedding service or metadata
+enrichment model. The example ReAct Agent sends the user's question, replay
+state, and retrieved text or metadata to its configured Chat Completions
+endpoint. When vision is enabled, it also sends rendered pages or extracted
+assets as image attachments.
+
+Set each provider `base_url` only to a service that is permitted to receive the
+source material. Trace redaction applies to console and JSON trace output; it
+does not redact the evidence required by the model request. A `store=false`
+setting means this client does not opt in by sending `store=true`. It is not a
+guarantee about provider logging, abuse monitoring, or retention. Review the
+provider's policy and deployment controls independently.
+
 ## Reporting a vulnerability
 
 Contact the maintainers through a private channel provided by the repository

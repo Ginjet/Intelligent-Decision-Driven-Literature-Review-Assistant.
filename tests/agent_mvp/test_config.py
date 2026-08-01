@@ -55,6 +55,7 @@ output_dir = ".local/agent-runs"
     assert config.model.api_key == "secret-value"
     assert config.model.vision is True
     assert config.runtime.max_agent_actions == 12
+    assert config.trace.save_json is True
     assert config.trace.output_dir == Path(".local/agent-runs")
 
 

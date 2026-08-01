@@ -44,6 +44,26 @@ def test_trace_never_serializes_image_base64(tmp_path: Path) -> None:
     assert "aGVsbG8=" not in path.read_text(encoding="utf-8")
 
 
+def test_trace_does_not_create_output_when_json_saving_is_disabled(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "disabled-traces"
+    trace = TraceRecorder(
+        output_dir=output_dir,
+        console_detail="summary",
+        save_json=False,
+    )
+    trace.start_run("run_disabled")
+    trace.model_completed("decision", 5.0)
+
+    path = trace.finish({"status": "answered"})
+
+    assert path is None
+    assert trace.last_path is None
+    assert output_dir.exists() is False
+    assert trace.events[0]["event"] == "model_completed"
+
+
 def test_trace_records_native_model_error_and_repair_error(tmp_path: Path) -> None:
     trace = TraceRecorder(output_dir=tmp_path, console_detail="summary")
     trace.start_run("run_003")

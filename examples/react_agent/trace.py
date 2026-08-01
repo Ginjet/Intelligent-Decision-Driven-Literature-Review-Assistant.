@@ -44,13 +44,17 @@ class TraceRecorder:
         *,
         output_dir: Path,
         console_detail: str,
+        save_json: bool = True,
         writer: Callable[[str], None] = print,
     ) -> None:
         if console_detail not in {"summary", "full"}:
             raise ValueError("console_detail must be 'summary' or 'full'")
+        if not isinstance(save_json, bool):
+            raise TypeError("save_json must be a boolean")
         self.run_id: str | None = None
         self.output_dir = Path(output_dir)
         self.console_detail = console_detail
+        self.save_json = save_json
         self.writer = writer
         self.events: list[dict[str, object]] = []
         self.last_path: Path | None = None
@@ -224,8 +228,11 @@ class TraceRecorder:
             }
         )
 
-    def finish(self, result: dict[str, object]) -> Path:
+    def finish(self, result: dict[str, object]) -> Path | None:
         self._require_run()
+        if not self.save_json:
+            self.last_path = None
+            return None
         self.output_dir.mkdir(parents=True, exist_ok=True)
         target = self.output_dir / f"{self.run_id}.json"
         payload = redact(

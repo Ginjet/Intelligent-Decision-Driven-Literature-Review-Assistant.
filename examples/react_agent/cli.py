@@ -50,11 +50,16 @@ def run_repl(
             output_stream.write(f"\nRUN FAILED [{exc.code}] {exc}\n")
             if exc.trace_path is not None:
                 output_stream.write(f"TRACE SAVED {exc.trace_path}\n\n")
+            else:
+                output_stream.write("TRACE NOT SAVED (disabled)\n\n")
             continue
 
         output_stream.write("\nANSWER\n")
         output_stream.write(render_answer(result.answer, result.state.citations) + "\n")
-        output_stream.write(f"\nTRACE SAVED {result.trace_path}\n\n")
+        if result.trace_path is not None:
+            output_stream.write(f"\nTRACE SAVED {result.trace_path}\n\n")
+        else:
+            output_stream.write("\nTRACE NOT SAVED (disabled)\n\n")
 
 
 def _startup_contract_check(
@@ -96,6 +101,7 @@ def _build_orchestrator(config: AgentConfig) -> tuple[AgentOrchestrator, TraceRe
     trace = TraceRecorder(
         output_dir=config.trace.output_dir,
         console_detail=config.trace.console_detail,
+        save_json=config.trace.save_json,
     )
     pageindex = PageIndexClient(
         config.pageindex.base_url,
