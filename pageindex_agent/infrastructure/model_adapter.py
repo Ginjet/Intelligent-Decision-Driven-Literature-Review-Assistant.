@@ -34,7 +34,19 @@ _PLAN_SCHEMA = {
         "visual_intent": {"type": "boolean"},
         "question": {"type": "string"},
     },
-    "required": ["kind"],
+    # Responses strict JSON Schema requires every declared property to be
+    # required. Clarification-only fields are still returned with empty values
+    # when the model chooses a plan.
+    "required": [
+        "kind",
+        "standalone_query",
+        "required_aspects",
+        "preserved_terms",
+        "subqueries",
+        "lexical_sensitive",
+        "visual_intent",
+        "question",
+    ],
     "additionalProperties": False,
 }
 
@@ -42,7 +54,7 @@ _DECISION_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {"type": "string", "enum": ["tool", "answer", "clarify"]},
-        "tool_calls": {"type": "array", "items": {"type": "object", "properties": {"call_id": {"type": "string"}, "name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["call_id", "name", "arguments"], "additionalProperties": False}},
+        "tool_calls": {"type": "array", "items": {"type": "object", "properties": {"call_id": {"type": "string"}, "name": {"type": "string"}, "arguments": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}, "required": ["call_id", "name", "arguments"], "additionalProperties": False}},
         "final_answer": {"type": ["object", "null"], "properties": {"status": {"type": "string", "enum": ["answered", "insufficient_evidence"]}, "answer_blocks": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}}, "claim_type": {"type": "string", "enum": ["direct", "inference"]}}, "required": ["text", "evidence_ids", "claim_type"], "additionalProperties": False}}, "limitations": {"type": "array", "items": {"type": "string"}}, "covered_aspects": {"type": "array", "items": {"type": "string"}}, "missing_aspects": {"type": "array", "items": {"type": "string"}}, "unresolved_conflicts": {"type": "array", "items": {"type": "string"}}}, "required": ["status", "answer_blocks", "limitations", "covered_aspects", "missing_aspects", "unresolved_conflicts"], "additionalProperties": False},
         "clarification": {"type": ["object", "null"], "properties": {"question": {"type": "string"}}, "required": ["question"], "additionalProperties": False},
     },

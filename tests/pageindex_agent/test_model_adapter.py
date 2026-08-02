@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from pageindex_agent.config import ModelProfile
+from pageindex_agent.infrastructure.model_adapter import _DECISION_SCHEMA, _PLAN_SCHEMA
 from pageindex_agent.infrastructure.openai_transport import OpenAITransport, ProviderError
 
 
@@ -45,6 +46,18 @@ class ChatAPI:
     def create(self, **kwargs):
         self.calls.append(kwargs)
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"kind":"plan"}', tool_calls=[]))], usage=None)
+
+
+def test_agent_response_schemas_are_strict_responses_schemas():
+    assert set(_PLAN_SCHEMA["required"]) == set(_PLAN_SCHEMA["properties"])
+
+    arguments = _DECISION_SCHEMA["properties"]["tool_calls"]["items"]["properties"]["arguments"]
+    assert arguments == {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    }
 
 
 def test_responses_projection_is_stored_false_and_keeps_image_block():
