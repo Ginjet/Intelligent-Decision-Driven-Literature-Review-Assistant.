@@ -66,6 +66,7 @@ class ResearchTurnRunner:
         session = self.session_factory()
         context = ResearchContext.create(request)
         tools = ResearchTools(self.view, context, vision=bool(getattr(session, "vision", False)))
+        context.vision_enabled = tools.vision
         progress = progress or (lambda _stage: None)
 
         def plan_node(state: _GraphState) -> dict[str, Any]:
@@ -88,7 +89,7 @@ class ResearchTurnRunner:
             if plan is None:
                 raise ResearchContractError("invalid_model_output", "A research plan is required.")
             context.action_count += 1
-            result = self._execute_tool(tools, "search_documents", {"query": plan.standalone_query}, session)
+            result = self._execute_tool(tools, "search_documents", {"query": plan.standalone_query}, session, context=context)
             tool_results = [result]
             visual_bootstrapped = False
             explicit_page_id = (
@@ -104,6 +105,7 @@ class ResearchTurnRunner:
                         "view_pages",
                         {"page_ids": [explicit_page_id]},
                         session,
+                        context=context,
                     )
                 )
                 visual_bootstrapped = bool(tool_results[-1].get("images"))
@@ -119,6 +121,7 @@ class ResearchTurnRunner:
                     "explore_page_window",
                     {"candidate_ids": result["candidate_ids"][:1]},
                     session,
+                    context=context,
                 )
                 tool_results.append(window)
                 page_ids = window.get("page_ids")
@@ -131,6 +134,7 @@ class ResearchTurnRunner:
                             "view_pages",
                             {"page_ids": [anchor_page]},
                             session,
+                            context=context,
                         )
                     )
                     visual_bootstrapped = bool(tool_results[-1].get("images"))
@@ -155,6 +159,10 @@ class ResearchTurnRunner:
                 decision = self._repair(session, "decision", exc)
             if not isinstance(decision, Decision):
                 raise ResearchContractError("invalid_model_output", "The model returned an invalid decision.")
+            if decision.final_answer is not None:
+                context.covered_aspects = list(decision.final_answer.covered_aspects)
+                context.missing_aspects = list(decision.final_answer.missing_aspects)
+                context.conflicts = list(decision.final_answer.unresolved_conflicts)
             if state.get("must_finalize") and decision.action == "tool":
                 decision = Decision(
                     action="answer",
@@ -175,7 +183,11 @@ class ResearchTurnRunner:
                 if context.action_count >= self.max_actions:
                     break
                 context.action_count += 1
-                results.append(self._execute_tool(tools, call.name, call.arguments, session))
+                results.append(
+                    self._execute_tool(
+                        tools, call.name, call.arguments, session, context=context
+                    )
+                )
                 if results[-1].get("made_progress") is True or results[-1].get("observations"):
                     context.no_progress_count = 0
                 else:
@@ -263,13 +275,26 @@ class ResearchTurnRunner:
             raise ResearchContractError("invalid_model_output", "The model returned invalid structured output.") from repair_error
 
     @staticmethod
-    def _execute_tool(tools: ResearchTools, name: str, arguments: Mapping[str, Any], session: ModelTurnSession) -> dict[str, Any]:
+    def _execute_tool(
+        tools: ResearchTools,
+        name: str,
+        arguments: Mapping[str, Any],
+        session: ModelTurnSession,
+        *,
+        context: ResearchContext | None = None,
+    ) -> dict[str, Any]:
         try:
             result = tools.execute(name, arguments)
         except ResearchContractError as exc:
             if exc.code == "stale_revision":
                 raise
-            return {"error": {"code": exc.code, "message": exc.public_message}, "made_progress": False}
+            result = {
+                "error": {"code": exc.code, "message": exc.public_message},
+                "made_progress": False,
+            }
+            if context is not None:
+                context.record_tool_result(name, result)
+            return result
         images = result.pop("images", []) if isinstance(result, dict) else []
         sanitized_images: list[dict[str, Any]] = []
         if isinstance(images, list):
@@ -286,6 +311,8 @@ class ResearchTurnRunner:
                     sanitized_images.append({"attachment_ref": attachment_ref, "media_type": media_type})
         if sanitized_images:
             result["images"] = sanitized_images
+        if context is not None:
+            context.record_tool_result(name, result)
         return result
 
 

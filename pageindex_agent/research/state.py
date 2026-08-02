@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -87,11 +88,27 @@ class ObservationRegistry:
                 "observation_id": item.observation_id,
                 "source_kind": item.source_kind,
                 "text": item.text,
+                "source_ref": _safe_ref(item.source_ref),
                 "metadata": item.metadata,
                 "attachment_refs": item.attachment_refs,
             }
             for item in self.items.values()
         ]
+
+
+def _safe_ref(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Project only public identity and locator fields into model context."""
+
+    allowed = {
+        "doc_id",
+        "document_revision",
+        "node_id",
+        "physical_page",
+        "start_line",
+        "end_line",
+        "asset_id",
+    }
+    return {key: value[key] for key in allowed if key in value}
 
 
 class CitationRegistry:
@@ -140,6 +157,17 @@ class ResearchContext:
     observations: ObservationRegistry = field(default_factory=ObservationRegistry)
     page_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
     asset_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    candidate_pool_id: str | None = None
+    candidate_cursor: int = 0
+    candidate_total: int = 0
+    candidate_visible_top_k: int = 0
+    search_query: str | None = None
+    pageindex_warnings: list[dict[str, Any]] = field(default_factory=list)
+    tool_errors: list[dict[str, Any]] = field(default_factory=list)
+    vision_enabled: bool = False
+    covered_aspects: list[str] = field(default_factory=list)
+    missing_aspects: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
     action_count: int = 0
     no_progress_count: int = 0
 
@@ -155,15 +183,97 @@ class ResearchContext:
         document = self.documents_by_id.get(doc_id)
         return document.doc_name if document else doc_id
 
+    def record_tool_result(self, name: str, result: Mapping[str, Any]) -> None:
+        warnings = result.get("warnings")
+        if isinstance(warnings, list):
+            self.pageindex_warnings = [
+                dict(item) for item in warnings if isinstance(item, Mapping)
+            ]
+        error = result.get("error")
+        if isinstance(error, Mapping):
+            self.tool_errors.append(
+                {
+                    "tool": name,
+                    "code": error.get("code", "internal_error"),
+                    "message": error.get("message", "Tool execution failed."),
+                }
+            )
+
     def model_context(self, plan: object | None = None) -> dict[str, Any]:
+        plan_data = plan.model_dump(mode="json") if hasattr(plan, "model_dump") else plan
+        required_aspects = (
+            plan_data.get("required_aspects", [])
+            if isinstance(plan_data, dict)
+            else []
+        )
         return {
-            "plan": plan.model_dump(mode="json") if hasattr(plan, "model_dump") else plan,
+            "plan": plan_data,
+            "scope": {
+                "document_refs": [
+                    {
+                        "doc_id": document.doc_id,
+                        "document_revision": document.document_revision,
+                    }
+                    for document in self.documents_by_id.values()
+                    if document.doc_id in self.refs.scope_doc_ids
+                ],
+                "pinned_revisions": dict(self.refs.pinned_revisions),
+            },
+            "candidate_pool": {
+                "pool_id": self.candidate_pool_id,
+                "query": self.search_query,
+                "candidate_count": self.candidate_total,
+                "visible_top_k": self.candidate_visible_top_k,
+                "cursor": self.candidate_cursor,
+                "remaining": max(self.candidate_total - self.candidate_cursor, 0),
+            },
             "candidates": [
-                {"candidate_id": item.candidate_id, "match_level": item.match_level, "summary": item.summary}
-                for item in self.candidates
+                {
+                    "candidate_id": item.candidate_id,
+                    "match_level": item.match_level,
+                    "summary": item.summary,
+                    "ref": _safe_ref(item.ref),
+                }
+                for item in self.candidates[: self.candidate_cursor]
             ],
+            "registered_refs": {
+                "node_refs": [
+                    {"candidate_id": item.candidate_id, "ref": _safe_ref(item.ref)}
+                    for item in self.candidates[: self.candidate_cursor]
+                ],
+                "page_refs": [
+                    {"page_id": page_id, "ref": _safe_ref(ref)}
+                    for page_id, ref in self.page_refs.items()
+                ],
+                "asset_refs": [
+                    {"asset_id": asset_id, "ref": _safe_ref(ref)}
+                    for asset_id, ref in self.asset_refs.items()
+                ],
+            },
             "observations": self.observations.context(),
-            "limits": {"actions": self.action_count, "no_progress": self.no_progress_count},
+            "evidence_assessment": {
+                "covered_aspects": list(self.covered_aspects),
+                "missing_aspects": list(
+                    self.missing_aspects
+                    or [
+                        aspect
+                        for aspect in required_aspects
+                        if aspect not in self.covered_aspects
+                    ]
+                ),
+                "conflicts": list(self.conflicts),
+            },
+            "capabilities": {"vision_enabled": self.vision_enabled},
+            "warnings": self.pageindex_warnings,
+            "tool_errors": self.tool_errors,
+            "limits": {
+                "actions": self.action_count,
+                "remaining_actions": max(
+                    self.request.limits.max_actions - self.action_count, 0
+                ),
+                "no_progress": self.no_progress_count,
+                "max_no_progress": self.request.limits.max_no_progress_actions,
+            },
         }
 
 

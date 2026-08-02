@@ -23,18 +23,18 @@ class ResearchTools:
 
     def schemas(self) -> list[dict[str, Any]]:
         schemas = [
-            {"name": "search_documents", "description": "Search frozen documents for navigation candidates.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}},
-            {"name": "inspect_more_candidates", "description": "Inspect more candidates from the current search pool.", "parameters": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1}}, "required": ["count"], "additionalProperties": False}},
-            {"name": "read_node_evidence", "description": "Read current evidence for candidate IDs.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
-            {"name": "read_node_descriptors", "description": "Read safe summaries for candidates.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
-            {"name": "read_document_tree", "description": "Read a bounded document tree for navigation.", "parameters": {"type": "object", "properties": {"doc_id": {"type": "string"}, "token_budget": {"type": "integer", "minimum": 1}}, "required": ["doc_id", "token_budget"], "additionalProperties": False}},
-            {"name": "read_node_guide", "description": "Read one-hop node navigation context.", "parameters": {"type": "object", "properties": {"candidate_id": {"type": "string"}}, "required": ["candidate_id"], "additionalProperties": False}},
+            {"name": "search_documents", "description": "Search frozen documents for navigation candidates; results are not evidence and cannot be cited.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}},
+            {"name": "inspect_more_candidates", "description": "Advance the current candidate pool cursor; returned candidates are navigation only and cannot be cited.", "parameters": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1}}, "required": ["count"], "additionalProperties": False}},
+            {"name": "read_node_evidence", "description": "Resolve candidates and read concrete lines or parsed pages; successful observations can be cited.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
+            {"name": "read_node_descriptors", "description": "Read safe summaries and visual locators for navigation; returned metadata is not evidence and cannot be cited.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
+            {"name": "read_document_tree", "description": "Read a bounded document tree for navigation; tree nodes are not evidence and cannot be cited.", "parameters": {"type": "object", "properties": {"doc_id": {"type": "string"}, "token_budget": {"type": "integer", "minimum": 1}}, "required": ["doc_id", "token_budget"], "additionalProperties": False}},
+            {"name": "read_node_guide", "description": "Read one-hop parent, node, and child navigation context; summaries are not evidence and cannot be cited.", "parameters": {"type": "object", "properties": {"candidate_id": {"type": "string"}}, "required": ["candidate_id"], "additionalProperties": False}},
         ]
         if self.vision:
             schemas.extend([
-                {"name": "explore_page_window", "description": "Discover adjacent PDF pages without downloading images.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
-                {"name": "view_pages", "description": "Read rendered PDF pages as visual evidence.", "parameters": {"type": "object", "properties": {"page_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["page_ids"], "additionalProperties": False}},
-                {"name": "view_assets", "description": "Read extracted visual assets as visual evidence.", "parameters": {"type": "object", "properties": {"asset_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["asset_ids"], "additionalProperties": False}},
+                {"name": "explore_page_window", "description": "Discover adjacent PDF PageRefs without downloading images; this is navigation and cannot be cited.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
+                {"name": "view_pages", "description": "Read rendered PDF pages as visual evidence; successful visual observations can be cited.", "parameters": {"type": "object", "properties": {"page_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["page_ids"], "additionalProperties": False}},
+                {"name": "view_assets", "description": "Read extracted PDF assets as visual evidence; successful visual observations can be cited.", "parameters": {"type": "object", "properties": {"asset_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["asset_ids"], "additionalProperties": False}},
             ])
         return schemas
 
@@ -52,7 +52,10 @@ class ResearchTools:
     def _selected_candidates(self, values: object) -> list[Candidate]:
         if not isinstance(values, list) or not values:
             raise ResearchContractError("invalid_model_output", "A non-empty candidate_ids list is required.")
-        by_id = {item.candidate_id: item for item in self.context.candidates}
+        by_id = {
+            item.candidate_id: item
+            for item in self.context.candidates[: self.context.candidate_cursor]
+        }
         selected: list[Candidate] = []
         for value in values:
             if not isinstance(value, str) or value not in by_id:
@@ -74,13 +77,46 @@ class ResearchTools:
                 continue
             ref = self.context.refs.accept({"doc_id": hit.get("doc_id"), "node_id": hit.get("node_id"), "document_revision": hit.get("document_revision")})
             self.context.candidates.append(Candidate(f"cand_{len(self.context.candidates) + 1:03d}", ref, str(hit.get("match_level", "node"))))
-        return {"candidate_ids": [item.candidate_id for item in self.context.candidates], "warnings": payload.get("warnings", []), "visible_top_k": payload.get("visible_top_k", 0)}
+        visible_top_k = payload.get("visible_top_k", 0)
+        if not isinstance(visible_top_k, int) or visible_top_k < 0:
+            visible_top_k = len(self.context.candidates)
+        self.context.search_query = query.strip()
+        self.context.candidate_pool_id = f"pool_{self.context.action_count + 1:03d}"
+        self.context.candidate_total = len(self.context.candidates)
+        self.context.candidate_visible_top_k = min(visible_top_k, self.context.candidate_total)
+        self.context.candidate_cursor = self.context.candidate_visible_top_k
+        warnings = payload.get("warnings", [])
+        self.context.record_tool_result("search_documents", {"warnings": warnings})
+        return {
+            "candidate_ids": [item.candidate_id for item in self.context.candidates[: self.context.candidate_cursor]],
+            "candidate_pool_size": self.context.candidate_total,
+            "warnings": warnings,
+            "visible_top_k": self.context.candidate_visible_top_k,
+            "remaining": self.context.candidate_total - self.context.candidate_cursor,
+        }
 
     def inspect_more_candidates(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         count = arguments.get("count", 5)
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ResearchContractError("invalid_model_output", "count must be a positive integer.")
-        return {"candidates": [{"candidate_id": item.candidate_id, "match_level": item.match_level} for item in self.context.candidates[:count]]}
+        start = self.context.candidate_cursor
+        selected = self.context.candidates[start : start + count]
+        self.context.candidate_cursor = min(
+            start + len(selected), self.context.candidate_total
+        )
+        return {
+            "candidates": [
+                {
+                    "candidate_id": item.candidate_id,
+                    "match_level": item.match_level,
+                    "ref": dict(item.ref),
+                }
+                for item in selected
+            ],
+            "cursor": self.context.candidate_cursor,
+            "remaining": self.context.candidate_total - self.context.candidate_cursor,
+            "made_progress": bool(selected),
+        }
 
     def read_node_descriptors(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         selected = self._selected_candidates(arguments.get("candidate_ids"))

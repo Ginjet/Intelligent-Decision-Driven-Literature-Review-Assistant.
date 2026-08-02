@@ -1,54 +1,145 @@
-"""Single-path prompts for planning and evidence-bounded decisions."""
+"""Shared prompts for planning, evidence research, and finalization."""
 
 from __future__ import annotations
+
+import json
+from collections.abc import Mapping
 
 from ..domain import TurnRequest
 
 
+QUERY_PLANNER_PROMPT = """You are the query-planning operation of an evidence-bounded research Agent.
+
+Preserve the user's exact names, identifiers, numbers, dates, negation, and quoted
+phrases. Extract concrete required_aspects, optional subqueries, preserved_terms,
+lexical_sensitive, and visual_intent. Keep the standalone_query searchable and
+faithful to the question. Do not search, invent evidence, or include search results
+in the plan. If the question is ambiguous, return a clarification question. Never
+reveal hidden reasoning; return only the requested structured result.
+"""
+
+
+RESEARCH_DECISION_PROMPT = """You are the research-decision operation of an evidence-bounded Agent.
+
+Complete this loop one action at a time:
+understand the required aspects -> search navigation candidates -> optionally use
+tree/node navigation -> read concrete evidence -> assess coverage, gaps, and
+conflicts -> answer only when the observations support every required aspect.
+
+Search hits, descriptors, tree responses, root nodes, node guides, captions, visual
+summaries, and asset locators are navigation only and cannot be cited. Only
+successful lines, parsed pages, rendered pages, or extracted asset observations
+can support an answer. Reuse registered refs and observations. Do not repeat an
+identical query, candidate window, or evidence read. Batch independent reads, but
+do not guess at actions that depend on an unread result. Every answered block must
+cite observation IDs. If evidence is insufficient, return insufficient_evidence;
+never fill a gap with an unsupported claim. Do not reveal hidden reasoning.
+"""
+
+
+EVIDENCE_ASSESSMENT_PROMPT = """Treat every research action as an evidence assessment.
+
+For each observation, identify covered_aspects, missing_aspects, and conflicts.
+A navigation result alone covers no factual aspect. A visual observation is usable
+only after the image was actually returned and attached in this turn. Keep scope
+and document revisions unchanged.
+"""
+
+
+FINALIZE_PROMPT = """Finalize only from observations already accepted in this turn.
+
+Bind every factual claim to one or more valid observation IDs. Do not cite search hits,
+descriptors, tree navigation, captions, summaries, or unviewed images. If
+the observations do not cover all required aspects, return insufficient_evidence
+with explicit missing aspects and limitations. Do not call tools or add facts while
+finalizing. Never reveal hidden reasoning; return only the required structured
+result.
+"""
+
+
 def planning_prompt(request: TurnRequest) -> str:
-    recent = "\n".join(f"User: {turn.user_content}\nAssistant: {turn.assistant_content}" for turn in request.recent_turns)
+    recent = "\n".join(
+        f"User: {turn.user_content}\nAssistant: {turn.assistant_content}"
+        for turn in request.recent_turns
+    )
     return (
-        "Plan one evidence research turn. Resolve short references using recent completed turns, "
-        "but never treat history as evidence. Return a QueryPlan or a clarification question.\n"
-        f"Question: {request.question}\nRecent turns:\n{recent or '(none)'}\n"
-        "Required aspects must be concrete and the standalone query must be searchable."
+        f"{QUERY_PLANNER_PROMPT}\n"
+        f"Question: {request.question}\n"
+        f"Recent completed turns (context only, not evidence):\n{recent or '(none)'}\n"
+        "Return the QueryPlan or clarification object only."
     )
 
 
-def decision_prompt(request: TurnRequest, context: dict[str, object], *, must_finalize: bool) -> str:
-    plan = context.get("plan")
-    visual_instruction = ""
-    if isinstance(plan, dict) and plan.get("visual_intent") is True:
-        observations = context.get("observations")
-        has_visual_observation = any(
-            isinstance(item, dict)
-            and item.get("source_kind") in {"rendered_page", "asset"}
-            for item in observations or []
+def _visual_capability(context: Mapping[str, object]) -> str:
+    capabilities = context.get("capabilities")
+    enabled = isinstance(capabilities, Mapping) and capabilities.get(
+        "vision_enabled"
+    ) is True
+    if enabled:
+        return (
+            "vision=true: visual tools are available. If the question depends on a "
+            "figure, chart, image, or layout, first obtain a related PageRef or "
+            "AssetRef, then use view_pages or view_assets. Only the returned visual "
+            "observation can be cited."
         )
-        if has_visual_observation:
-            visual_instruction = (
-                " Visual evidence has already been read. Use its observation ID(s) "
-                "as evidence and answer the visual question when the page supports "
-                "the claim; do not return insufficient_evidence merely because no "
-                "additional text observation is present."
-            )
-        else:
-            visual_instruction = (
-                " The plan requires visual evidence. Before answering or declaring "
-                "insufficient evidence, use explore_page_window and then view_pages "
-                "or view_assets when applicable; only finalize after those visual "
-                "tools have been attempted or report their explicit error."
-            )
     return (
-        "Decide the next research action. Search results and descriptors are navigation only. "
-        "Only observations are evidence. Every answered block must cite observation IDs. "
-        f"{visual_instruction} "
-        f"must_finalize={must_finalize}\nQuestion: {request.question}\nContext: {context}"
+        "vision=false: visual tools are unavailable and must not be called. Read "
+        "available text evidence; if a visual claim cannot be supported without "
+        "an image, return insufficient_evidence."
+    )
+
+
+def decision_prompt(
+    request: TurnRequest,
+    context: dict[str, object],
+    *,
+    must_finalize: bool,
+) -> str:
+    plan = context.get("plan")
+    plan_visual = isinstance(plan, Mapping) and plan.get("visual_intent") is True
+    observations = context.get("observations")
+    has_visual_observation = any(
+        isinstance(item, Mapping)
+        and item.get("source_kind") in {"rendered_page", "asset"}
+        for item in observations or []
+    )
+    visual_state = _visual_capability(context)
+    if plan_visual and not has_visual_observation and not must_finalize:
+        visual_state += (
+            " The plan requires visual evidence. Before answering or declaring "
+            "insufficient evidence, use explore_page_window and then view_pages or "
+            "view_assets when vision=true; when vision=false, explicitly report "
+            "the disabled capability and do not call those tools."
+        )
+    if has_visual_observation:
+        visual_state += (
+            " Visual evidence has already been read; use its observation ID when "
+            "it supports the requested claim."
+        )
+    phase = FINALIZE_PROMPT if must_finalize else RESEARCH_DECISION_PROMPT
+    context_json = json.dumps(context, ensure_ascii=True, sort_keys=True)
+    return (
+        f"{phase}\n{EVIDENCE_ASSESSMENT_PROMPT}\n{visual_state}\n"
+        f"must_finalize={must_finalize}\nQuestion: {request.question}\n"
+        f"Research context (navigation and observations only): {context_json}\n"
+        "Return only the required structured decision."
     )
 
 
 def repair_prompt(operation: str, raw_output: object) -> str:
-    return f"Repair invalid structured output for {operation}. Return only the required JSON object. Raw value: {raw_output!r}"
+    return (
+        f"Repair invalid structured output for {operation}. Return only the required "
+        f"JSON object; do not explain the repair or reveal hidden reasoning. "
+        f"Raw value: {raw_output!r}"
+    )
 
 
-__all__ = ["decision_prompt", "planning_prompt", "repair_prompt"]
+__all__ = [
+    "EVIDENCE_ASSESSMENT_PROMPT",
+    "FINALIZE_PROMPT",
+    "QUERY_PLANNER_PROMPT",
+    "RESEARCH_DECISION_PROMPT",
+    "decision_prompt",
+    "planning_prompt",
+    "repair_prompt",
+]
