@@ -82,6 +82,7 @@ class OpenAITransport:
             api_key=api_key,
             base_url=profile.base_url,
             timeout=timeout_seconds,
+            max_retries=0,
         )
 
     def complete(

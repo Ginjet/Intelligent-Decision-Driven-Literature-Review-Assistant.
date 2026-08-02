@@ -6,6 +6,7 @@ import pytest
 
 from pageindex_agent.config import ModelProfile
 from pageindex_agent.infrastructure.model_adapter import _DECISION_SCHEMA, _PLAN_SCHEMA
+from pageindex_agent.infrastructure import openai_transport
 from pageindex_agent.infrastructure.openai_transport import OpenAITransport, ProviderError
 
 
@@ -77,6 +78,20 @@ def test_responses_projection_is_stored_false_and_keeps_image_block():
     assert kwargs["reasoning"] == {"effort": "xhigh"}
     assert kwargs["input"][0]["content"][1]["type"] == "input_image"
     assert "data_base64" not in str(kwargs)
+
+
+def test_default_openai_client_disables_implicit_retries(monkeypatch: pytest.MonkeyPatch):
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(openai_transport, "OpenAI", FakeOpenAI)
+    OpenAITransport(ModelProfile(model="gpt-test"), "key", timeout_seconds=45)
+
+    assert captured["timeout"] == 45
+    assert captured["max_retries"] == 0
 
 
 def test_deepseek_responses_omits_store_and_rejects_images():
