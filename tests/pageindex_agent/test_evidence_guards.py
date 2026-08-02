@@ -38,3 +38,11 @@ def test_navigation_candidates_and_visual_tools_do_not_become_evidence():
     assert "view_pages" not in names
     with pytest.raises(ResearchContractError, match="cannot use visual"):
         tools.execute("view_pages", {"page_ids": ["page_001"]})
+
+
+def test_responses_tool_schemas_require_all_declared_parameters():
+    tools = ResearchTools(FakeResearch(), None, vision=True)
+
+    for tool in tools.schemas():
+        parameters = tool["parameters"]
+        assert set(parameters["required"]) == set(parameters["properties"])

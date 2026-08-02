@@ -19,7 +19,7 @@ class ResearchTools:
     def schemas(self) -> list[dict[str, Any]]:
         schemas = [
             {"name": "search_documents", "description": "Search frozen documents for navigation candidates.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}},
-            {"name": "inspect_more_candidates", "description": "Inspect more candidates from the current search pool.", "parameters": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1}}, "additionalProperties": False}},
+            {"name": "inspect_more_candidates", "description": "Inspect more candidates from the current search pool.", "parameters": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1}}, "required": ["count"], "additionalProperties": False}},
             {"name": "read_node_evidence", "description": "Read current evidence for candidate IDs.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
             {"name": "read_node_descriptors", "description": "Read safe summaries for candidates.", "parameters": {"type": "object", "properties": {"candidate_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["candidate_ids"], "additionalProperties": False}},
             {"name": "read_document_tree", "description": "Read a bounded document tree for navigation.", "parameters": {"type": "object", "properties": {"doc_id": {"type": "string"}, "token_budget": {"type": "integer", "minimum": 1}}, "required": ["doc_id", "token_budget"], "additionalProperties": False}},
