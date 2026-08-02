@@ -28,7 +28,12 @@ class OpenAIChatCompletionsTransport:
     def __init__(self, settings: ModelSettings) -> None:
         from openai import OpenAI
 
-        self.client = OpenAI(api_key=settings.api_key, base_url=settings.base_url)
+        self.client = OpenAI(
+            api_key=settings.api_key,
+            base_url=settings.base_url,
+            timeout=settings.timeout_seconds,
+            max_retries=0,
+        )
 
     def create(self, **request: object) -> object:
         return self.client.chat.completions.create(**request)
@@ -120,6 +125,36 @@ def _token_count(value: object, field: str) -> int | None:
     return value
 
 
+def _strict_schema_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        result: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ModelSchemaError("JSON Schema keys must be strings")
+            if key == "default":
+                continue
+            result[key] = _strict_schema_value(item)
+        properties = result.get("properties")
+        if isinstance(properties, dict):
+            result["required"] = list(properties)
+            result["additionalProperties"] = False
+        elif result.get("type") == "object":
+            result["properties"] = {}
+            result["required"] = []
+            result["additionalProperties"] = False
+        return result
+    if isinstance(value, list):
+        return [_strict_schema_value(item) for item in value]
+    return value
+
+
+def _strict_json_schema(model: type[BaseModel]) -> dict[str, object]:
+    schema = _strict_schema_value(model.model_json_schema())
+    if not isinstance(schema, dict):  # pragma: no cover - Pydantic contract
+        raise ModelSchemaError("Pydantic JSON Schema must be an object")
+    return schema
+
+
 def _response_format(
     model: type[BaseModel], name: str, structured_output: str
 ) -> dict[str, object]:
@@ -129,7 +164,7 @@ def _response_format(
         "type": "json_schema",
         "json_schema": {
             "name": name,
-            "schema": model.model_json_schema(),
+            "schema": _strict_json_schema(model),
             "strict": True,
         },
     }
@@ -151,6 +186,11 @@ def _chat_tool_spec(value: object) -> dict[str, object]:
         for key in ("name", "description", "parameters", "strict")
         if key in tool
     }
+    parameters = function.get("parameters")
+    if parameters is not None:
+        if not isinstance(parameters, Mapping):
+            raise ModelSchemaError("Tool parameters must be a JSON Schema object")
+        function["parameters"] = _strict_schema_value(parameters)
     return {"type": "function", "function": function}
 
 
@@ -310,7 +350,7 @@ class OpenAIChatModelClient:
         request_instructions = instructions
         if self.settings.structured_output == "json_object":
             schema = json.dumps(
-                output_model.model_json_schema(),
+                _strict_json_schema(output_model),
                 ensure_ascii=False,
                 separators=(",", ":"),
             )

@@ -54,6 +54,7 @@ output_dir = ".local/agent-runs"
     assert config.model.model == "gpt-5.5"
     assert config.model.api_key == "secret-value"
     assert config.model.vision is True
+    assert config.model.timeout_seconds == 300
     assert config.runtime.max_agent_actions == 12
     assert config.trace.save_json is True
     assert config.trace.output_dir == Path(".local/agent-runs")
@@ -235,6 +236,7 @@ base_url = "https://api.deepseek.com"
 wire_api = "chat_completions"
 api_key_env = "DEEPSEEK_KEY"
 structured_output = "json_object"
+timeout_seconds = 240
 """.strip(),
         encoding="utf-8",
     )
@@ -242,6 +244,7 @@ structured_output = "json_object"
     config = load_agent_config(path, environ={"DEEPSEEK_KEY": "secret"})
 
     assert config.model.structured_output == "json_object"
+    assert config.model.timeout_seconds == 240
     assert config.model.thinking is None
 
 

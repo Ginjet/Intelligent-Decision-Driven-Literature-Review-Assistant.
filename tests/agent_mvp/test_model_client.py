@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import openai
 import pytest
 
+from examples.react_agent import model_client as model_client_module
 from examples.react_agent.config import ModelSettings
 from examples.react_agent.contracts import QueryPlan, ToolObservation
 from examples.react_agent.model_client import (
@@ -107,6 +109,28 @@ def test_plan_question_parses_strict_query_plan(
     assert request["reasoning_effort"] == "xhigh"
     assert request["response_format"]["type"] == "json_schema"
     assert request["messages"][0]["role"] == "system"
+    schema = request["response_format"]["json_schema"]["schema"]
+    assert set(schema["required"]) == set(schema["properties"])
+    assert "default" not in str(schema)
+
+
+def test_openai_transport_disables_implicit_retries(monkeypatch, settings) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+
+    model_client_module.OpenAIChatCompletionsTransport(settings)
+
+    assert captured == {
+        "api_key": "secret",
+        "base_url": "https://proxy.example/v1",
+        "timeout": 300.0,
+        "max_retries": 0,
+    }
 
 
 def test_reasoning_is_omitted_when_effort_is_none(
@@ -187,7 +211,12 @@ def test_decide_parses_one_function_call(
             {
                 "type": "function",
                 "name": "read_node_text",
-                "parameters": {"type": "object"},
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
+                },
             }
         ],
     )
@@ -201,7 +230,12 @@ def test_decide_parses_one_function_call(
             "type": "function",
             "function": {
                 "name": "read_node_text",
-                "parameters": {"type": "object"},
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
+                },
             },
         }
     ]

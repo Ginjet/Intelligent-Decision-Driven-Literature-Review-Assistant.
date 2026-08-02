@@ -23,7 +23,8 @@ revision-bound refs 和错误语义。当前示例的 Pydantic 模型、工具�
 active_profile = "gpt"       # 或 "deepseek"
 ```
 
-每个 Profile 独立配置 `model`、`base_url`、`api_key_env`、`structured_output` 和能力开关。
+每个 Profile 独立配置 `model`、`base_url`、`api_key_env`、`structured_output`、
+`timeout_seconds` 和能力开关；模型请求默认使用 300 秒超时且不启用 SDK 隐式重试。
 GPT Profile 通常使用 `json_schema`；DeepSeek Profile 可使用 `json_object`，Agent
 仍会在本地用 Pydantic 严格校验结果。API Key
 放在根目录 `.env` 中，不要写入 `pageindex.toml` 或提交 `.env`：

@@ -28,6 +28,7 @@ class ModelSettings:
     vision: bool
     structured_output: str = "json_schema"
     thinking: str | None = None
+    timeout_seconds: float = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +69,7 @@ _MODEL_FIELDS = {
     "capabilities",
     "structured_output",
     "thinking",
+    "timeout_seconds",
 }
 
 
@@ -349,6 +351,9 @@ def load_agent_config(
             ),
             structured_output=structured_output,
             thinking=thinking,
+            timeout_seconds=_positive_number(
+                model.get("timeout_seconds", 300), "model.timeout_seconds"
+            ),
         ),
         pageindex=PageIndexSettings(
             base_url=pageindex_base_url,
