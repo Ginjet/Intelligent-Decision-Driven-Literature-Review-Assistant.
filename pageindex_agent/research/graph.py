@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import re
 from typing import Any, NotRequired, TypedDict
 
 from langgraph.graph import END, StateGraph
@@ -12,6 +13,29 @@ from ..ports import ModelTurnSession, PageIndexResearchView
 from .contracts import Clarification, Decision, FinalAnswer, QueryPlan
 from .state import CitationRegistry, ResearchContext, ResearchContractError
 from .tools import ResearchTools
+
+
+_EXPLICIT_PAGE_RE = re.compile(r"\b(?:physical\s+)?page\s+(\d+)\b", re.IGNORECASE)
+
+
+def _explicit_page_id(context: ResearchContext) -> str | None:
+    if len(context.request.scope_doc_ids) != 1:
+        return None
+    matches = _EXPLICIT_PAGE_RE.findall(context.request.question)
+    if len(matches) != 1:
+        return None
+    page = int(matches[0])
+    doc_id = context.request.scope_doc_ids[0]
+    document = context.documents_by_id.get(doc_id)
+    if document is None or document.page_count is None or not 1 <= page <= document.page_count:
+        return None
+    page_id = f"page_{len(context.page_refs) + 1:03d}"
+    context.page_refs[page_id] = {
+        "doc_id": doc_id,
+        "document_revision": document.document_revision,
+        "physical_page": page,
+    }
+    return page_id
 
 
 class _GraphState(TypedDict):
@@ -65,9 +89,58 @@ class ResearchTurnRunner:
                 raise ResearchContractError("invalid_model_output", "A research plan is required.")
             context.action_count += 1
             result = self._execute_tool(tools, "search_documents", {"query": plan.standalone_query}, session)
+            tool_results = [result]
+            visual_bootstrapped = False
+            explicit_page_id = (
+                _explicit_page_id(context)
+                if getattr(plan, "visual_intent", False) and tools.vision
+                else None
+            )
+            if explicit_page_id is not None and context.action_count < self.max_actions:
+                context.action_count += 1
+                tool_results.append(
+                    self._execute_tool(
+                        tools,
+                        "view_pages",
+                        {"page_ids": [explicit_page_id]},
+                        session,
+                    )
+                )
+                visual_bootstrapped = bool(tool_results[-1].get("images"))
+            elif (
+                getattr(plan, "visual_intent", False)
+                and tools.vision
+                and result.get("candidate_ids")
+                and context.action_count < self.max_actions
+            ):
+                context.action_count += 1
+                window = self._execute_tool(
+                    tools,
+                    "explore_page_window",
+                    {"candidate_ids": result["candidate_ids"][:1]},
+                    session,
+                )
+                tool_results.append(window)
+                page_ids = window.get("page_ids")
+                if isinstance(page_ids, list) and page_ids and context.action_count < self.max_actions:
+                    context.action_count += 1
+                    anchor_page = page_ids[len(page_ids) // 2]
+                    tool_results.append(
+                        self._execute_tool(
+                            tools,
+                            "view_pages",
+                            {"page_ids": [anchor_page]},
+                            session,
+                        )
+                    )
+                    visual_bootstrapped = bool(tool_results[-1].get("images"))
             context.no_progress_count = 0 if result.get("candidate_ids") else 1
-            must_finalize = context.action_count >= self.max_actions or context.no_progress_count >= self.max_no_progress_actions
-            return {"tool_results": [result], "must_finalize": must_finalize}
+            must_finalize = (
+                context.action_count >= self.max_actions
+                or context.no_progress_count >= self.max_no_progress_actions
+                or visual_bootstrapped
+            )
+            return {"tool_results": tool_results, "must_finalize": must_finalize}
 
         def decide_node(state: _GraphState) -> dict[str, Any]:
             progress("finalizing" if state.get("must_finalize") else "reading")

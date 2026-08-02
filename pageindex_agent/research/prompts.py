@@ -16,9 +16,33 @@ def planning_prompt(request: TurnRequest) -> str:
 
 
 def decision_prompt(request: TurnRequest, context: dict[str, object], *, must_finalize: bool) -> str:
+    plan = context.get("plan")
+    visual_instruction = ""
+    if isinstance(plan, dict) and plan.get("visual_intent") is True:
+        observations = context.get("observations")
+        has_visual_observation = any(
+            isinstance(item, dict)
+            and item.get("source_kind") in {"rendered_page", "asset"}
+            for item in observations or []
+        )
+        if has_visual_observation:
+            visual_instruction = (
+                " Visual evidence has already been read. Use its observation ID(s) "
+                "as evidence and answer the visual question when the page supports "
+                "the claim; do not return insufficient_evidence merely because no "
+                "additional text observation is present."
+            )
+        else:
+            visual_instruction = (
+                " The plan requires visual evidence. Before answering or declaring "
+                "insufficient evidence, use explore_page_window and then view_pages "
+                "or view_assets when applicable; only finalize after those visual "
+                "tools have been attempted or report their explicit error."
+            )
     return (
         "Decide the next research action. Search results and descriptors are navigation only. "
         "Only observations are evidence. Every answered block must cite observation IDs. "
+        f"{visual_instruction} "
         f"must_finalize={must_finalize}\nQuestion: {request.question}\nContext: {context}"
     )
 

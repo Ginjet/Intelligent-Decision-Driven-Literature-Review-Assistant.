@@ -30,7 +30,7 @@ class VisualSession:
         self.closed = False
 
     def plan_or_clarify(self, request):
-        return QueryPlan(standalone_query=request.question, required_aspects=["chart"], visual_intent=True)
+        return QueryPlan(standalone_query=request.question, required_aspects=["chart"], visual_intent=False)
 
     def decide(self, request, context, *, must_finalize=False):
         self.step += 1
@@ -52,6 +52,36 @@ class VisualSession:
         self.closed = True
 
 
+class AutoVisualSession:
+    vision = True
+
+    def __init__(self):
+        self.must_finalize = False
+        self.attachments = {}
+        self.saw_attachment = False
+
+    def plan_or_clarify(self, request):
+        return QueryPlan(standalone_query=request.question, required_aspects=["figure"], visual_intent=True)
+
+    def decide(self, request, context, *, must_finalize=False):
+        self.must_finalize = must_finalize
+        return Decision(
+            action="answer",
+            final_answer=FinalAnswer(
+                status="answered",
+                answer_blocks=[AnswerBlock(text="The figure is visible.", evidence_ids=["obs_001"])],
+                covered_aspects=["figure"],
+            ),
+        )
+
+    def add_attachment(self, attachment_ref, media_type, data_base64):
+        self.attachments[attachment_ref] = {"media_type": media_type, "data_base64": data_base64}
+
+    def close(self):
+        self.saw_attachment = bool(self.attachments)
+        self.attachments.clear()
+
+
 def test_visual_observation_uses_page_citation_without_persisting_bytes():
     research = VisualResearch()
     session = VisualSession()
@@ -67,6 +97,21 @@ def test_visual_observation_uses_page_citation_without_persisting_bytes():
     assert session.closed
     assert "data_base64" not in result.model_dump_json()
     assert "iVBORw0KGgo" not in result.model_dump_json()
+
+
+def test_visual_intent_bootstraps_rendered_evidence_before_finalization():
+    research = VisualResearch()
+    session = AutoVisualSession()
+    request = TurnRequest(turn_id="turn_1", conversation_id="conv_1", question="What does the figure show?", scope_doc_ids=["doc_1"], documents=[DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="pdf", doc_name="report.pdf", page_count=1)])
+    runner = ResearchTurnRunner(research, lambda: session, max_actions=8, max_no_progress_actions=3)
+
+    result = runner.run(request)
+
+    assert isinstance(result, TurnResult)
+    assert result.outcome == "answered"
+    assert result.citations[0].source_kind == "rendered_page"
+    assert session.must_finalize is True
+    assert session.saw_attachment
 
 
 def test_visual_tools_reject_invalid_base64():
