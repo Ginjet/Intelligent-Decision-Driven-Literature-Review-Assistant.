@@ -43,11 +43,22 @@ ollama pull qwen3-embedding:0.6b
 
 ## 配置
 
-核心配置统一位于根目录 `pageindex.toml`，其中的 `[agent.*]` 配置 ReAct
-Agent，`[pageindex.*]` 配置后端解析、检索和元数据生成。每个配置项都带有中文注释。
+旧 `examples/react_agent` 继续使用根目录 `pageindex.toml` 和 `.env`。
+新 PageIndex backend/RAG 与正式 `pageindex_agent` 使用版本化的
+`pageindex.toml`、`pageindex-agent.toml`，以及显式选择的 `.env.pageindex`。
+不要把真实密钥提交到任何版本化文件。
 
-复制 `.env.example` 中需要的变量到根目录本地 `.env`，不要提交真实密钥。
-`.env` 同时供 Agent 和后端读取，适合保存密钥、本机服务地址及临时覆盖值。常用变量包括：
+新环境模板只包含密钥、本机 workspace、服务地址和硬件差异：
+
+```powershell
+Copy-Item .env.pageindex.example .env.pageindex
+```
+
+`pageindex.toml` 保存 backend/RAG 稳定行为；`pageindex-agent.toml` 保存正式
+Agent 的模型 Profile、运行上限、SQLite 和 PageIndex 默认地址。新 Agent 不再读取
+根 `.env` 中的 `PAGEINDEX_AGENT_*` 覆盖项。
+
+旧兼容环境常用变量包括：
 
 ```text
 PAGEINDEX_WORKSPACE
@@ -61,21 +72,30 @@ PAGEINDEX_RERANKER_REQUIRED
 PAGEINDEX_ALLOW_DEGRADED
 ```
 
-配置优先级为：代码默认值 < `pageindex.toml` < 根目录 `.env` < 进程环境变量
-< 显式 Python 参数或命令行参数。完整运行环境和 parser 选择说明见
+新 backend 和正式 Agent 的配置优先级为：代码默认值 < 对应 TOML <
+选定 dotenv 文件 < 进程环境变量 < 显式 Python 参数或命令行参数。选择变量
+`PAGEINDEX_ENV_FILE` 只由启动入口或进程环境提供，不能写入 dotenv 文件；指定文件
+不存在时直接失败，不回退到根 `.env`。完整规则见
 [运行环境](docs/backend-environment.md)。
 
 ## 启动服务
 
+旧 backend 兼容启动：
+
 ```powershell
-$env:PAGEINDEX_WORKSPACE = "workspace"
-uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
+uv run --frozen uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+新 backend/RAG 启动：
+
+```powershell
+pwsh -File scripts/start_pageindex_backend.ps1
 ```
 
 也可以使用项目提供的命令：
 
 ```powershell
-uv run pageindex-api
+uv run --frozen pageindex-api
 ```
 
 服务启动后可访问：
@@ -141,10 +161,10 @@ uv run python examples/backend_agent_client.py `
 ```
 
 需要由模型自主规划检索、导航、证据读取和引用时，使用
-[`examples/react_agent`](examples/react_agent/README.md) 中的终端 ReAct Agent。它支持
-文本与视觉证据、引用校验和独立问答状态，也能接收模型在同一轮返回的多个独立工具
-调用；当前执行策略严格按模型顺序串行运行，并优先使用后端批量接口，不会在本地并发
-占用 embedding 或 reranker 资源。
+[`examples/react_agent`](examples/react_agent/README.md) 中的终端 ReAct Agent。它是一个
+通过公开 HTTP API 使用后端的参考客户端；如果重新实现 Agent，应以
+[HTTP API 文档](docs/backend-api.md) 的接口、引用和错误契约为准，不需要复用该示例的
+模型协议、状态结构、Trace 或调度策略。
 
 ## Python 接口
 
@@ -169,3 +189,52 @@ HTTP API；嵌入同一 Python 进程时，可以直接使用公开的类型和 
 - [安全策略](SECURITY.md)
 - [第三方声明](THIRD_PARTY_NOTICES.md)
 - [MIT License](LICENSE)
+
+## 本地研究 Agent MVP
+
+正式的本地研究工作区位于 `pageindex_agent/`，不导入 PageIndex backend 或参考 Agent。
+它通过公开 HTTP API 管理文档和读取证据，用 SQLite 保存会话、turn、回答和引用，并用一张同步
+LangGraph 执行每轮研究。Responses 是默认模型路径；Chat Completions 只有在
+`pageindex-agent.toml` 显式选择 `chat-compatibility` 时启用，不会作为 fallback。
+
+安装并准备确定性 Demo 输入：
+
+```powershell
+$env:UV_CACHE_DIR = ".local/runtime/uv-cache"
+uv sync --frozen --dev
+uv run python scripts/prepare_agent_demo_data.py
+```
+
+启动 backend 和 Streamlit：
+
+```powershell
+pwsh -File scripts/start_pageindex_backend.ps1
+```
+
+另开终端运行：
+
+```powershell
+pwsh -File scripts/start_pageindex_agent.ps1
+```
+
+旧参考 Agent 仍使用根 `.env`：
+
+```powershell
+pwsh -File scripts/start_legacy_agent.ps1
+```
+
+在 `pageindex-agent.toml` 的 `active_profile` 中选择 `gpt-responses`、
+`deepseek-v4-flash` 或显式 `chat-compatibility`。密钥只从 profile 的 `credential_env`
+指定的环境变量读取；不要把 key 写入 TOML、SQLite、样例或日志。数据库位于
+`.local/runtime/agent/agent.db`，需要重置 Demo 时只删除这个 Agent 数据库。
+
+日常验证入口：
+
+```powershell
+pwsh -File scripts/verify_agent_demo.ps1
+pwsh -File scripts/verify_agent_demo.ps1 -Full
+```
+
+默认验证不访问网络和模型 provider；GPT 文本、GPT 视觉、DeepSeek 文本 smoke 需要运行
+PageIndex、配置对应凭据并显式记录结果。Chat 路径在没有真实 endpoint 时只能报告 contract
+通过，不能报告端到端通过。

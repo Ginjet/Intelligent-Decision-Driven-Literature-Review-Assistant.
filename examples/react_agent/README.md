@@ -5,11 +5,16 @@
 判断、工具选择、引用管理和最终回答。Agent 不会导入 PageIndex 的 service、runtime
 或 workspace 内部实现。
 
+这是一个参考客户端，不是 PageIndex 后端的必要组成部分。重新实现 Agent 时，应以
+[后端 HTTP API 契约](../../docs/backend-api.md) 为边界，只依赖公开 HTTP 请求、响应、
+revision-bound refs 和错误语义。当前示例的 Pydantic 模型、工具注册表、replay、Trace、
+引用状态和串行调度都属于本示例的实现选择；它们不是后端要求。
+
 ## 配置
 
-Agent 和后端共用根目录 `pageindex.toml` 与 `.env`。非敏感设置修改
-`pageindex.toml`，密钥和本机覆盖值写入不提交的 `.env`。`pageindex.toml`
-中的每个配置项都带有中文注释。
+这是旧兼容 Agent，继续使用根目录 `pageindex.toml` 与 `.env`。非敏感设置修改
+`pageindex.toml`，密钥和本机覆盖值写入不提交的 `.env`。它不读取新
+`.env.pageindex`，也不导入正式 `pageindex_agent`。
 
 修改 `[agent.model]` 下的 `active_profile` 即可切换模型：
 
@@ -71,7 +76,7 @@ PageRef，`view_assets` 接受多个 AssetRef。同轮调用不能依赖兄弟�
 在一个终端中启动 PageIndex 后端：
 
 ```powershell
-uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
+uv run --frozen uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 首次问答前，通过后端上传至少一个 Markdown 或 PDF 文档：
@@ -84,7 +89,7 @@ curl.exe -sS -X POST http://127.0.0.1:8000/documents `
 在另一个终端中启动 Agent。默认会读取根目录 `pageindex.toml` 和 `.env`：
 
 ```powershell
-uv run python -m examples.react_agent
+pwsh -File scripts/start_legacy_agent.ps1
 ```
 
 启动时会校验 TOML 配置和 API Key，创建 HTTP 客户端，并在发起任何模型请求前
