@@ -129,6 +129,7 @@ def test_capability_environment_overrides_are_typed() -> None:
             "PAGEINDEX_EMBEDDING_DIMENSIONS": "768",
             "PAGEINDEX_EMBEDDING_TIMEOUT": "12.5",
             "PAGEINDEX_EMBEDDING_BATCH_SIZE": "8",
+            "PAGEINDEX_LLM_TIMEOUT": "240.5",
             "PAGEINDEX_FAISS_DEVICE": "cpu",
             "PAGEINDEX_RERANKER_PROVIDER": "none",
             "PAGEINDEX_RERANKER_REQUIRED": "false",
@@ -145,6 +146,7 @@ def test_capability_environment_overrides_are_typed() -> None:
     assert settings.embedding_dimensions == 768
     assert settings.embedding_timeout == 12.5
     assert settings.embedding_batch_size == 8
+    assert settings.llm_timeout == 240.5
     assert settings.reranker_provider == "none"
     assert settings.reranker_required is False
     assert settings.reranker_max_length == 512

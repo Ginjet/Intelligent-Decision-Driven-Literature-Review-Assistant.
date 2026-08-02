@@ -37,6 +37,7 @@ def _llm_runtime_profile() -> dict[str, object]:
         "reasoning_effort": settings.llm_reasoning_effort or None,
         "thinking": settings.llm_thinking or None,
         "store": settings.llm_store,
+        "timeout": settings.llm_timeout,
         "api_key": api_key or None,
     }
 
@@ -65,6 +66,8 @@ def _openai_client(profile: Mapping[str, object]) -> OpenAI:
     return OpenAI(
         api_key=api_key if isinstance(api_key, str) and api_key else "not-required",
         base_url=base_url if isinstance(base_url, str) and base_url else None,
+        timeout=float(profile["timeout"]),
+        max_retries=0,
     )
 
 
@@ -151,6 +154,8 @@ async def llm_acompletion(model: str | None, prompt: str) -> str:
                     else "not-required"
                 ),
                 base_url=base_url if isinstance(base_url, str) and base_url else None,
+                timeout=float(profile["timeout"]),
+                max_retries=0,
             ) as client:
                 response = await client.chat.completions.create(
                     **_chat_completion_kwargs(model, messages, profile)

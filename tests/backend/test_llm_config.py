@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 from index_tree.infrastructure import llm
@@ -32,6 +33,35 @@ class _FakeOpenAI:
         return None
 
 
+class _FakeAsyncOpenAI:
+    def __init__(self, calls: list[dict[str, object]], **kwargs: object) -> None:
+        self.calls = calls
+        self.init_kwargs = kwargs
+        self.chat = SimpleNamespace(completions=_FakeAsyncChatCompletions(calls))
+
+    async def __aenter__(self) -> "_FakeAsyncOpenAI":
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+
+class _FakeAsyncChatCompletions:
+    def __init__(self, calls: list[dict[str, object]]) -> None:
+        self.calls = calls
+
+    async def create(self, **kwargs: object) -> object:
+        self.calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="answer"),
+                    finish_reason="stop",
+                )
+            ]
+        )
+
+
 def test_llm_runtime_profile_uses_unified_settings(monkeypatch) -> None:
     monkeypatch.setattr(
         llm,
@@ -41,6 +71,7 @@ def test_llm_runtime_profile_uses_unified_settings(monkeypatch) -> None:
             llm_reasoning_effort="high",
             llm_thinking="enabled",
             llm_store=False,
+            llm_timeout=300,
             llm_api_key_env="TEST_LLM_KEY",
         ),
     )
@@ -57,6 +88,7 @@ def test_llm_runtime_profile_uses_unified_settings(monkeypatch) -> None:
         "reasoning_effort": "high",
         "thinking": "enabled",
         "store": False,
+        "timeout": 300,
         "api_key": "secret",
     }
 
@@ -99,6 +131,7 @@ def test_llm_completion_uses_openai_chat_completions(monkeypatch) -> None:
             "reasoning_effort": "high",
             "thinking": "enabled",
             "store": False,
+            "timeout": 300,
             "api_key": "secret",
         },
     )
@@ -110,6 +143,8 @@ def test_llm_completion_uses_openai_chat_completions(monkeypatch) -> None:
     assert clients[0].init_kwargs == {
         "api_key": "secret",
         "base_url": "https://api.deepseek.com",
+        "timeout": 300.0,
+        "max_retries": 0,
     }
     assert calls == [
         {
@@ -119,3 +154,37 @@ def test_llm_completion_uses_openai_chat_completions(monkeypatch) -> None:
             "extra_body": {"thinking": {"type": "enabled"}},
         }
     ]
+
+
+def test_llm_acompletion_disables_implicit_retries(monkeypatch) -> None:
+    calls: list[dict[str, object]] = []
+    clients: list[_FakeAsyncOpenAI] = []
+
+    def fake_async_openai(**kwargs: object) -> _FakeAsyncOpenAI:
+        client = _FakeAsyncOpenAI(calls, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(llm, "AsyncOpenAI", fake_async_openai)
+    monkeypatch.setattr(
+        llm,
+        "_llm_runtime_profile",
+        lambda: {
+            "base_url": "https://api.deepseek.com",
+            "reasoning_effort": "high",
+            "thinking": "enabled",
+            "store": False,
+            "timeout": 300,
+            "api_key": "secret",
+        },
+    )
+
+    result = asyncio.run(llm.llm_acompletion("deepseek-v4-pro", "question"))
+
+    assert result == "answer"
+    assert clients[0].init_kwargs == {
+        "api_key": "secret",
+        "base_url": "https://api.deepseek.com",
+        "timeout": 300.0,
+        "max_retries": 0,
+    }

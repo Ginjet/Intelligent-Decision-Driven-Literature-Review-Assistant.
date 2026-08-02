@@ -44,6 +44,10 @@ api_key_env = "OPENAI_API_KEY"
 # 可选值：json_schema（按 JSON Schema 严格输出）或 json_object（仅保证 JSON 对象）。 默认值：json_schema。
 structured_output = "json_schema"
 
+# 用途：限制 GPT Profile 单次模型请求的最长等待时间，避免上游异常导致无限等待。
+# 可选值：大于 0 的整数或小数秒数；默认值：300（五分钟）。
+timeout_seconds = 300
+
 
 # OpenAI Agent 模型能力开关。
 [agent.model.profiles.gpt.capabilities]
@@ -90,6 +94,10 @@ api_key_env = "DEEPSEEK_API_KEY"
 # 用途：选择 DeepSeek Profile 的结构化输出方式，供 Agent 校验模型响应。
 # 可选值：json_schema（严格 Schema）或 json_object（JSON 对象并由本地 Pydantic 校验）。 默认值：json_object。
 structured_output = "json_object"
+
+# 用途：限制 DeepSeek Profile 单次模型请求的最长等待时间，避免上游异常导致无限等待。
+# 可选值：大于 0 的整数或小数秒数；默认值：300（五分钟）。
+timeout_seconds = 300
 
 # DeepSeek Agent 模型能力开关。
 [agent.model.profiles.deepseek.capabilities]
@@ -162,6 +170,10 @@ reasoning_effort = ""
 # 用途：控制 PageIndex 增强请求是否主动请求模型供应商启用可选的请求存储功能。
 # 可选值：true（发送 store=true）或 false（不主动启用；不保证供应商不记录或保留数据）。 默认值：false。
 store = false
+
+# 用途：限制每次 PageIndex 增强模型请求的最长等待时间，避免上游异常导致无限等待。
+# 可选值：大于 0 的整数或小数秒数；默认值：300（五分钟）。
+timeout = 300
 
 # 用途：指定 PageIndex 增强 LLM 从哪个环境变量读取 API Key，避免在 TOML 中保存密钥。
 # 可选值：空字符串（不显式传密钥）或任意环境变量名；此处从 OPENAI_API_KEY 读取。 默认值：OPENAI_API_KEY。

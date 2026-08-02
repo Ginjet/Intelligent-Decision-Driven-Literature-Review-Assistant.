@@ -189,7 +189,7 @@ paths.
 The legacy/process enrichment overrides are `PAGEINDEX_LLM_MODEL`,
 `PAGEINDEX_LLM_BASE_URL`, `PAGEINDEX_LLM_WIRE_API`,
 `PAGEINDEX_LLM_REASONING_EFFORT`, `PAGEINDEX_LLM_THINKING`,
-`PAGEINDEX_LLM_STORE`, and
+`PAGEINDEX_LLM_STORE`, `PAGEINDEX_LLM_TIMEOUT`, and
 `PAGEINDEX_LLM_API_KEY_ENV`. The formal Agent model selection and transport use
 the profiles in `pageindex-agent.toml`; old `PAGEINDEX_AGENT_*` overrides remain
 only for `examples/react_agent` and are documented in `.env.example`.

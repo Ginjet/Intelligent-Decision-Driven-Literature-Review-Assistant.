@@ -102,6 +102,7 @@ def _flatten_pageindex_config(values: Mapping[str, Any]) -> dict[str, Any]:
             "reasoning_effort": "llm_reasoning_effort",
             "thinking": "llm_thinking",
             "store": "llm_store",
+            "timeout": "llm_timeout",
             "api_key_env": "llm_api_key_env",
             "toc_check_page_num": "toc_check_page_num",
             "max_page_num_each_node": "max_page_num_each_node",
@@ -327,6 +328,7 @@ class BackendSettings:
     llm_reasoning_effort: str = ""
     llm_thinking: str = ""
     llm_store: bool = False
+    llm_timeout: float = 300
     llm_api_key_env: str = "OPENAI_API_KEY"
     toc_check_page_num: int = 20
     max_page_num_each_node: int = 10
@@ -405,6 +407,9 @@ class BackendSettings:
         if values["llm_thinking"] not in {"", "enabled", "disabled"}:
             raise ValueError("llm_thinking must be empty, 'enabled', or 'disabled'")
         _require_bool(values, "llm_store")
+        _require_number(values, "llm_timeout", minimum=0)
+        if values["llm_timeout"] == 0:
+            raise ValueError("llm_timeout must be positive")
         values["mineru_tree_builder"] = _require_string(
             values, "mineru_tree_builder"
         ).casefold()
@@ -439,6 +444,7 @@ _BACKEND_ENV_KEYS = {
     "llm_reasoning_effort": ("PAGEINDEX_LLM_REASONING_EFFORT", "str"),
     "llm_thinking": ("PAGEINDEX_LLM_THINKING", "str"),
     "llm_store": ("PAGEINDEX_LLM_STORE", "bool"),
+    "llm_timeout": ("PAGEINDEX_LLM_TIMEOUT", "float"),
     "llm_api_key_env": ("PAGEINDEX_LLM_API_KEY_ENV", "str"),
     "pdf_parser": ("PAGEINDEX_PDF_PARSER", "str"),
     "mineru_backend": ("PAGEINDEX_MINERU_BACKEND", "str"),
