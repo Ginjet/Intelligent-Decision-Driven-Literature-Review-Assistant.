@@ -49,6 +49,7 @@ class ModelProfile(StrictConfig):
     model: str
     base_url: str = "https://api.openai.com/v1"
     wire_api: Literal["responses", "chat_completions"] = "responses"
+    reasoning_effort: str | None = Field(default=None, min_length=1)
     credential_env: str = "OPENAI_API_KEY"
     structured_output: bool = True
     tool_calling: bool = True

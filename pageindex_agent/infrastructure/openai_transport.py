@@ -78,7 +78,11 @@ def _deepseek_required_schema(value: object) -> object:
 class OpenAITransport:
     def __init__(self, profile: ModelProfile, api_key: str, *, client: Any | None = None, timeout_seconds: float = 120):
         self.profile = profile
-        self._client = client or OpenAI(api_key=api_key, base_url=profile.base_url, timeout=timeout_seconds)
+        self._client = client or OpenAI(
+            api_key=api_key,
+            base_url=profile.base_url,
+            timeout=timeout_seconds,
+        )
 
     def complete(
         self,
@@ -116,6 +120,8 @@ class OpenAITransport:
         }
         if self.profile.provider != "deepseek":
             kwargs["store"] = False
+        if self.profile.reasoning_effort is not None:
+            kwargs["reasoning"] = {"effort": self.profile.reasoning_effort}
         if self.profile.structured_output:
             output_schema = (
                 _deepseek_required_schema(schema)
@@ -148,6 +154,8 @@ class OpenAITransport:
             "model": self.profile.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
         }
+        if self.profile.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.profile.reasoning_effort
         if self.profile.structured_output:
             kwargs["response_format"] = {"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": True}}
         if tools and self.profile.tool_calling:

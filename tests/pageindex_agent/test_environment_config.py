@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from pageindex_agent.config import ConfigError, load_agent_config
+from pageindex_agent.config import ConfigError, ModelProfile, load_agent_config
 
 
 @pytest.fixture(autouse=True)
@@ -44,6 +44,12 @@ vision = false
 """.strip(),
         encoding="utf-8",
     )
+
+
+def test_model_profile_accepts_reasoning_effort():
+    profile = ModelProfile(model="test-model", reasoning_effort="xhigh")
+
+    assert profile.reasoning_effort == "xhigh"
 
 
 def test_agent_uses_selected_environment_snapshot_and_endpoint(

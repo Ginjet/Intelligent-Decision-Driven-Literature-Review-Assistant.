@@ -62,13 +62,19 @@ def test_agent_response_schemas_are_strict_responses_schemas():
 
 def test_responses_projection_is_stored_false_and_keeps_image_block():
     api = ResponsesAPI()
-    profile = ModelProfile(model="gpt-test", wire_api="responses", vision=True)
+    profile = ModelProfile(
+        model="gpt-test",
+        wire_api="responses",
+        reasoning_effort="xhigh",
+        vision=True,
+    )
     transport = OpenAITransport(profile, "key", client=SimpleNamespace(responses=api))
 
     transport.complete(system_prompt="system", user_prompt="prompt", schema_name="test", schema={"type": "object"}, images=[{"media_type": "image/png", "data_base64": "abc"}])
 
     kwargs = api.calls[0]
     assert kwargs["store"] is False
+    assert kwargs["reasoning"] == {"effort": "xhigh"}
     assert kwargs["input"][0]["content"][1]["type"] == "input_image"
     assert "data_base64" not in str(kwargs)
 
