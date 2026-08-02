@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from pageindex_agent.config import ModelProfile
+from pageindex_agent.infrastructure.openai_transport import OpenAITransport, ProviderError
+
+
+class ResponsesAPI:
+    def __init__(self, output_text='{"kind":"plan"}'):
+        self.calls = []
+        self.output_text = output_text
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(output_text=self.output_text, usage=None)
+
+
+class ResponsesFunctionCallAPI:
+    def __init__(self):
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(
+            output_text="",
+            output=[
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "search",
+                    "arguments": '{"query":"revenue"}',
+                }
+            ],
+            usage=SimpleNamespace(input_tokens=4, output_tokens=3, total_tokens=7),
+        )
+
+
+class ChatAPI:
+    def __init__(self):
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"kind":"plan"}', tool_calls=[]))], usage=None)
+
+
+def test_responses_projection_is_stored_false_and_keeps_image_block():
+    api = ResponsesAPI()
+    profile = ModelProfile(model="gpt-test", wire_api="responses", vision=True)
+    transport = OpenAITransport(profile, "key", client=SimpleNamespace(responses=api))
+
+    transport.complete(system_prompt="system", user_prompt="prompt", schema_name="test", schema={"type": "object"}, images=[{"media_type": "image/png", "data_base64": "abc"}])
+
+    kwargs = api.calls[0]
+    assert kwargs["store"] is False
+    assert kwargs["input"][0]["content"][1]["type"] == "input_image"
+    assert "data_base64" not in str(kwargs)
+
+
+def test_deepseek_responses_omits_store_and_rejects_images():
+    api = ResponsesAPI()
+    profile = ModelProfile(provider="deepseek", model="deepseek-v4-flash", wire_api="responses", vision=False)
+    transport = OpenAITransport(profile, "key", client=SimpleNamespace(responses=api))
+    transport.complete(system_prompt="system", user_prompt="prompt", schema_name="test", schema={"type": "object"})
+    assert "store" not in api.calls[0]
+    with pytest.raises(ProviderError):
+        transport.complete(system_prompt="system", user_prompt="prompt", schema_name="test", schema={"type": "object"}, images=[{"media_type": "image/png", "data_base64": "abc"}])
+
+
+def test_deepseek_responses_requires_all_schema_properties():
+    api = ResponsesAPI()
+    profile = ModelProfile(provider="deepseek", model="deepseek-v4-flash", wire_api="responses")
+    transport = OpenAITransport(profile, "key", client=SimpleNamespace(responses=api))
+
+    transport.complete(
+        system_prompt="system",
+        user_prompt="prompt",
+        schema_name="test",
+        schema={
+            "type": "object",
+            "properties": {"required_value": {"type": "string"}, "optional_value": {"type": "string"}},
+            "required": ["required_value"],
+        },
+        tools=[
+            {
+                "name": "inspect",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                },
+            }
+        ],
+    )
+
+    kwargs = api.calls[0]
+    assert kwargs["text"]["format"]["schema"]["required"] == [
+        "required_value",
+        "optional_value",
+    ]
+    assert kwargs["tools"][0]["parameters"]["required"] == ["count"]
+
+
+def test_responses_function_call_output_is_normalized_with_usage():
+    api = ResponsesFunctionCallAPI()
+    profile = ModelProfile(model="gpt-test", wire_api="responses")
+    transport = OpenAITransport(
+        profile,
+        "key",
+        client=SimpleNamespace(responses=api),
+    )
+
+    reply = transport.complete(
+        system_prompt="system",
+        user_prompt="prompt",
+        schema_name="test",
+        schema={"type": "object"},
+    )
+
+    assert reply.tool_calls == [
+        {
+            "call_id": "call_123",
+            "name": "search",
+            "arguments": {"query": "revenue"},
+        }
+    ]
+    assert reply.parsed == {
+        "action": "tool",
+        "tool_calls": reply.tool_calls,
+        "final_answer": None,
+        "clarification": None,
+    }
+    assert reply.usage == {
+        "input_tokens": 4,
+        "output_tokens": 3,
+        "total_tokens": 7,
+    }
+
+
+def test_chat_projection_is_explicit():
+    api = ChatAPI()
+    profile = ModelProfile(model="chat-test", wire_api="chat_completions", vision=False)
+    transport = OpenAITransport(profile, "key", client=SimpleNamespace(chat=SimpleNamespace(completions=api)))
+
+    transport.complete(system_prompt="system", user_prompt="prompt", schema_name="test", schema={"type": "object"})
+
+    assert api.calls[0]["messages"][0]["role"] == "system"
+    assert "response_format" in api.calls[0]

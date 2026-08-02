@@ -1,0 +1,297 @@
+"""Small SQLite repository for durable local research facts."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+
+from ..domain import (
+    CitationSnapshot,
+    Conversation,
+    Message,
+    PublicFailure,
+    RecentTurn,
+    TurnRecord,
+    TurnResult,
+    utc_now,
+)
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    scope_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+    turn_number INTEGER NOT NULL,
+    retry_of_turn_id TEXT,
+    status TEXT NOT NULL,
+    scope_doc_ids_json TEXT NOT NULL,
+    outcome TEXT,
+    stop_reason TEXT,
+    observed_revisions_json TEXT,
+    failure_code TEXT,
+    retryable INTEGER,
+    public_message TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE (conversation_id, turn_number)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT PRIMARY KEY,
+    turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE (turn_id, role)
+);
+"""
+
+
+class SQLiteConversationRepository:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._connection = sqlite3.connect(self.path)
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA foreign_keys=ON")
+        self._connection.executescript(SCHEMA)
+        self._connection.commit()
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def _conversation(self, row: sqlite3.Row | None) -> Conversation | None:
+        if row is None:
+            return None
+        return Conversation(
+            conversation_id=row["conversation_id"],
+            title=row["title"],
+            scope_doc_ids=json.loads(row["scope_doc_ids_json"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def create_conversation(self, title: str) -> Conversation:
+        title = title.strip() or "New research"
+        now = utc_now()
+        conversation = Conversation(
+            conversation_id=f"conv_{uuid.uuid4().hex[:12]}",
+            title=title,
+            created_at=now,
+            updated_at=now,
+        )
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO conversations VALUES (?, ?, ?, ?, ?)",
+                (conversation.conversation_id, conversation.title, "[]", now, now),
+            )
+        return conversation
+
+    def list_conversations(self) -> list[Conversation]:
+        rows = self._connection.execute(
+            "SELECT * FROM conversations ORDER BY updated_at DESC, conversation_id"
+        ).fetchall()
+        return [self._conversation(row) for row in rows if row is not None]
+
+    def get_conversation(self, conversation_id: str) -> Conversation | None:
+        return self._conversation(
+            self._connection.execute(
+                "SELECT * FROM conversations WHERE conversation_id = ?", (conversation_id,)
+            ).fetchone()
+        )
+
+    def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
+        if not title.strip():
+            raise ValueError("Conversation title cannot be empty")
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE conversation_id = ?",
+                (title.strip(), utc_now(), conversation_id),
+            )
+            if result.rowcount != 1:
+                raise KeyError(conversation_id)
+        return self.get_conversation(conversation_id)  # type: ignore[return-value]
+
+    def delete_conversation(self, conversation_id: str) -> None:
+        with self._connection:
+            self._connection.execute("DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,))
+
+    def set_scope(self, conversation_id: str, doc_ids: Sequence[str]) -> Conversation:
+        unique_ids = list(dict.fromkeys(doc_id.strip() for doc_id in doc_ids if doc_id.strip()))
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE conversations SET scope_doc_ids_json = ?, updated_at = ? WHERE conversation_id = ?",
+                (json.dumps(unique_ids), utc_now(), conversation_id),
+            )
+            if result.rowcount != 1:
+                raise KeyError(conversation_id)
+        return self.get_conversation(conversation_id)  # type: ignore[return-value]
+
+    def remove_doc_from_scopes(self, doc_id: str) -> None:
+        rows = self._connection.execute("SELECT conversation_id, scope_doc_ids_json FROM conversations").fetchall()
+        with self._connection:
+            for row in rows:
+                scope = [item for item in json.loads(row["scope_doc_ids_json"]) if item != doc_id]
+                self._connection.execute(
+                    "UPDATE conversations SET scope_doc_ids_json = ?, updated_at = ? WHERE conversation_id = ?",
+                    (json.dumps(scope), utc_now(), row["conversation_id"]),
+                )
+
+    def begin_turn(
+        self,
+        conversation_id: str,
+        question: str,
+        scope_doc_ids: Sequence[str],
+        retry_of_turn_id: str | None = None,
+    ) -> TurnRecord:
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            raise KeyError(conversation_id)
+        question = question.strip()
+        if not question:
+            raise ValueError("Question cannot be empty")
+        now = utc_now()
+        turn_id = f"turn_{uuid.uuid4().hex[:12]}"
+        scope = list(dict.fromkeys(scope_doc_ids))
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(turn_number), 0) + 1 FROM turns WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        turn_number = int(row[0])
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO turns VALUES (?, ?, ?, ?, 'running', ?, NULL, NULL, '{}', NULL, NULL, NULL, ?, NULL)",
+                (turn_id, conversation_id, turn_number, retry_of_turn_id, json.dumps(scope), now),
+            )
+            self._connection.execute(
+                "INSERT INTO messages VALUES (?, ?, 'user', ?, '[]', ?)",
+                (f"msg_{uuid.uuid4().hex[:12]}", turn_id, question, now),
+            )
+            self._connection.execute(
+                "UPDATE conversations SET updated_at = ? WHERE conversation_id = ?", (now, conversation_id)
+            )
+        return self.get_turn(turn_id)  # type: ignore[return-value]
+
+    def _turn(self, row: sqlite3.Row | None) -> TurnRecord | None:
+        if row is None:
+            return None
+        failure = None
+        if row["failure_code"]:
+            failure = PublicFailure(
+                failure_code=row["failure_code"],
+                retryable=bool(row["retryable"]),
+                public_message=row["public_message"] or "The turn could not be completed.",
+            )
+        return TurnRecord(
+            turn_id=row["turn_id"],
+            conversation_id=row["conversation_id"],
+            turn_number=row["turn_number"],
+            retry_of_turn_id=row["retry_of_turn_id"],
+            status=row["status"],
+            scope_doc_ids=json.loads(row["scope_doc_ids_json"]),
+            outcome=row["outcome"],
+            stop_reason=row["stop_reason"],
+            observed_revisions=json.loads(row["observed_revisions_json"] or "{}"),
+            failure=failure,
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def get_turn(self, turn_id: str) -> TurnRecord | None:
+        return self._turn(self._connection.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,)).fetchone())
+
+    def complete_turn(self, turn_id: str, result: TurnResult) -> TurnRecord:
+        now = utc_now()
+        with self._connection:
+            row = self._connection.execute("SELECT conversation_id FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()
+            if row is None:
+                raise KeyError(turn_id)
+            self._connection.execute(
+                "UPDATE turns SET status='completed', outcome=?, stop_reason=?, observed_revisions_json=?, finished_at=? WHERE turn_id=?",
+                (result.outcome, result.stop_reason, json.dumps(result.observed_revisions), now, turn_id),
+            )
+            self._connection.execute(
+                "INSERT INTO messages VALUES (?, ?, 'assistant', ?, ?, ?)",
+                (f"msg_{uuid.uuid4().hex[:12]}", turn_id, result.assistant_content, json.dumps([citation.model_dump(mode="json") for citation in result.citations]), now),
+            )
+            self._connection.execute("UPDATE conversations SET updated_at=? WHERE conversation_id=?", (now, row["conversation_id"]))
+        return self.get_turn(turn_id)  # type: ignore[return-value]
+
+    def fail_turn(self, turn_id: str, failure: PublicFailure) -> TurnRecord:
+        now = utc_now()
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, finished_at=? WHERE turn_id=?",
+                (failure.failure_code, int(failure.retryable), failure.public_message, now, turn_id),
+            )
+            if result.rowcount != 1:
+                raise KeyError(turn_id)
+        return self.get_turn(turn_id)  # type: ignore[return-value]
+
+    def mark_running_interrupted(self) -> int:
+        now = utc_now()
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE turns SET status='interrupted', failure_code='internal_error', retryable=1, public_message='The previous run was interrupted.', finished_at=? WHERE status='running'",
+                (now,),
+            )
+        return result.rowcount
+
+    def _message(self, row: sqlite3.Row | None) -> Message | None:
+        if row is None:
+            return None
+        return Message(
+            message_id=row["message_id"],
+            turn_id=row["turn_id"],
+            role=row["role"],
+            content=row["content"],
+            citations=[CitationSnapshot.model_validate(item) for item in json.loads(row["citations_json"] or "[]")],
+            created_at=row["created_at"],
+        )
+
+    def get_user_message(self, turn_id: str) -> Message | None:
+        return self._message(self._connection.execute("SELECT * FROM messages WHERE turn_id=? AND role='user'", (turn_id,)).fetchone())
+
+    def list_messages(self, conversation_id: str) -> list[Message]:
+        rows = self._connection.execute(
+            "SELECT m.* FROM messages m JOIN turns t ON t.turn_id=m.turn_id WHERE t.conversation_id=? ORDER BY t.turn_number, CASE WHEN m.role='user' THEN 0 ELSE 1 END, m.created_at, m.message_id",
+            (conversation_id,),
+        ).fetchall()
+        return [message for row in rows if (message := self._message(row)) is not None]
+
+    def list_turns(self, conversation_id: str) -> list[TurnRecord]:
+        rows = self._connection.execute("SELECT * FROM turns WHERE conversation_id=? ORDER BY turn_number", (conversation_id,)).fetchall()
+        return [turn for row in rows if (turn := self._turn(row)) is not None]
+
+    def recent_completed_turns(self, conversation_id: str, max_turns: int, max_chars: int) -> list[RecentTurn]:
+        rows = self._connection.execute(
+            "SELECT * FROM turns WHERE conversation_id=? AND status='completed' ORDER BY turn_number DESC LIMIT ?",
+            (conversation_id, max_turns),
+        ).fetchall()
+        selected: list[RecentTurn] = []
+        total = 0
+        for row in rows:
+            user = self.get_user_message(row["turn_id"])
+            assistant = self._message(self._connection.execute("SELECT * FROM messages WHERE turn_id=? AND role='assistant'", (row["turn_id"],)).fetchone())
+            if user is None or assistant is None:
+                continue
+            size = len(user.content) + len(assistant.content)
+            if selected and total + size > max_chars:
+                break
+            selected.append(RecentTurn(turn_id=row["turn_id"], user_content=user.content, assistant_content=assistant.content))
+            total += size
+        selected.reverse()
+        return selected
+
+
+__all__ = ["SCHEMA", "SQLiteConversationRepository"]

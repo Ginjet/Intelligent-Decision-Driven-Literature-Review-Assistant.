@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+from pageindex_agent.domain import DocumentSummary, TurnRequest, TurnResult
+from pageindex_agent.research.contracts import AnswerBlock, Decision, FinalAnswer, QueryPlan, ToolCall
+from pageindex_agent.research.graph import ResearchTurnRunner
+from pageindex_agent.research.state import ResearchContext
+from pageindex_agent.research.tools import ResearchTools
+
+from conftest import FakeResearch, REVISION
+
+
+class VisualResearch(FakeResearch):
+    def evidence_refs(self, node_refs):
+        return [{"doc_id": "doc_1", "node_id": "0001", "document_revision": REVISION, "page_refs": [{"doc_id": "doc_1", "document_revision": REVISION, "physical_page": 1}], "extracted_asset_refs": []} for _ in node_refs]
+
+    def parsed_pages(self, refs, include=("text", "blocks", "assets")):
+        return [{"page_ref": dict(refs[0]), "text": "A chart is on this page.", "blocks": [], "asset_refs": []}]
+
+    def rendered_pages(self, refs):
+        return [{"page_ref": dict(refs[0]), "render_profile": "png@200dpi", "media_type": "image/png", "data_base64": "iVBORw0KGgo="} for _ in refs]
+
+
+class VisualSession:
+    vision = True
+
+    def __init__(self):
+        self.step = 0
+        self.attachments = {}
+        self.saw_attachment = False
+        self.closed = False
+
+    def plan_or_clarify(self, request):
+        return QueryPlan(standalone_query=request.question, required_aspects=["chart"], visual_intent=True)
+
+    def decide(self, request, context, *, must_finalize=False):
+        self.step += 1
+        if self.step == 1:
+            return Decision(action="tool", tool_calls=[ToolCall(call_id="1", name="read_node_evidence", arguments={"candidate_ids": ["cand_001"]})])
+        if self.step == 2:
+            return Decision(action="tool", tool_calls=[ToolCall(call_id="2", name="view_pages", arguments={"page_ids": ["page_001"]})])
+        self.saw_attachment = bool(self.attachments)
+        return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="The chart is visible on the page.", evidence_ids=["obs_002"])], covered_aspects=["chart"]))
+
+    def repair_structured_output(self, operation, raw_output):
+        raise AssertionError("visual scripted output should not need repair")
+
+    def add_attachment(self, attachment_ref, media_type, data_base64):
+        self.attachments[attachment_ref] = {"media_type": media_type, "data_base64": data_base64}
+
+    def close(self):
+        self.attachments.clear()
+        self.closed = True
+
+
+def test_visual_observation_uses_page_citation_without_persisting_bytes():
+    research = VisualResearch()
+    session = VisualSession()
+    request = TurnRequest(turn_id="turn_1", conversation_id="conv_1", question="What does the chart show?", scope_doc_ids=["doc_1"], documents=[DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="pdf", doc_name="report.pdf", page_count=1)])
+    runner = ResearchTurnRunner(research, lambda: session, max_actions=8, max_no_progress_actions=3)
+
+    result = runner.run(request)
+
+    assert isinstance(result, TurnResult)
+    assert result.citations[0].source_kind == "rendered_page"
+    assert result.citations[0].physical_page == 1
+    assert session.saw_attachment
+    assert session.closed
+    assert "data_base64" not in result.model_dump_json()
+    assert "iVBORw0KGgo" not in result.model_dump_json()
+
+
+def test_visual_tools_reject_invalid_base64():
+    request = TurnRequest(turn_id="turn_1", conversation_id="conv_1", question="q", scope_doc_ids=["doc_1"], documents=[DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="pdf", doc_name="report.pdf", page_count=1)])
+    context = ResearchContext.create(request)
+    context.page_refs["page_001"] = {"doc_id": "doc_1", "document_revision": REVISION, "physical_page": 1}
+
+    class InvalidBytes(FakeResearch):
+        def rendered_pages(self, refs):
+            return [{"page_ref": dict(refs[0]), "media_type": "image/png", "data_base64": "not-base64"}]
+
+    tools = ResearchTools(InvalidBytes(), context, vision=True)
+    import pytest
+    from pageindex_agent.research.state import ResearchContractError
+
+    with pytest.raises(ResearchContractError, match="invalid rendered"):
+        tools.execute("view_pages", {"page_ids": ["page_001"]})

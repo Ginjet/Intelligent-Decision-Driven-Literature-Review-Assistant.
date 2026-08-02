@@ -19,6 +19,9 @@ dependencies = [
     "mineru[pipeline]==3.4.2",
     "numpy>=2.0,<3",
     "openai==2.46.0",
+    "httpx>=0.28,<1",
+    "langgraph>=0.2,<1",
+    "pydantic>=2.8,<3",
     "pymupdf==1.26.4",
     "PyPDF2==3.0.1",
     "pypdfium2==5.10.1",
@@ -32,6 +35,7 @@ dependencies = [
     "torch==2.11.0",
     "torchvision==0.26.0",
     "transformers==4.57.6",
+    "streamlit>=1.40,<2",
     "uvicorn[standard]>=0.34,<1",
 ]
 
@@ -43,17 +47,17 @@ package = true
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28,<1",
     "psutil>=7,<8",
     "pytest>=9.1.1,<10",
     "ruff>=0.11,<1",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["index_tree"]
+packages = ["index_tree", "pageindex_agent", "pageindex_environment"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "pageindex.toml" = "pageindex.toml"
+"pageindex-agent.toml" = "pageindex-agent.toml"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -66,10 +70,19 @@ include = [
     "/THIRD_PARTY_NOTICES.md",
     "/docs/backend-api.md",
     "/docs/backend-environment.md",
-    "/examples/backend_agent_client.py",
-    "/examples/react_agent",
-    "/index_tree",
-    "/uv.lock",
+"/examples/backend_agent_client.py",
+"/examples/react_agent",
+"/index_tree",
+    "/pageindex_agent",
+    "/pageindex_environment",
+    "/.env.pageindex.example",
+    "/pageindex-agent.toml",
+    "/scripts/start_pageindex_backend.ps1",
+    "/scripts/start_pageindex_agent.ps1",
+    "/scripts/start_legacy_agent.ps1",
+"/scripts/prepare_agent_demo_data.py",
+"/scripts/verify_agent_demo.ps1",
+"/uv.lock",
 ]
 
 [tool.uv.sources]

@@ -1,0 +1,151 @@
+"""Streamlit entry point for the local research workspace."""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from pageindex_agent.application import AgentApplicationService
+from pageindex_agent.bootstrap import build_application
+from pageindex_agent.config import ConfigError
+from pageindex_agent.domain import PublicFailure, TurnResult
+
+
+def _application() -> AgentApplicationService | None:
+    application = st.session_state.get("agent_application")
+    if application is not None:
+        return application
+    try:
+        application = build_application()
+    except ConfigError as exc:
+        st.error(str(exc))
+        return None
+    st.session_state.agent_application = application
+    return application
+
+
+def _selected_conversation(application: AgentApplicationService) -> str | None:
+    conversations = application.list_conversations()
+    if not conversations:
+        return None
+    ids = [item.conversation_id for item in conversations]
+    selected = st.session_state.get("conversation_id", ids[0])
+    if selected not in ids:
+        selected = ids[0]
+    st.session_state.conversation_id = st.selectbox(
+        "Conversation", ids, index=ids.index(selected), format_func=lambda value: next(item.title for item in conversations if item.conversation_id == value)
+    )
+    return st.session_state.conversation_id
+
+
+def _render_sidebar(application: AgentApplicationService) -> str | None:
+    with st.sidebar:
+        st.header("Research workspace")
+        if st.button("New conversation", use_container_width=True):
+            conversation = application.create_conversation()
+            st.session_state.conversation_id = conversation.conversation_id
+            st.rerun()
+        selected = _selected_conversation(application)
+        if selected:
+            title = application.get_conversation(selected).title
+            rename = st.text_input("Conversation title", value=title, key="conversation_title")
+            if st.button("Rename", use_container_width=True) and rename.strip() != title:
+                application.rename_conversation(selected, rename)
+                st.rerun()
+            confirm = st.checkbox("Confirm conversation deletion", key="confirm_conversation_delete")
+            if st.button("Delete conversation", disabled=not confirm, use_container_width=True):
+                application.delete_conversation(selected)
+                st.session_state.pop("conversation_id", None)
+                st.rerun()
+    return selected
+
+
+def _render_documents(application: AgentApplicationService, conversation_id: str) -> None:
+    st.subheader("Documents")
+    try:
+        documents = application.list_documents()
+    except Exception as exc:
+        st.warning(f"PageIndex unavailable: {type(exc).__name__}")
+        return
+    labels = {item.doc_id: f"{item.doc_name} ({item.document_type})" for item in documents}
+    current_scope = application.get_scope(conversation_id)
+    selected = st.multiselect("Research scope", list(labels), default=[item for item in current_scope if item in labels], format_func=labels.get)
+    if selected != current_scope:
+        try:
+            application.set_scope(conversation_id, selected)
+        except Exception as exc:
+            st.error(str(exc))
+    upload = st.file_uploader("Upload PDF or Markdown", type=["pdf", "md", "markdown"])
+    if upload is not None and st.button("Upload document"):
+        try:
+            application.upload_document(upload.name, upload.getvalue())
+            st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
+    if documents:
+        selected_doc = st.selectbox("Document to replace or delete", list(labels), format_func=labels.get)
+        replacement = st.file_uploader("Replacement file", type=["pdf", "md", "markdown"], key="replacement_file")
+        if replacement is not None and st.button("Replace document"):
+            try:
+                application.replace_document(selected_doc, replacement.name, replacement.getvalue())
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+        confirm = st.checkbox("Confirm document deletion", key="confirm_document_delete")
+        if st.button("Delete document", disabled=not confirm):
+            try:
+                application.delete_document(selected_doc)
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+
+def _render_history(application: AgentApplicationService, conversation_id: str) -> None:
+    turns, messages = application.history(conversation_id)
+    by_turn = {turn.turn_id: turn for turn in turns}
+    for message in messages:
+        with st.chat_message(message.role):
+            st.write(message.content)
+            if message.citations:
+                for citation in message.citations:
+                    locator = citation.document_name
+                    if citation.physical_page is not None:
+                        locator += f", page {citation.physical_page}"
+                    if citation.start_line is not None:
+                        locator += f", lines {citation.start_line}-{citation.end_line}"
+                    if citation.asset_id:
+                        locator += f", asset {citation.asset_id}"
+                    st.caption(f"[{citation.citation_id}] {locator} · {citation.availability}")
+        turn = by_turn.get(message.turn_id)
+        if turn and turn.status in {"failed", "interrupted"} and message.role == "user":
+            if st.button("Retry", key=f"retry-{turn.turn_id}"):
+                result = application.retry_turn(turn.turn_id, progress=st.info)
+                if isinstance(result, PublicFailure):
+                    st.error(result.public_message)
+                st.rerun()
+
+
+def main() -> None:
+    st.set_page_config(page_title="PageIndex Research", layout="wide")
+    application = _application()
+    if application is None:
+        st.stop()
+    conversation_id = _render_sidebar(application)
+    if conversation_id is None:
+        st.title("PageIndex Research")
+        st.info("Create a conversation to begin.")
+        st.stop()
+    st.title(application.get_conversation(conversation_id).title)
+    _render_documents(application, conversation_id)
+    st.divider()
+    _render_history(application, conversation_id)
+    question = st.chat_input("Ask about the selected documents")
+    if question:
+        result = application.submit_turn(conversation_id, question, progress=st.info)
+        if isinstance(result, PublicFailure):
+            st.error(result.public_message)
+        elif isinstance(result, TurnResult):
+            st.rerun()
+
+
+if __name__ == "__main__":
+    main()

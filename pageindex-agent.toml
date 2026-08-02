@@ -1,0 +1,45 @@
+active_profile = "gpt-responses"
+
+[pageindex]
+base_url = "http://127.0.0.1:8000"
+timeout_seconds = 300
+
+[storage]
+sqlite_path = ".local/runtime/agent/agent.db"
+
+[runtime]
+max_recent_turns = 6
+max_recent_chars = 12000
+max_actions = 12
+max_no_progress_actions = 3
+model_timeout_seconds = 300
+
+[profiles.gpt-responses]
+provider = "openai"
+model = "gpt-5.6-luna"
+base_url = "https://tkapi.pw/v1"
+wire_api = "responses"
+credential_env = "OPENAI_API_KEY"
+structured_output = true
+tool_calling = true
+vision = true
+
+[profiles.deepseek-v4-flash]
+provider = "deepseek"
+model = "deepseek-v4-flash"
+base_url = "https://api.deepseek.com"
+wire_api = "responses"
+credential_env = "DEEPSEEK_API_KEY"
+structured_output = true
+tool_calling = true
+vision = false
+
+[profiles.chat-compatibility]
+provider = "deepseek"
+model = "deepseek-v4-flash"
+base_url = "https://api.deepseek.com"
+wire_api = "responses"
+credential_env = "DEEPSEEK_API_KEY"
+structured_output = true
+tool_calling = true
+vision = false

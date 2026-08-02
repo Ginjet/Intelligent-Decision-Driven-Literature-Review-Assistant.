@@ -1,0 +1,147 @@
+"""Transport-independent facts owned by the local Agent."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Conversation(StrictModel):
+    conversation_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    scope_doc_ids: list[str] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+class CitationSnapshot(StrictModel):
+    citation_id: str = Field(pattern=r"^cite_[0-9]{3,}$")
+    doc_id: str = Field(min_length=1)
+    document_revision: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    document_name: str = Field(min_length=1)
+    source_kind: Literal["markdown_lines", "pdf_page", "rendered_page", "asset"]
+    node_id: str | None = None
+    physical_page: int | None = Field(default=None, ge=1)
+    start_line: int | None = Field(default=None, ge=1)
+    end_line: int | None = Field(default=None, ge=1)
+    asset_id: str | None = None
+    availability: Literal["current", "stale", "deleted", "unknown"] = "unknown"
+
+    @model_validator(mode="after")
+    def validate_locator(self) -> CitationSnapshot:
+        if self.source_kind == "markdown_lines":
+            if self.start_line is None or self.end_line is None:
+                raise ValueError("markdown citations require a line range")
+        elif self.source_kind in {"pdf_page", "rendered_page"}:
+            if self.physical_page is None:
+                raise ValueError("page citations require a physical page")
+        elif self.source_kind == "asset" and not self.asset_id:
+            raise ValueError("asset citations require an asset id")
+        if self.start_line is not None and self.end_line is not None and self.end_line < self.start_line:
+            raise ValueError("end_line must be greater than or equal to start_line")
+        return self
+
+
+class TurnRecord(StrictModel):
+    turn_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    turn_number: int = Field(ge=1)
+    retry_of_turn_id: str | None = None
+    status: Literal["running", "completed", "failed", "interrupted"]
+    scope_doc_ids: list[str]
+    outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
+    stop_reason: str | None = None
+    observed_revisions: dict[str, str] = Field(default_factory=dict)
+    failure: PublicFailure | None = None
+    started_at: str
+    finished_at: str | None = None
+
+
+class Message(StrictModel):
+    message_id: str = Field(min_length=1)
+    turn_id: str = Field(min_length=1)
+    role: Literal["user", "assistant"]
+    content: str
+    citations: list[CitationSnapshot] = Field(default_factory=list)
+    created_at: str
+
+
+class DocumentSummary(StrictModel):
+    doc_id: str = Field(min_length=1)
+    document_revision: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    document_type: Literal["pdf", "md"]
+    doc_name: str = Field(min_length=1)
+    doc_description: str = ""
+    page_count: int | None = Field(default=None, ge=0)
+    line_count: int | None = Field(default=None, ge=0)
+
+
+class RecentTurn(StrictModel):
+    turn_id: str
+    user_content: str
+    assistant_content: str
+
+
+class ResearchLimits(StrictModel):
+    max_actions: int = Field(default=12, ge=1)
+    max_no_progress_actions: int = Field(default=3, ge=1)
+    model_timeout_seconds: float = Field(default=120, gt=0)
+
+
+class TurnRequest(StrictModel):
+    turn_id: str
+    conversation_id: str
+    question: str = Field(min_length=1)
+    scope_doc_ids: list[str] = Field(min_length=1)
+    recent_turns: list[RecentTurn] = Field(default_factory=list)
+    documents: list[DocumentSummary] = Field(default_factory=list)
+    limits: ResearchLimits = Field(default_factory=ResearchLimits)
+
+
+class TurnResult(StrictModel):
+    outcome: Literal["answered", "insufficient_evidence", "clarification_required"]
+    assistant_content: str = Field(min_length=1)
+    citations: list[CitationSnapshot] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    stop_reason: str = "completed"
+    observed_revisions: dict[str, str] = Field(default_factory=dict)
+
+
+class PublicFailure(StrictModel):
+    failure_code: Literal[
+        "pageindex_unavailable",
+        "provider_unavailable",
+        "stale_revision",
+        "invalid_model_output",
+        "internal_error",
+    ]
+    retryable: bool
+    public_message: str = Field(min_length=1)
+
+
+TurnRecord.model_rebuild()
+
+
+__all__ = [
+    "CitationSnapshot",
+    "Conversation",
+    "DocumentSummary",
+    "Message",
+    "PublicFailure",
+    "RecentTurn",
+    "ResearchLimits",
+    "TurnRecord",
+    "TurnRequest",
+    "TurnResult",
+    "utc_now",
+]
