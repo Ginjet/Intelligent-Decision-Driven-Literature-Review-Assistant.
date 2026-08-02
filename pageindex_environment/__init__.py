@@ -36,7 +36,11 @@ def _anchor_env_path(anchor: str | os.PathLike[str] | None) -> Path:
     if anchor is None:
         return Path.cwd() / ".env"
     path = _resolve_path(anchor)
-    return path if path.name == ".env" else path.with_name(".env")
+    return (
+        path
+        if path.name == ".env" or path.name.startswith(".env.")
+        else path.with_name(".env")
+    )
 
 
 def _parse_dotenv(stream: TextIOBase, path: Path) -> dict[str, str]:

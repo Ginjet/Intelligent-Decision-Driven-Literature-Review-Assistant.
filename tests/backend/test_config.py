@@ -73,14 +73,16 @@ pdf_parser = "native"
 def test_default_backend_config_uses_current_project_files(
     tmp_path: Path, monkeypatch
 ) -> None:
-    (tmp_path / "pageindex.toml").write_text(
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "backend.toml").write_text(
         """
 [pageindex.parser]
 pdf_parser = "native"
 """.strip(),
         encoding="utf-8",
     )
-    (tmp_path / ".env").write_text(
+    (tmp_path / ".env.local").write_text(
         "PAGEINDEX_PDF_PARSER=mineru\n",
         encoding="utf-8",
     )

@@ -333,7 +333,7 @@ api_key_env = "TEST_KEY"
 """.strip(),
         encoding="utf-8",
     )
-    (tmp_path / ".env").write_text(
+    (tmp_path / ".env.local").write_text(
         "PAGEINDEX_CONFIG_FILE=config/custom.toml\n",
         encoding="utf-8",
     )

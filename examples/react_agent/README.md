@@ -12,11 +12,10 @@ revision-bound refs 和错误语义。当前示例的 Pydantic 模型、工具�
 
 ## 配置
 
-这是旧兼容 Agent，继续使用根目录 `pageindex.toml` 与 `.env`。非敏感设置修改
-`pageindex.toml`，密钥和本机覆盖值写入不提交的 `.env`。它不读取新
-`.env.pageindex`，也不导入正式 `pageindex_agent`。
+这是旧参考 Agent 源码，仅用于兼容性测试。它不再提供默认配置或启动入口；正式运行请使用
+`pageindex_agent/`、`config/agent.toml` 和 `.env.local`。
 
-修改 `[agent.model]` 下的 `active_profile` 即可切换模型：
+正式模型配置位于 `config/agent.toml`，修改其中的 `active_profile` 即可切换模型：
 
 ```toml
 [agent.model]
@@ -27,14 +26,14 @@ active_profile = "gpt"       # 或 "deepseek"
 `timeout_seconds` 和能力开关；模型请求默认使用 300 秒超时且不启用 SDK 隐式重试。
 GPT Profile 通常使用 `json_schema`；DeepSeek Profile 可使用 `json_object`，Agent
 仍会在本地用 Pydantic 严格校验结果。API Key
-放在根目录 `.env` 中，不要写入 `pageindex.toml` 或提交 `.env`：
+密钥放入未跟踪的 `.env.local`，不要写入 TOML 或提交 dotenv 文件：
 
 ```dotenv
 OPENAI_API_KEY=...
 DEEPSEEK_API_KEY=...
 ```
 
-系统环境变量优先于 `.env`；未激活 Profile 的 Key 可以暂时为空。
+系统环境变量优先于 `.env.local`；未激活 Profile 的 Key 可以暂时为空。
 GPT 和 DeepSeek Profile 都通过 OpenAI-compatible Chat Completions 调用。模型名直接
 使用供应商端点接受的标识（例如 `deepseek-v4-pro`），`base_url` 决定实际供应商；
 DeepSeek 的扩展思考通过 Profile 的 `thinking = "enabled"` 映射到
@@ -87,11 +86,7 @@ curl.exe -sS -X POST http://127.0.0.1:8000/documents `
   -F "file=@.\examples\react_agent\README.md" -F "mode=auto"
 ```
 
-在另一个终端中启动 Agent。默认会读取根目录 `pageindex.toml` 和 `.env`：
-
-```powershell
-pwsh -File scripts/start_legacy_agent.ps1
-```
+旧参考 Agent 不再提供默认启动命令。
 
 启动时会校验 TOML 配置和 API Key，创建 HTTP 客户端，并在发起任何模型请求前
 检查 `GET /agent/documents`。检查失败时程序会直接停止。除非前方已经部署认证和

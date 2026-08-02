@@ -65,10 +65,9 @@ uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8
 ```
 
 `PAGEINDEX_WORKSPACE` defaults to `workspace` when it is unset or empty. The
-backend reads its backend settings from the root `pageindex.toml` and adjacent
-`.env`; process environment variables override `.env`. The example ReAct Agent
-can read the same files as a repository convenience, but that is not required
-for another HTTP client. The server creates one shared runtime for that
+backend reads its backend settings from `config/backend.toml` and the selected
+`.env.local`; process environment variables override the dotenv file. The
+server creates one shared runtime for that
 workspace and closes it on shutdown.
 Before accepting requests, the application preflights the configured reranker.
 When `PAGEINDEX_RERANKER_REQUIRED=true`, a model or runtime initialization

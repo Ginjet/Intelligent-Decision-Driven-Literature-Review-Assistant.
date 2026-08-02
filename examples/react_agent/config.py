@@ -132,7 +132,11 @@ def _environment_bool(value: str, field: str) -> bool:
 def _load_environment(source: Path) -> Mapping[str, str]:
     """Load the adjacent dotenv file, with process variables taking precedence."""
 
-    env_file = source.with_name(".env")
+    env_file = (
+        source
+        if source.name == ".env" or source.name.startswith(".env.")
+        else source.with_name(".env")
+    )
     file_values: dict[str, str] = {}
     if env_file.is_file():
         try:
@@ -150,10 +154,14 @@ def _load_environment(source: Path) -> Mapping[str, str]:
 
 
 def _default_config_path() -> Path:
-    default = Path("pageindex.toml")
-    environment = _load_environment(default)
+    environment = _load_environment(Path(".env.local"))
     configured = environment.get("PAGEINDEX_CONFIG_FILE", "").strip()
-    return Path(configured) if configured else default
+    if configured:
+        return Path(configured)
+    raise ConfigError(
+        "The reference HTTP-only Agent requires PAGEINDEX_CONFIG_FILE; "
+        "use pageindex_agent with config/agent.toml for the formal Agent."
+    )
 
 
 def _select_model_config(

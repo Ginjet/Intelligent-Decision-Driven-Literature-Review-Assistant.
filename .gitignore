@@ -22,8 +22,7 @@ dist-*/
 # Local configuration and secrets
 .env
 .env.*
-!.env.example
-!.env.pageindex.example
+!.env.local.example
 /agent.toml
 /examples/react_agent/agent.toml
 *.pem

@@ -67,7 +67,11 @@ def _parser() -> argparse.ArgumentParser:
 
     for target in ("backend", "agent"):
         subparser = subparsers.add_parser(target)
-        subparser.add_argument("--env-file", default=".env.pageindex")
+        subparser.add_argument(
+            "--env-file",
+            default=".env.local",
+            help="Selected local environment file for the isolated process.",
+        )
         subparser.add_argument("--repo-root", type=Path, default=None)
         if target == "backend":
             subparser.add_argument("--host", default="127.0.0.1")

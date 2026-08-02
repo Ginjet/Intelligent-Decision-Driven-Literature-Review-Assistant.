@@ -1,5 +1,5 @@
 param(
-    [string]$EnvFile = ".env.pageindex",
+    [string]$EnvFile = ".env.local",
     [string]$Address = "127.0.0.1",
     [int]$Port = 8501
 )

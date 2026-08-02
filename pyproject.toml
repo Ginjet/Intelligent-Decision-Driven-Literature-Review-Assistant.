@@ -56,15 +56,15 @@ dev = [
 packages = ["index_tree", "pageindex_agent", "pageindex_environment"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"pageindex.toml" = "pageindex.toml"
-"pageindex-agent.toml" = "pageindex-agent.toml"
+"config/backend.toml" = "config/backend.toml"
+"config/agent.toml" = "config/agent.toml"
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "/.env.example",
+    "/.env.local.example",
     "/.python-version",
     "/LICENSE",
-    "/pageindex.toml",
+    "/config/backend.toml",
     "/README.md",
     "/SECURITY.md",
     "/THIRD_PARTY_NOTICES.md",
@@ -75,11 +75,9 @@ include = [
 "/index_tree",
     "/pageindex_agent",
     "/pageindex_environment",
-    "/.env.pageindex.example",
-    "/pageindex-agent.toml",
+    "/config/agent.toml",
     "/scripts/start_pageindex_backend.ps1",
     "/scripts/start_pageindex_agent.ps1",
-    "/scripts/start_legacy_agent.ps1",
 "/scripts/prepare_agent_demo_data.py",
 "/scripts/verify_agent_demo.ps1",
 "/uv.lock",

@@ -98,7 +98,7 @@ class AgentConfig(StrictConfig):
 def _load_environment(
     environ: Mapping[str, str] | None = None,
     *,
-    anchor: str | Path = "pageindex-agent.toml",
+    anchor: str | Path = "config/agent.toml",
 ) -> dict[str, str]:
     return load_environment(anchor=anchor, environ=environ)
 
@@ -109,16 +109,23 @@ def load_agent_config(
     environ: Mapping[str, str] | None = None,
 ) -> AgentConfig:
     try:
-        bootstrap_anchor = Path(path) if path is not None else Path("pageindex-agent.toml")
-        env = _load_environment(environ, anchor=bootstrap_anchor)
-        source = Path(path or env.get("PAGEINDEX_AGENT_CONFIG", "pageindex-agent.toml"))
+        bootstrap_anchor = Path(path) if path is not None else Path("config/agent.toml")
+        environment_anchor = (
+            Path(".env.local")
+            if path is None and Path(".env.local").is_file()
+            else bootstrap_anchor
+        )
+        env = _load_environment(environ, anchor=environment_anchor)
+        source = Path(path or env.get("PAGEINDEX_AGENT_CONFIG", "config/agent.toml"))
         if (
             path is None
             and environ is None
             and not env.get("PAGEINDEX_ENV_FILE", "").strip()
             and source.resolve(strict=False) != bootstrap_anchor.resolve(strict=False)
         ):
-            env = _load_environment(anchor=source)
+            adjacent = source.with_name(".env")
+            if adjacent.is_file():
+                env = _load_environment(anchor=source)
 
         raw = tomllib.loads(source.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):

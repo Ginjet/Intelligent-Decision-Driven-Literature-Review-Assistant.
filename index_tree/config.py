@@ -19,19 +19,25 @@ DEFAULT_RERANKER_INSTRUCTION = (
     "Prefer direct evidence over passages that are merely topically related."
 )
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG_PATH = PROJECT_ROOT / "pageindex.toml"
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "backend.toml"
 
 
 def _environment_anchor() -> Path:
-    candidate = Path.cwd() / "pageindex.toml"
-    if candidate.is_file() or candidate.with_name(".env").is_file():
+    candidate = Path.cwd() / "config" / "backend.toml"
+    if candidate.is_file() or (Path.cwd() / ".env.local").is_file():
         return candidate
+    legacy = Path.cwd() / "pageindex.toml"
+    if legacy.is_file() or legacy.with_name(".env").is_file():
+        return legacy
     return DEFAULT_CONFIG_PATH
 
 
 def _default_config_path() -> Path:
-    candidate = Path.cwd() / "pageindex.toml"
-    return candidate if candidate.is_file() else DEFAULT_CONFIG_PATH
+    candidate = Path.cwd() / "config" / "backend.toml"
+    if candidate.is_file():
+        return candidate
+    legacy = Path.cwd() / "pageindex.toml"
+    return legacy if legacy.is_file() else DEFAULT_CONFIG_PATH
 
 
 def load_project_environment(
@@ -42,6 +48,9 @@ def load_project_environment(
     """Load the selected project environment as one immutable-by-convention snapshot."""
 
     source = _environment_anchor() if config_path is None else Path(config_path)
+    local_env = Path.cwd() / ".env.local"
+    if config_path is None and local_env.is_file():
+        source = local_env
     try:
         return load_environment(anchor=source, environ=environ)
     except ValueError as exc:

@@ -12,7 +12,7 @@ from index_tree.config import BackendSettings, _flatten_pageindex_config
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CHINESE_TEXT = re.compile(r"[\u4e00-\u9fff]")
 SECRET_ENV_KEYS = {"OPENAI_API_KEY", "DEEPSEEK_API_KEY", "HF_TOKEN"}
-PAGEINDEX_ENV_EXAMPLE_KEYS = {
+LOCAL_ENV_EXAMPLE_KEYS = {
     "PAGEINDEX_WORKSPACE",
     "PAGEINDEX_API_BASE_URL",
     "PAGEINDEX_OLLAMA_BASE_URL",
@@ -55,15 +55,15 @@ def _assert_assignments_have_chinese_comments(path: Path) -> None:
 
 
 def test_pageindex_toml_assignments_have_chinese_comments() -> None:
-    _assert_assignments_have_chinese_comments(PROJECT_ROOT / "pageindex.toml")
+    _assert_assignments_have_chinese_comments(PROJECT_ROOT / "config/backend.toml")
 
 
 def test_dotenv_example_assignments_have_chinese_comments() -> None:
-    _assert_assignments_have_chinese_comments(PROJECT_ROOT / ".env.example")
+    _assert_assignments_have_chinese_comments(PROJECT_ROOT / ".env.local.example")
 
 
 def test_dotenv_example_keeps_secrets_empty() -> None:
-    values = dotenv_values(PROJECT_ROOT / ".env.example", interpolate=False)
+    values = dotenv_values(PROJECT_ROOT / ".env.local.example", interpolate=False)
 
     assert {key: values.get(key) for key in SECRET_ENV_KEYS} == {
         key: "" for key in SECRET_ENV_KEYS
@@ -71,23 +71,19 @@ def test_dotenv_example_keeps_secrets_empty() -> None:
 
 
 def test_dotenv_example_contains_current_non_secret_defaults() -> None:
-    values = dotenv_values(PROJECT_ROOT / ".env.example", interpolate=False)
+    values = dotenv_values(PROJECT_ROOT / ".env.local.example", interpolate=False)
 
-    assert values["PAGEINDEX_CONFIG_FILE"] == "pageindex.toml"
-    assert values["PAGEINDEX_AGENT_PROFILE"] == "gpt"
-    assert values["PAGEINDEX_AGENT_MODEL"] == "gpt-5.5"
-    assert values["PAGEINDEX_PDF_PARSER"] == "native"
-    assert values["PAGEINDEX_EMBEDDING_PROVIDER"] == "ollama"
-    assert values["PAGEINDEX_RERANKER_PROVIDER"] == "huggingface"
-    assert values["PAGEINDEX_RERANKER_REQUIRED"] == "true"
-    assert values["PAGEINDEX_ALLOW_DEGRADED"] == "false"
+    assert values["PAGEINDEX_WORKSPACE"] == "workspace"
+    assert values["PAGEINDEX_API_BASE_URL"] == "http://127.0.0.1:8000"
+    assert values["PAGEINDEX_OLLAMA_BASE_URL"] == "http://127.0.0.1:11434"
+    assert values["PAGEINDEX_FAISS_DEVICE"] == "cpu"
 
 
 def test_pageindex_environment_example_is_small_and_machine_scoped() -> None:
-    path = PROJECT_ROOT / ".env.pageindex.example"
+    path = PROJECT_ROOT / ".env.local.example"
     values = dotenv_values(path, interpolate=False)
 
-    assert set(values) == PAGEINDEX_ENV_EXAMPLE_KEYS
+    assert set(values) == LOCAL_ENV_EXAMPLE_KEYS
     assert not any(key.startswith("PAGEINDEX_AGENT_") for key in values)
     assert not any(key.startswith("PAGEINDEX_LLM_") for key in values)
     assert values["OPENAI_API_KEY"] == ""
@@ -96,7 +92,9 @@ def test_pageindex_environment_example_is_small_and_machine_scoped() -> None:
 
 
 def test_project_toml_covers_all_effective_backend_defaults() -> None:
-    raw = tomllib.loads((PROJECT_ROOT / "pageindex.toml").read_text(encoding="utf-8"))
+    raw = tomllib.loads(
+        (PROJECT_ROOT / "config/backend.toml").read_text(encoding="utf-8")
+    )
     configured = _flatten_pageindex_config(raw["pageindex"])
     defaults = BackendSettings().to_dict()
 

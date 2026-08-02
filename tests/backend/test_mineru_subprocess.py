@@ -35,8 +35,10 @@ def test_mineru_subprocess_loads_device_mode_from_project_dotenv(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("MINERU_DEVICE_MODE", raising=False)
-    (tmp_path / "pageindex.toml").write_text("config_version = 1\n", encoding="utf-8")
-    (tmp_path / ".env").write_text("MINERU_DEVICE_MODE=cuda\n", encoding="utf-8")
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "backend.toml").write_text("config_version = 1\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text("MINERU_DEVICE_MODE=cuda\n", encoding="utf-8")
 
     with patch(
         "index_tree.infrastructure.parsing.pdf_backend.subprocess.run"

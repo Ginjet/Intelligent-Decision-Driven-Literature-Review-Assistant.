@@ -128,3 +128,22 @@ def test_agent_empty_captured_snapshot_does_not_read_dotenv(
 
     with pytest.raises(ConfigError, match="Missing API key"):
         config.api_key()
+
+
+def test_agent_default_config_uses_config_directory_and_local_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    _write_config(config_dir / "agent.toml")
+    (tmp_path / ".env.local").write_text(
+        "TEST_AGENT_KEY=local-secret\n"
+        "PAGEINDEX_API_BASE_URL=http://local.test/\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    config = load_agent_config()
+
+    assert config.api_key() == "local-secret"
+    assert config.pageindex.base_url == "http://local.test"

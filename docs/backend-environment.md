@@ -26,23 +26,21 @@ uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8
 authentication or TLS and should remain bound to loopback unless a suitable
 security layer is placed in front of it. See [`SECURITY.md`](../SECURITY.md).
 
-The root [`pageindex.toml`](../pageindex.toml) remains the versioned backend/RAG
-configuration and the compatibility source for `examples/react_agent`. The
-formal Agent uses [`pageindex-agent.toml`](../pageindex-agent.toml). The root
-`.env` remains the legacy Agent environment; `.env.pageindex` is the local
-environment for the new backend and formal Agent. Every assignment in the
-versioned templates has a Chinese comment. Precedence is code defaults, the
-selected TOML, the selected dotenv file, process environment, then explicit
-Python or CLI arguments.
+[`config/backend.toml`](../config/backend.toml) is the versioned backend/RAG
+configuration. The formal Agent uses [`config/agent.toml`](../config/agent.toml).
+`.env.local` is the local environment for the backend and formal Agent. Every
+assignment in the versioned templates has a Chinese comment. Precedence is
+code defaults, the selected TOML, the selected dotenv file, process environment,
+then explicit Python or CLI arguments.
 
 ## Environment Selection
 
 `PAGEINDEX_ENV_FILE` is a bootstrap variable supplied by a launcher or the
 process environment. It must not be written into either dotenv file. When it is
-unset, the existing loader reads the optional `.env` beside its configuration
-anchor. When it is set, the path is resolved from the process working directory
-unless absolute, and the selected file is required. A missing, unreadable, or
-malformed selected file fails startup and never falls back to the root `.env`.
+unset, the loader reads the optional `.env.local` from the repository root. When
+it is set, the path is resolved from the process working directory unless
+absolute, and the selected file is required. A missing, unreadable, or malformed
+selected file fails startup and never falls back to another environment file.
 
 The selected dotenv values are loaded once and then overlaid by process
 variables. An explicit Python environment mapping is already a complete
@@ -54,7 +52,7 @@ and PageIndex endpoint.
 Prepare and start the new backend locally with:
 
 ```powershell
-Copy-Item .env.pageindex.example .env.pageindex
+Copy-Item .env.local.example .env.local
 pwsh -File scripts/start_pageindex_backend.ps1
 ```
 
@@ -66,9 +64,7 @@ pwsh -File scripts/start_pageindex_agent.ps1
 
 The launcher preserves system variables such as `PATH` and removes inherited
 project conflicts (`PAGEINDEX_*`, provider credentials, `MINERU_*`, and legacy
-OpenAI base URL variables) before overlaying `.env.pageindex`. The old entry
-point is isolated by `scripts/start_legacy_agent.ps1`, which explicitly clears
-`PAGEINDEX_ENV_FILE` and continues reading the root `.env`.
+OpenAI base URL variables) before overlaying `.env.local`.
 
 ## Runtime capabilities
 
@@ -106,7 +102,7 @@ by absolute path does not itself update `PATH`; a custom launcher must prepend
 
 Parser selection and MinerU backend options are `BackendSettings` values. They
 can be supplied through a settings mapping when constructing `Runtime`, or
-through `[pageindex.parser]` in `pageindex.toml`. MinerU's own runtime
+through `[pageindex.parser]` in `config/backend.toml`. MinerU's own runtime
 variables, such as `MINERU_DEVICE_MODE` and `MINERU_MODEL_SOURCE`, are interpreted
 by MinerU. Do not hard-code machine-specific cache paths in PageIndex settings or
 public documentation.
@@ -178,10 +174,11 @@ available and any network or model error is surfaced by startup preflight.
 
 ## LLM and secrets
 
-Document tree generation uses `[pageindex.enrichment]`. The corresponding
+Document tree generation uses `[pageindex.enrichment]` in
+[`config/backend.toml`](../config/backend.toml). The corresponding
 `PAGEINDEX_LLM_*` variables remain supported as explicit backend/process
-overrides and by the legacy `.env`; they are intentionally absent from
-`.env.pageindex.example`. Provider credentials belong in the selected local
+overrides; they are intentionally absent from `.env.local.example`. Provider
+credentials belong in the selected local
 environment or process environment. Never commit a populated dotenv file, API
 keys, access tokens, private model URLs containing credentials, or local cache
 paths.
@@ -191,12 +188,11 @@ The legacy/process enrichment overrides are `PAGEINDEX_LLM_MODEL`,
 `PAGEINDEX_LLM_REASONING_EFFORT`, `PAGEINDEX_LLM_THINKING`,
 `PAGEINDEX_LLM_STORE`, `PAGEINDEX_LLM_TIMEOUT`, and
 `PAGEINDEX_LLM_API_KEY_ENV`. The formal Agent model selection and transport use
-the profiles in `pageindex-agent.toml`; old `PAGEINDEX_AGENT_*` overrides remain
-only for `examples/react_agent` and are documented in `.env.example`.
+the profiles in `config/agent.toml`.
 
 Explicit `BackendSettings` mapping values take precedence over supported
 environment overrides. Environment values take precedence over
-`pageindex.toml`, which in turn takes precedence over dataclass defaults.
+`config/backend.toml`, which in turn takes precedence over dataclass defaults.
 Unknown mapping keys are rejected by `load_settings()`.
 
 ## Installation verification
