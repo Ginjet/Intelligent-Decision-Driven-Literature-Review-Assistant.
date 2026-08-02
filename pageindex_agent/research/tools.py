@@ -10,6 +10,11 @@ from ..ports import PageIndexResearchView
 from .state import Candidate, ResearchContext, ResearchContractError
 
 
+_VISUAL_TOOL_NAMES = frozenset(
+    {"explore_page_window", "view_pages", "view_assets"}
+)
+
+
 class ResearchTools:
     def __init__(self, view: PageIndexResearchView, context: ResearchContext, *, vision: bool = False):
         self.view = view
@@ -34,8 +39,11 @@ class ResearchTools:
         return schemas
 
     def execute(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        if name in {"explore_page_window", "view_pages", "view_assets"} and not self.vision:
-            raise ResearchContractError("invalid_model_output", "The active model profile cannot use visual tools.")
+        if name in _VISUAL_TOOL_NAMES and not self.vision:
+            raise ResearchContractError(
+                "visual_capability_disabled",
+                "Visual research tools are disabled for the active model profile.",
+            )
         method = getattr(self, name, None)
         if method is None or not callable(method):
             raise ResearchContractError("invalid_model_output", f"Unknown research tool: {name}.")
