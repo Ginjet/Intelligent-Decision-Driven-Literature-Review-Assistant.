@@ -68,7 +68,7 @@ Before changing workspace layout or deleting files:
 
 Keep durable source, examples, deterministic tests, formal docs, reusable
 scripts, dependency declarations, and lockfiles in their established tracked
-locations. Preserve `.env`, `.venv/`, `.codegraph/`, datasets, and unknown user
+locations. Preserve `.env`, `.venv/`, datasets, and unknown user
 material unless the user explicitly authorizes changing them.
 
 Use `/.local/` as the single home for task-generated local output:
@@ -90,7 +90,6 @@ disposable task output when work finishes, review every untracked path, verify
 the final root layout and Git status, and report any permission-protected
 leftovers separately. Do not use `.gitignore` as permanent storage for clutter.
 
-This repository should use CodeGraph for code exploration. Before exploring code, check whether `.codegraph/` exists at the repo root. If it is missing, manually run `codegraph init` to create the index, then use `codegraph_explore` or `codegraph explore "<query>"` before falling back to text search or direct file reads. Fall back only if CodeGraph indexing fails or the tool is unavailable.
 
 When changing Agent RAG behavior or APIs, first read
 `docs/backend-api.md`. Keep PageIndex as an identity, navigation, and evidence service; task state,

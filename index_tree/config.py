@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from dotenv import dotenv_values
+from pageindex_environment import load_environment
 
 
 DEFAULT_RERANKER_MODEL = "Qwen/Qwen3-Reranker-0.6B"
@@ -39,27 +39,13 @@ def load_project_environment(
     config_path: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Load the shared dotenv file, then overlay the process environment."""
+    """Load the selected project environment as one immutable-by-convention snapshot."""
 
-    if environ is not None:
-        return dict(environ)
     source = _environment_anchor() if config_path is None else Path(config_path)
-    environment: dict[str, str] = {}
-    env_path = source.resolve().with_name(".env")
-    if env_path.is_file():
-        try:
-            parsed = dotenv_values(env_path, interpolate=False)
-        except (OSError, UnicodeError) as exc:
-            raise ValueError(f"Could not load environment file: {env_path}") from exc
-        environment.update(
-            {
-                key: value
-                for key, value in parsed.items()
-                if isinstance(key, str) and isinstance(value, str)
-            }
-        )
-    environment.update(os.environ)
-    return environment
+    try:
+        return load_environment(anchor=source, environ=environ)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _resolve_config_path(
@@ -504,12 +490,12 @@ def load_settings(
     environ: Mapping[str, str] | None = None,
 ) -> BackendSettings:
     defaults = BackendSettings().to_dict()
-    initial_environment = load_project_environment(environ=environ)
-    config_path = _resolve_config_path(default_path, initial_environment)
-    environment = load_project_environment(
-        config_path=config_path,
+    initial_environment = load_project_environment(
+        config_path=default_path,
         environ=environ,
     )
+    config_path = _resolve_config_path(default_path, initial_environment)
+    environment = initial_environment
     if config_path.suffix.casefold() in {".yaml", ".yml"}:
         configured = _load_yaml(config_path)
     else:

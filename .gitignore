@@ -23,6 +23,7 @@ dist-*/
 .env
 .env.*
 !.env.example
+!.env.pageindex.example
 /agent.toml
 /examples/react_agent/agent.toml
 *.pem
@@ -56,6 +57,9 @@ dist-*/
 /examples/documents/
 /examples/tutorials/
 /scripts/
+!/scripts/
+!/scripts/*.py
+!/scripts/*.ps1
 /tools/
 /CLAUDE.md
 
@@ -76,3 +80,4 @@ htmlcov/
 .DS_Store
 Thumbs.db
 /reference/
+/agent/

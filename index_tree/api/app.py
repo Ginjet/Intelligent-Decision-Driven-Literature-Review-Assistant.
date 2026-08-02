@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 
 from ..config import load_project_environment
+from pageindex_environment import environment_scope
 
 from index_tree.domain.errors import PageIndexError
 from index_tree.runtime import Runtime
@@ -206,8 +207,9 @@ def error_response(error: PageIndexError) -> tuple[int, dict[str, Any]]:
     }
 
 
-def _workspace_from_environment() -> Path:
-    value = load_project_environment().get("PAGEINDEX_WORKSPACE", "workspace").strip()
+def _workspace_from_environment(environment: Mapping[str, str] | None = None) -> Path:
+    values = load_project_environment() if environment is None else environment
+    value = values.get("PAGEINDEX_WORKSPACE", "workspace").strip()
     if not value:
         value = "workspace"
     return Path(value)
@@ -217,18 +219,24 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
     """Create one HTTP app bound to one shared Runtime instance."""
 
     owns_runtime = runtime is None
-    active_runtime = (
-        runtime if runtime is not None else Runtime(_workspace_from_environment())
-    )
+    if runtime is None:
+        environment = load_project_environment()
+        active_runtime = Runtime(
+            _workspace_from_environment(environment),
+            environment=environment,
+        )
+    else:
+        active_runtime = runtime
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        try:
-            active_runtime.preflight()
-            yield
-        finally:
-            if owns_runtime:
-                active_runtime.close()
+        with environment_scope(active_runtime.environment):
+            try:
+                active_runtime.preflight()
+                yield
+            finally:
+                if owns_runtime:
+                    active_runtime.close()
 
     app = FastAPI(
         title="PageIndex Backend",
@@ -258,6 +266,11 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         },
     )
     app.state.runtime = active_runtime
+
+    @app.middleware("http")
+    async def bind_runtime_environment(request: Request, call_next):
+        with environment_scope(active_runtime.environment):
+            return await call_next(request)
 
     # Delay route imports until factory execution so route serializers can
     # reuse the transport-safe error projector without a module cycle.

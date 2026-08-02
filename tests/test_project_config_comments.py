@@ -12,6 +12,15 @@ from index_tree.config import BackendSettings, _flatten_pageindex_config
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CHINESE_TEXT = re.compile(r"[\u4e00-\u9fff]")
 SECRET_ENV_KEYS = {"OPENAI_API_KEY", "DEEPSEEK_API_KEY", "HF_TOKEN"}
+PAGEINDEX_ENV_EXAMPLE_KEYS = {
+    "PAGEINDEX_WORKSPACE",
+    "PAGEINDEX_API_BASE_URL",
+    "PAGEINDEX_OLLAMA_BASE_URL",
+    "PAGEINDEX_FAISS_DEVICE",
+    "MINERU_DEVICE_MODE",
+    "MINERU_MODEL_SOURCE",
+    *SECRET_ENV_KEYS,
+}
 INTERNAL_BACKEND_FIELDS = {
     "if_add_node_id",
     "if_add_node_summary",
@@ -72,6 +81,18 @@ def test_dotenv_example_contains_current_non_secret_defaults() -> None:
     assert values["PAGEINDEX_RERANKER_PROVIDER"] == "huggingface"
     assert values["PAGEINDEX_RERANKER_REQUIRED"] == "true"
     assert values["PAGEINDEX_ALLOW_DEGRADED"] == "false"
+
+
+def test_pageindex_environment_example_is_small_and_machine_scoped() -> None:
+    path = PROJECT_ROOT / ".env.pageindex.example"
+    values = dotenv_values(path, interpolate=False)
+
+    assert set(values) == PAGEINDEX_ENV_EXAMPLE_KEYS
+    assert not any(key.startswith("PAGEINDEX_AGENT_") for key in values)
+    assert not any(key.startswith("PAGEINDEX_LLM_") for key in values)
+    assert values["OPENAI_API_KEY"] == ""
+    assert values["DEEPSEEK_API_KEY"] == ""
+    assert values["HF_TOKEN"] == ""
 
 
 def test_project_toml_covers_all_effective_backend_defaults() -> None:

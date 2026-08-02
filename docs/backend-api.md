@@ -8,6 +8,51 @@ the tree-search strategy, and writes the final answer.
 The backend does **not** provide an answer endpoint. Search mode `tree` is not
 supported; valid search modes are `auto`, `semantic`, `bm25`, and `fusion`.
 
+This document is the stable integration boundary for a new Agent. A client only
+needs the HTTP API, the JSON request and response shapes, revision-bound refs,
+and the status/error semantics documented below. The implementation in
+`examples/react_agent` is a reference client, not a required runtime or
+orchestration layer. It may share the repository's TOML and `.env` for
+convenience, but another Agent can use its own configuration, model protocol,
+state representation, citation format, and transport client.
+
+## Agent integration contract
+
+The backend provides identity, candidate navigation, and evidence access. The
+calling Agent retains responsibility for question state, search strategy,
+evidence sufficiency, optional visual-model use, answer generation, and final
+citation policy.
+
+A minimal document-question workflow is:
+
+1. Call `POST /agent/search` with the user's query. Treat returned document and
+   node hits as navigation candidates only; they are not evidence text.
+2. Optionally call the descriptor or tree endpoints to choose and refine
+   revision-bound `NodeRef` values. These responses are also navigation data.
+3. Call `POST /agent/evidence/refs` for selected nodes to obtain concrete line,
+   page, or asset references.
+4. Read the concrete evidence with `/agent/evidence/lines`,
+   `/agent/evidence/pages`, `/agent/evidence/assets`, or
+   `/agent/evidence/rendered-pages` as appropriate for the document and task.
+5. Maintain Agent-owned state, decide whether the observations are sufficient,
+   and generate an answer or continue navigation. Only the Agent can decide
+   when a task is complete.
+6. If a response reports `stale_revision`, discard the affected old refs,
+   refresh the current DocumentRef or search results, and construct new refs.
+
+`GET /agent/documents`, document descriptors, tree roots, node guides, full-tree
+reads, rendered pages, and extracted assets are optional capabilities. A new
+Agent can choose a smaller or different navigation policy while preserving the
+same ref and evidence rules. Batch endpoints preserve input order and expose
+per-item errors; a client may use those batches or issue separate requests.
+
+The backend does not require a particular LLM, prompt format, tool registry,
+conversation replay format, trace format, or Agent scheduler. It also does not
+require the caller to execute requests serially or in parallel. Whether to batch,
+parallelize, retry, or limit work is the caller's resource and consistency
+policy; the backend contract is the behavior of each HTTP request and its
+documented batch semantics.
+
 ## Start the local server
 
 Install the locked environment, choose a persistent workspace, and start the
@@ -20,10 +65,11 @@ uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8
 ```
 
 `PAGEINDEX_WORKSPACE` defaults to `workspace` when it is unset or empty. The
-backend reads the root `pageindex.toml` and its adjacent `.env`; process
-environment variables override `.env`. The same two files also configure the
-example ReAct Agent. The server creates one shared runtime for that workspace
-and closes it on shutdown.
+backend reads its backend settings from the root `pageindex.toml` and adjacent
+`.env`; process environment variables override `.env`. The example ReAct Agent
+can read the same files as a repository convenience, but that is not required
+for another HTTP client. The server creates one shared runtime for that
+workspace and closes it on shutdown.
 Before accepting requests, the application preflights the configured reranker.
 When `PAGEINDEX_RERANKER_REQUIRED=true`, a model or runtime initialization
 failure aborts startup with the original failure recorded in the server log.
