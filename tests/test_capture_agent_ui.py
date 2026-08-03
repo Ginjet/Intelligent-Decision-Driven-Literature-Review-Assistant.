@@ -1,0 +1,45 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import importlib.util
+from pathlib import Path
+import sys
+
+import pytest
+
+
+_SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "capture_agent_ui.py"
+_SPEC = importlib.util.spec_from_file_location("capture_agent_ui", _SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+capture_agent_ui = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = capture_agent_ui
+_SPEC.loader.exec_module(capture_agent_ui)
+
+
+def test_parse_viewports_deduplicates_without_reordering():
+    viewports = capture_agent_ui.parse_viewports("mobile,desktop,mobile")
+
+    assert [(item.name, item.width, item.height) for item in viewports] == [
+        ("mobile", 390, 844),
+        ("desktop", 1440, 1100),
+    ]
+
+
+def test_parse_viewports_rejects_unknown_names():
+    with pytest.raises(ValueError, match="Unknown viewport"):
+        capture_agent_ui.parse_viewports("tablet")
+
+
+def test_capture_parser_does_not_accept_an_arbitrary_url():
+    with pytest.raises(SystemExit):
+        capture_agent_ui._parser().parse_args(["--url", "https://example.com"])
+
+
+def test_make_capture_dir_uses_timestamp_and_avoids_collision(tmp_path: Path):
+    now = datetime(2026, 8, 3, 12, 30, 45, tzinfo=timezone.utc)
+
+    first = capture_agent_ui.make_capture_dir(tmp_path, now=now)
+    second = capture_agent_ui.make_capture_dir(tmp_path, now=now)
+
+    assert first.name == "20260803-123045"
+    assert second.name == "20260803-123045-01"
