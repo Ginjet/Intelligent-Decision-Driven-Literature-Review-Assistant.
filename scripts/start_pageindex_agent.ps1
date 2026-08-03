@@ -10,6 +10,7 @@ $runtimeRoot = Join-Path $repoRoot ".local\runtime"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:UV_CACHE_DIR = Join-Path $runtimeRoot "uv-cache"
 $env:STREAMLIT_SERVER_RUN_ON_SAVE = "true"
+$env:STREAMLIT_CLIENT_TOOLBAR_MODE = "minimal"
 
 Push-Location $repoRoot
 try {
