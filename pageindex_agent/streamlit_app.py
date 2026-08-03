@@ -14,6 +14,7 @@ from pageindex_agent.bootstrap import build_application
 from pageindex_agent.config import ConfigError
 from pageindex_agent.domain import PublicFailure, TurnRecord, TurnResult, TurnSummary
 from pageindex_agent.ports import ProgressEvent
+from pageindex_agent.ui import history_component
 
 
 _APP_TITLE = "PageIndex Research"
@@ -928,11 +929,61 @@ def _render_timeline(
         flush_anchor_nodes()
 
 
+def _rerun_history_fragment() -> None:
+    rerun = getattr(st, "rerun", None)
+    if not callable(rerun):
+        return
+    try:
+        rerun(scope="fragment")
+    except TypeError:
+        rerun()
+
+
+def _render_history_component(
+    application: AgentApplicationService,
+    conversation_id: str,
+) -> bool:
+    """Render the full-history virtual list when its bundle is available."""
+
+    if not history_component.enabled_by_environment():
+        return False
+    if not history_component.is_available():
+        return False
+    if not callable(getattr(application, "history", None)):
+        return False
+
+    try:
+        turns, messages = application.history(conversation_id)
+        payload = history_component.build_payload(conversation_id, turns, messages)
+        event = history_component.render(payload)
+    except Exception as exc:
+        st.warning(f"虚拟历史组件暂不可用，已回退到窗口化历史（{type(exc).__name__}）。")
+        return False
+
+    if event is None or event.get("type") != "retry":
+        return True
+
+    turn_id = event.get("turnId")
+    turn_ids = {turn.turn_id for turn in turns}
+    if not isinstance(turn_id, str) or turn_id not in turn_ids:
+        st.warning("无法识别要重试的研究轮次。")
+        return True
+
+    result = _run_live_turn(
+        lambda progress: application.retry_turn(turn_id, progress=progress)
+    )
+    if isinstance(result, (TurnResult, PublicFailure)):
+        _rerun_history_fragment()
+    return True
+
+
 def _render_history_navigation(
     application: AgentApplicationService,
     conversation_id: str,
     document_revisions: Mapping[str, str] | None = None,
 ) -> None:
+    if _render_history_component(application, conversation_id):
+        return
     summaries, history_start = _history_window_state(application, conversation_id)
     history_column, timeline_column = st.columns([6.2, 1.1], gap="large")
     with history_column:

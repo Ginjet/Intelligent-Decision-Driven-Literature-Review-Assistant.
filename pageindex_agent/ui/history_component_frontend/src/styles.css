@@ -1,0 +1,366 @@
+:root {
+  color-scheme: light;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #17231f;
+  background: #f5f7f6;
+  --pi-canvas: #f5f7f6;
+  --pi-panel: #ffffff;
+  --pi-line: #d8e1dd;
+  --pi-ink: #17231f;
+  --pi-muted: #64736d;
+  --pi-accent: #0f766e;
+  --pi-accent-soft: #e3f1ed;
+  --pi-warn: #9a5b13;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 0;
+  background: var(--pi-canvas);
+}
+
+button,
+summary {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+.pi-history-shell {
+  min-height: 720px;
+  max-width: 100%;
+  overflow-x: hidden;
+  padding: 0.35rem 0.25rem 0.5rem;
+  width: 100%;
+}
+
+.pi-history-meta {
+  align-items: center;
+  color: var(--pi-muted);
+  display: flex;
+  font-size: 0.78rem;
+  font-weight: 650;
+  justify-content: space-between;
+  margin: 0 0 0.45rem;
+}
+
+.pi-latest-button,
+.pi-retry-button {
+  background: var(--pi-panel);
+  border: 1px solid var(--pi-line);
+  border-radius: 6px;
+  color: var(--pi-accent);
+  font-size: 0.78rem;
+  font-weight: 650;
+  padding: 0.35rem 0.55rem;
+}
+
+.pi-latest-button:hover,
+.pi-latest-button:focus-visible,
+.pi-retry-button:hover,
+.pi-retry-button:focus-visible {
+  border-color: var(--pi-accent);
+  outline: 2px solid var(--pi-accent-soft);
+  outline-offset: 2px;
+}
+
+.pi-history-layout {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: minmax(0, 6.2fr) minmax(5.25rem, 1.1fr);
+  min-width: 0;
+  width: 100%;
+}
+
+.pi-history-scroll {
+  background: var(--pi-panel);
+  border: 1px solid var(--pi-line);
+  border-radius: 8px;
+  height: 665px;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.45rem 0.7rem;
+  scrollbar-gutter: stable;
+}
+
+.pi-history-inner {
+  position: relative;
+  width: 100%;
+}
+
+.pi-virtual-item {
+  left: 0;
+  padding: 0.28rem 0;
+  position: absolute;
+  top: 0;
+  width: 100%;
+}
+
+.pi-turn-card {
+  background: var(--pi-panel);
+  border: 1px solid var(--pi-line);
+  border-radius: 8px;
+  padding: 0.75rem 0.85rem;
+}
+
+.pi-turn-header {
+  align-items: center;
+  color: var(--pi-muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  font-weight: 700;
+  gap: 0.45rem;
+  margin-bottom: 0.55rem;
+}
+
+.pi-status,
+.pi-attempt {
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 650;
+  padding: 0.15rem 0.4rem;
+}
+
+.pi-status-completed {
+  background: var(--pi-accent-soft);
+  color: var(--pi-accent);
+}
+
+.pi-status-running {
+  background: #fff4dd;
+  color: var(--pi-warn);
+}
+
+.pi-status-failed,
+.pi-status-interrupted {
+  background: #fbe9e7;
+  color: #a13d35;
+}
+
+.pi-attempt {
+  background: #eef1ef;
+  color: var(--pi-muted);
+}
+
+.pi-message {
+  border: 1px solid var(--pi-line);
+  border-radius: 8px;
+  margin: 0.55rem 0;
+  padding: 0.7rem 0.8rem;
+}
+
+.pi-message-user {
+  background: #f8faf9;
+}
+
+.pi-message-assistant {
+  background: #ffffff;
+}
+
+.pi-message-role {
+  color: var(--pi-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  margin-bottom: 0.3rem;
+}
+
+.pi-markdown {
+  color: var(--pi-ink);
+  font-size: 0.9rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.pi-markdown > :first-child {
+  margin-top: 0;
+}
+
+.pi-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.pi-markdown pre {
+  background: #f0f3f1;
+  border: 1px solid var(--pi-line);
+  border-radius: 6px;
+  overflow-x: auto;
+  padding: 0.65rem;
+}
+
+.pi-markdown code {
+  font-size: 0.86em;
+}
+
+.pi-markdown table {
+  border-collapse: collapse;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.pi-markdown th,
+.pi-markdown td {
+  border: 1px solid var(--pi-line);
+  padding: 0.35rem 0.5rem;
+  text-align: left;
+}
+
+.pi-markdown a {
+  color: var(--pi-accent);
+}
+
+.pi-details {
+  border-top: 1px solid var(--pi-line);
+  color: var(--pi-muted);
+  font-size: 0.77rem;
+  margin-top: 0.55rem;
+  padding-top: 0.45rem;
+}
+
+.pi-details summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.pi-details-body {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.45rem 0 0.1rem;
+}
+
+.pi-citation {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.pi-progress-list {
+  margin: 0.45rem 0 0;
+  padding-left: 1.2rem;
+}
+
+.pi-progress-list li {
+  margin: 0.2rem 0;
+}
+
+.pi-failure {
+  background: #fff4f2;
+  border-left: 3px solid #c85247;
+  color: #8f342d;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  margin: 0.6rem 0;
+  padding: 0.55rem 0.65rem;
+}
+
+.pi-retry-button {
+  color: #8f342d;
+  margin-top: 0.55rem;
+}
+
+.pi-retry-button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.pi-timeline {
+  align-self: start;
+  min-width: 0;
+  position: sticky;
+  top: 0.4rem;
+}
+
+.pi-timeline-label {
+  color: var(--pi-muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  margin-bottom: 0.45rem;
+  text-align: center;
+}
+
+.pi-timeline-track {
+  align-items: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  max-height: 650px;
+  overflow-y: auto;
+  padding: 0.25rem 0.1rem;
+}
+
+.pi-timeline-node {
+  background: var(--pi-panel);
+  border: 1px solid var(--pi-line);
+  border-radius: 999px;
+  color: var(--pi-muted);
+  flex: 0 0 auto;
+  font-size: 0.78rem;
+  font-weight: 700;
+  min-height: 2rem;
+  min-width: 2.2rem;
+  padding: 0.2rem 0.35rem;
+}
+
+.pi-timeline-node:hover,
+.pi-timeline-node:focus-visible,
+.pi-timeline-node.is-active {
+  border-color: var(--pi-accent);
+  color: var(--pi-accent);
+  outline: 2px solid var(--pi-accent-soft);
+  outline-offset: 2px;
+}
+
+.pi-timeline-node.is-active {
+  background: var(--pi-accent-soft);
+}
+
+.pi-empty {
+  color: var(--pi-muted);
+  padding: 2rem 1rem;
+  text-align: center;
+}
+
+@media (max-width: 700px) {
+  .pi-history-shell {
+    min-height: 620px;
+  }
+
+  .pi-history-layout {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pi-timeline {
+    order: -1;
+    position: static;
+    min-width: 0;
+    overflow: hidden;
+    width: 100%;
+  }
+
+  .pi-timeline-label {
+    text-align: left;
+  }
+
+  .pi-timeline-track {
+    align-items: center;
+    flex-direction: row;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0.2rem 0.1rem 0.5rem;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .pi-history-scroll {
+    height: 560px;
+  }
+}
