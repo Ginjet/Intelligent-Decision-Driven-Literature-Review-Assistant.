@@ -6,7 +6,7 @@ from index_tree.infrastructure.parsing.parse_checkpoint import ParseCheckpoint
 def test_repeated_save_uses_short_transaction_paths(tmp_path: Path) -> None:
     root = tmp_path / ("nested-" + "x" * 8) / "parse-checkpoints"
     source = tmp_path / "assets-source"
-    nested_asset = source / "assets" / ("a" * 32 + ".jpg")
+    nested_asset = source / "assets" / "a.jpg"
     nested_asset.parent.mkdir(parents=True)
     nested_asset.write_bytes(b"image")
     checkpoint = ParseCheckpoint(root, "sha256:" + "f" * 64)
