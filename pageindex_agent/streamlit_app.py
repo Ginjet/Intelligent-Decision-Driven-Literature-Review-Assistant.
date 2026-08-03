@@ -2,12 +2,53 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import streamlit as st
 
 from pageindex_agent.application import AgentApplicationService
 from pageindex_agent.bootstrap import build_application
 from pageindex_agent.config import ConfigError
 from pageindex_agent.domain import PublicFailure, TurnResult
+
+
+_PROGRESS_LABELS = {
+    "planning": "正在理解问题并制定研究计划",
+    "searching": "正在搜索相关文档",
+    "reading": "正在读取和核对证据",
+    "finalizing": "正在整理带引用的答案",
+    "completed": "研究完成",
+}
+
+
+def _progress_label(stage: str) -> str:
+    return _PROGRESS_LABELS.get(stage, "正在处理研究请求")
+
+
+def _run_live_turn(
+    operation: Callable[[Callable[[str], None]], TurnResult | PublicFailure],
+) -> TurnResult | PublicFailure:
+    with st.chat_message("assistant"):
+        status = st.status("正在准备研究", expanded=True)
+
+        def progress(stage: str) -> None:
+            if stage == "completed":
+                status.update(
+                    label=_progress_label(stage), state="complete", expanded=False
+                )
+                return
+            status.update(
+                label=_progress_label(stage), state="running", expanded=True
+            )
+
+        result = operation(progress)
+        if isinstance(result, PublicFailure):
+            status.update(label="研究失败", state="error", expanded=True)
+            st.error(result.public_message)
+        else:
+            status.update(label="研究完成", state="complete", expanded=False)
+            st.markdown(result.assistant_content)
+    return result
 
 
 def _application() -> AgentApplicationService | None:
@@ -118,10 +159,13 @@ def _render_history(application: AgentApplicationService, conversation_id: str) 
         turn = by_turn.get(message.turn_id)
         if turn and turn.status in {"failed", "interrupted"} and message.role == "user":
             if st.button("Retry", key=f"retry-{turn.turn_id}"):
-                result = application.retry_turn(turn.turn_id, progress=st.info)
-                if isinstance(result, PublicFailure):
-                    st.error(result.public_message)
-                st.rerun()
+                result = _run_live_turn(
+                    lambda progress: application.retry_turn(
+                        turn.turn_id, progress=progress
+                    )
+                )
+                if isinstance(result, TurnResult):
+                    st.rerun()
 
 
 def main() -> None:
@@ -140,10 +184,14 @@ def main() -> None:
     _render_history(application, conversation_id)
     question = st.chat_input("Ask about the selected documents")
     if question:
-        result = application.submit_turn(conversation_id, question, progress=st.info)
-        if isinstance(result, PublicFailure):
-            st.error(result.public_message)
-        elif isinstance(result, TurnResult):
+        with st.chat_message("user"):
+            st.write(question)
+        result = _run_live_turn(
+            lambda progress: application.submit_turn(
+                conversation_id, question, progress=progress
+            )
+        )
+        if isinstance(result, TurnResult):
             st.rerun()
 
 
