@@ -80,7 +80,6 @@ include = [
 "/scripts/start_pageindex_agent.ps1",
 "/scripts/capture_agent_ui.py",
 "/scripts/prepare_agent_demo_data.py",
-"/scripts/verify_agent_demo.ps1",
 "/uv.lock",
 ]
 
