@@ -217,6 +217,17 @@ class ResearchContext:
                     for document in self.documents_by_id.values()
                     if document.doc_id in self.refs.scope_doc_ids
                 ],
+                "documents": [
+                    {
+                        "doc_id": document.doc_id,
+                        "doc_name": document.doc_name,
+                        "document_type": document.document_type,
+                        "page_count": document.page_count,
+                        "line_count": document.line_count,
+                    }
+                    for document in self.documents_by_id.values()
+                    if document.doc_id in self.refs.scope_doc_ids
+                ],
                 "pinned_revisions": dict(self.refs.pinned_revisions),
             },
             "candidate_pool": {

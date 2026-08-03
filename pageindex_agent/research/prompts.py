@@ -14,8 +14,10 @@ Preserve the user's exact names, identifiers, numbers, dates, negation, and quot
 phrases. Extract concrete required_aspects, optional subqueries, preserved_terms,
 lexical_sensitive, and visual_intent. Keep the standalone_query searchable and
 faithful to the question. Do not search, invent evidence, or include search results
-in the plan. If the question is ambiguous, return a clarification question. Never
-reveal hidden reasoning; return only the requested structured result.
+in the plan. The selected documents are already available through the research
+tools. Never ask the user for a document link, title, or pasted body. Ask for
+clarification only when the user's question itself is ambiguous. Never reveal
+hidden reasoning; return only the requested structured result.
 """
 
 
@@ -62,9 +64,19 @@ def planning_prompt(request: TurnRequest) -> str:
         f"User: {turn.user_content}\nAssistant: {turn.assistant_content}"
         for turn in request.recent_turns
     )
+    documents = "\n".join(
+        "- "
+        f"{document.doc_name} (doc_id={document.doc_id}, "
+        f"type={document.document_type}, "
+        f"pages={document.page_count if document.page_count is not None else 'unknown'}, "
+        f"lines={document.line_count if document.line_count is not None else 'unknown'})"
+        for document in request.documents
+    )
     return (
         f"{QUERY_PLANNER_PROMPT}\n"
         f"Question: {request.question}\n"
+        "Selected documents (already available through PageIndex):\n"
+        f"{documents or '(metadata unavailable; use the selected scope and research tools)'}\n"
         f"Recent completed turns (context only, not evidence):\n{recent or '(none)'}\n"
         "Return the QueryPlan or clarification object only."
     )
