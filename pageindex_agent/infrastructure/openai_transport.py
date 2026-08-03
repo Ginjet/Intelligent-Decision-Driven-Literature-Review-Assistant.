@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+import logging
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from openai import OpenAI
@@ -13,12 +15,101 @@ from ..config import ModelProfile
 from ..ports import RetryCallback
 
 
+logger = logging.getLogger(__name__)
+
+_APPLICATION_USER_AGENT = "PageIndexAgent/0.1"
+_RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
+
+
 class ProviderError(RuntimeError):
-    def __init__(self, message: str = "The model provider is unavailable."):
+    def __init__(
+        self,
+        message: str = "The model provider is unavailable.",
+        *,
+        status_code: int | None = None,
+        request_id: str | None = None,
+        error_name: str | None = None,
+        source_type: str = "ProviderError",
+        retryable: bool = True,
+    ):
         super().__init__(message)
         self.code = "provider_unavailable"
         self.public_message = message
-        self.retryable = True
+        self.status_code = status_code
+        self.request_id = request_id
+        self.error_name = error_name
+        self.source_type = source_type
+        self.retryable = retryable
+
+
+def _status_code(error: BaseException) -> int | None:
+    value = getattr(error, "status_code", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    response = getattr(error, "response", None)
+    value = getattr(response, "status_code", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _request_id(error: BaseException) -> str | None:
+    value = getattr(error, "request_id", None)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        for name in ("x-request-id", "request-id", "cf-ray"):
+            value = getter(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _error_name(error: BaseException) -> str | None:
+    body = getattr(error, "body", None)
+    if not isinstance(body, Mapping):
+        return None
+    for key in ("error_name", "error_code", "code", "type"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:120]
+    return None
+
+
+def _is_retryable(error: BaseException, status_code: int | None) -> bool:
+    if status_code is None:
+        return True
+    return status_code in _RETRYABLE_STATUS_CODES or 500 <= status_code < 600
+
+
+def _as_provider_error(error: BaseException) -> ProviderError:
+    if isinstance(error, ProviderError):
+        return error
+    status_code = _status_code(error)
+    return ProviderError(
+        status_code=status_code,
+        request_id=_request_id(error),
+        error_name=_error_name(error),
+        source_type=type(error).__name__,
+        retryable=_is_retryable(error, status_code),
+    )
+
+
+def _log_provider_error(error: ProviderError, attempt: int, total: int) -> None:
+    logger.warning(
+        "provider_request_failed error_type=%s status_code=%s request_id=%s "
+        "error_name=%s retryable=%s attempt=%s/%s",
+        error.source_type,
+        error.status_code,
+        error.request_id,
+        error.error_name,
+        error.retryable,
+        attempt,
+        total,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +187,7 @@ class OpenAITransport:
             base_url=profile.base_url,
             timeout=timeout_seconds,
             max_retries=0,
+            default_headers={"User-Agent": _APPLICATION_USER_AGENT},
         )
 
     def complete(
@@ -111,7 +203,7 @@ class OpenAITransport:
     ) -> ProviderReply:
         if images and not self.profile.vision:
             raise ProviderError("The active model profile does not support images.")
-        last_error: Exception | None = None
+        last_error: ProviderError | None = None
         for attempt in range(1, self.retry_attempts + 1):
             try:
                 return self._complete_once(
@@ -123,8 +215,13 @@ class OpenAITransport:
                     images or [],
                 )
             except Exception as exc:
-                last_error = exc
-            if attempt == self.retry_attempts:
+                last_error = _as_provider_error(exc)
+                _log_provider_error(last_error, attempt, self.retry_attempts)
+            if (
+                last_error is None
+                or not last_error.retryable
+                or attempt == self.retry_attempts
+            ):
                 break
             if retry_callback is not None:
                 retry_callback(attempt + 1, self.retry_attempts)
@@ -132,7 +229,7 @@ class OpenAITransport:
             if delay > 0:
                 time.sleep(delay)
         assert last_error is not None
-        raise ProviderError() from last_error
+        raise last_error
 
     def _complete_once(
         self,
@@ -153,7 +250,7 @@ class OpenAITransport:
         except ProviderError:
             raise
         except Exception as exc:
-            raise ProviderError() from exc
+            raise _as_provider_error(exc) from exc
         raise ProviderError("The selected model wire API is unsupported.")
 
     def _responses(self, system: str, prompt: str, name: str, schema: dict[str, Any], tools: list[dict[str, Any]], images: list[dict[str, str]]) -> Any:

@@ -92,6 +92,7 @@ def test_default_openai_client_disables_implicit_retries(monkeypatch: pytest.Mon
 
     assert captured["timeout"] == 45
     assert captured["max_retries"] == 0
+    assert captured["default_headers"] == {"User-Agent": "PageIndexAgent/0.1"}
 
 
 def test_model_adapter_forwards_retry_policy_to_transport():
@@ -172,6 +173,82 @@ def test_transport_stops_after_configured_retry_attempts():
 
     assert api.calls == 2
     assert retries == [(2, 2)]
+
+
+def test_transport_does_not_retry_non_retryable_provider_status():
+    class ForbiddenResponsesAPI:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            error = RuntimeError("blocked")
+            error.status_code = 403
+            error.request_id = "req-forbidden"
+            error.body = {"error_name": "browser_signature_banned"}
+            raise error
+
+    api = ForbiddenResponsesAPI()
+    retries = []
+    transport = OpenAITransport(
+        ModelProfile(model="gpt-test"),
+        "key",
+        client=SimpleNamespace(responses=api),
+        retry_attempts=3,
+        retry_backoff_seconds=0,
+    )
+
+    with pytest.raises(ProviderError) as raised:
+        transport.complete(
+            system_prompt="system",
+            user_prompt="prompt",
+            schema_name="test",
+            schema={"type": "object"},
+            retry_callback=lambda attempt, total: retries.append((attempt, total)),
+        )
+
+    assert api.calls == 1
+    assert retries == []
+    assert raised.value.status_code == 403
+    assert raised.value.request_id == "req-forbidden"
+    assert raised.value.error_name == "browser_signature_banned"
+    assert raised.value.retryable is False
+
+
+def test_transport_retries_retryable_provider_status():
+    class BadGatewayThenSuccessAPI:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                error = RuntimeError("bad gateway")
+                error.status_code = 502
+                error.request_id = "req-bad-gateway"
+                raise error
+            return SimpleNamespace(output_text='{"kind":"plan"}', usage=None)
+
+    api = BadGatewayThenSuccessAPI()
+    retries = []
+    transport = OpenAITransport(
+        ModelProfile(model="gpt-test"),
+        "key",
+        client=SimpleNamespace(responses=api),
+        retry_attempts=3,
+        retry_backoff_seconds=0,
+    )
+
+    transport.complete(
+        system_prompt="system",
+        user_prompt="prompt",
+        schema_name="test",
+        schema={"type": "object"},
+        retry_callback=lambda attempt, total: retries.append((attempt, total)),
+    )
+
+    assert api.calls == 2
+    assert retries == [(2, 3)]
 
 
 def test_deepseek_responses_omits_store_and_rejects_images():
