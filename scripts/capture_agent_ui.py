@@ -12,6 +12,8 @@ from typing import Any
 
 
 DEFAULT_URL = "http://127.0.0.1:8501"
+DEFAULT_BROWSER = "chrome"
+DEFAULT_CDP_URL = "http://127.0.0.1:9222"
 DEFAULT_OUTPUT_ROOT = Path(".local") / "scratch" / "ui"
 AGENT_PAGE_TITLE = "PageIndex Research"
 
@@ -58,9 +60,45 @@ def make_capture_dir(
     return candidate
 
 
+def is_agent_url(url: str) -> bool:
+    """Return whether a URL is the exact local Agent page we are allowed to capture."""
+    return url in {DEFAULT_URL, f"{DEFAULT_URL}/"}
+
+
+def validate_cdp_url(value: str) -> str:
+    """Keep CDP connections local so this tool cannot inspect a remote browser."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
+        raise ValueError("CDP URL must point to a local HTTP(S) endpoint.")
+    if not parsed.port:
+        raise ValueError("CDP URL must include a port, for example http://127.0.0.1:9222.")
+    return value.rstrip("/")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Open a running Streamlit Agent and save UI screenshots."
+    )
+    parser.add_argument(
+        "--browser",
+        choices=("chrome", "chromium"),
+        default=DEFAULT_BROWSER,
+        help=(
+            "Browser source: connect to the user's Chrome over local CDP by default, "
+            "or launch an isolated Chromium browser."
+        ),
+    )
+    parser.add_argument(
+        "--cdp-url",
+        type=validate_cdp_url,
+        default=DEFAULT_CDP_URL,
+        help=f"Local Chrome DevTools endpoint (default: {DEFAULT_CDP_URL})",
     )
     parser.add_argument(
         "--viewports",
@@ -95,6 +133,8 @@ def capture_ui(
     timeout_seconds: float,
     wait_seconds: float,
     headed: bool,
+    browser: str = DEFAULT_BROWSER,
+    cdp_url: str = DEFAULT_CDP_URL,
 ) -> tuple[Path, dict[str, Any]]:
     try:
         from playwright.sync_api import sync_playwright
@@ -106,70 +146,116 @@ def capture_ui(
 
     if timeout_seconds <= 0 or wait_seconds < 0:
         raise ValueError("Timeout must be positive and wait time cannot be negative.")
+    if browser not in {"chrome", "chromium"}:
+        raise ValueError("Browser must be chrome or chromium.")
+    cdp_url = validate_cdp_url(cdp_url)
 
     capture_dir = make_capture_dir(DEFAULT_OUTPUT_ROOT)
     captures: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=not headed)
-        try:
-            for viewport in viewports:
-                page = None
-                context = browser.new_context(
-                    viewport={"width": viewport.width, "height": viewport.height},
-                    device_scale_factor=1,
-                )
+        if browser == "chrome":
+            connected_browser = _connect_to_chrome(
+                playwright,
+                cdp_url,
+                timeout_seconds=timeout_seconds,
+            )
+            try:
+                page = _find_agent_page(connected_browser)
+                original_viewport = page.viewport_size
                 try:
-                    page = context.new_page()
-                    page.goto(
-                        DEFAULT_URL,
-                        wait_until="domcontentloaded",
-                        timeout=int(timeout_seconds * 1000),
-                    )
-                    if page.url.rstrip("/") != DEFAULT_URL.rstrip("/"):
-                        raise RuntimeError(
-                            "Refusing to capture: the Agent page navigated away "
-                            "from its fixed local URL."
-                        )
-                    page.locator('[data-testid="stAppViewContainer"]').wait_for(
-                        state="visible",
-                        timeout=int(timeout_seconds * 1000),
-                    )
-                    if page.title().strip() != AGENT_PAGE_TITLE:
-                        raise RuntimeError(
-                            "Refusing to capture: the page is not the PageIndex Agent UI."
-                        )
-                    page.wait_for_timeout(int(wait_seconds * 1000))
-                    screenshot_path = capture_dir / (
-                        f"{viewport.name}-{viewport.width}x{viewport.height}.png"
-                    )
-                    page.screenshot(path=str(screenshot_path), full_page=True)
-                    captures.append(
-                        {
-                            "viewport": viewport.name,
-                            "width": viewport.width,
-                            "height": viewport.height,
-                            "path": screenshot_path.name,
-                        }
-                    )
-                    print(f"Captured {viewport.name}: {screenshot_path}")
-                except Exception as exc:
-                    failures.append(
-                        {
-                            "viewport": viewport.name,
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    )
-                    print(f"Failed {viewport.name}: {exc}", file=sys.stderr)
+                    for viewport in viewports:
+                        try:
+                            page.set_viewport_size(
+                                {"width": viewport.width, "height": viewport.height}
+                            )
+                            _assert_agent_page(page)
+                            page.locator('[data-testid="stAppViewContainer"]').wait_for(
+                                state="visible",
+                                timeout=int(timeout_seconds * 1000),
+                            )
+                            page.wait_for_timeout(int(wait_seconds * 1000))
+                            _assert_agent_page(page)
+                            screenshot_path = capture_dir / (
+                                f"{viewport.name}-{viewport.width}x{viewport.height}.png"
+                            )
+                            page.screenshot(path=str(screenshot_path), full_page=True)
+                            captures.append(
+                                {
+                                    "viewport": viewport.name,
+                                    "width": viewport.width,
+                                    "height": viewport.height,
+                                    "path": screenshot_path.name,
+                                }
+                            )
+                            print(f"Captured {viewport.name}: {screenshot_path}")
+                        except Exception as exc:
+                            failures.append(
+                                {
+                                    "viewport": viewport.name,
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                }
+                            )
+                            print(f"Failed {viewport.name}: {exc}", file=sys.stderr)
                 finally:
-                    context.close()
-        finally:
-            browser.close()
+                    if original_viewport is not None:
+                        page.set_viewport_size(original_viewport)
+            finally:
+                connected_browser.close()
+        else:
+            launched_browser = playwright.chromium.launch(headless=not headed)
+            try:
+                for viewport in viewports:
+                    context = launched_browser.new_context(
+                        viewport={"width": viewport.width, "height": viewport.height},
+                        device_scale_factor=1,
+                    )
+                    try:
+                        page = context.new_page()
+                        page.goto(
+                            DEFAULT_URL,
+                            wait_until="domcontentloaded",
+                            timeout=int(timeout_seconds * 1000),
+                        )
+                        _assert_agent_page(page)
+                        page.locator('[data-testid="stAppViewContainer"]').wait_for(
+                            state="visible",
+                            timeout=int(timeout_seconds * 1000),
+                        )
+                        page.wait_for_timeout(int(wait_seconds * 1000))
+                        _assert_agent_page(page)
+                        screenshot_path = capture_dir / (
+                            f"{viewport.name}-{viewport.width}x{viewport.height}.png"
+                        )
+                        page.screenshot(path=str(screenshot_path), full_page=True)
+                        captures.append(
+                            {
+                                "viewport": viewport.name,
+                                "width": viewport.width,
+                                "height": viewport.height,
+                                "path": screenshot_path.name,
+                            }
+                        )
+                        print(f"Captured {viewport.name}: {screenshot_path}")
+                    except Exception as exc:
+                        failures.append(
+                            {
+                                "viewport": viewport.name,
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        )
+                        print(f"Failed {viewport.name}: {exc}", file=sys.stderr)
+                    finally:
+                        context.close()
+            finally:
+                launched_browser.close()
 
     metadata: dict[str, Any] = {
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "url": DEFAULT_URL,
+        "browser": browser,
+        "cdp_url": cdp_url if browser == "chrome" else None,
         "headed": headed,
         "captures": captures,
         "failures": failures,
@@ -181,6 +267,44 @@ def capture_ui(
     return capture_dir, metadata
 
 
+def _connect_to_chrome(playwright: Any, cdp_url: str, *, timeout_seconds: float) -> Any:
+    try:
+        return playwright.chromium.connect_over_cdp(
+            cdp_url,
+            timeout=int(timeout_seconds * 1000),
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"无法连接用户 Chrome 的 CDP 端点 {cdp_url}。请使用远程调试端口启动 Chrome，"
+            "并打开 http://127.0.0.1:8501；或改用 --browser chromium。"
+        ) from exc
+
+
+def _find_agent_page(browser: Any) -> Any:
+    pages = [
+        page
+        for context in browser.contexts
+        for page in context.pages
+        if is_agent_url(page.url)
+    ]
+    if not pages:
+        raise RuntimeError(
+            f"未找到已打开的 Agent 页面 {DEFAULT_URL}。请在用户 Chrome 中打开该地址。"
+        )
+    page = pages[0]
+    _assert_agent_page(page)
+    return page
+
+
+def _assert_agent_page(page: Any) -> None:
+    if not is_agent_url(page.url):
+        raise RuntimeError(
+            f"Refusing to capture: only the exact Agent URL {DEFAULT_URL} is allowed."
+        )
+    if page.title().strip() != AGENT_PAGE_TITLE:
+        raise RuntimeError("Refusing to capture: the page is not the PageIndex Agent UI.")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -189,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=args.timeout_seconds,
             wait_seconds=args.wait_seconds,
             headed=args.headed,
+            browser=args.browser,
+            cdp_url=args.cdp_url,
         )
     except Exception as exc:
         print(f"UI capture failed: {exc}", file=sys.stderr)

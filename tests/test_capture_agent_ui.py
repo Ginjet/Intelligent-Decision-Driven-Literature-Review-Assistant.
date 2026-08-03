@@ -35,6 +35,27 @@ def test_capture_parser_does_not_accept_an_arbitrary_url():
         capture_agent_ui._parser().parse_args(["--url", "https://example.com"])
 
 
+def test_capture_parser_defaults_to_local_user_chrome():
+    args = capture_agent_ui._parser().parse_args([])
+
+    assert args.browser == "chrome"
+    assert args.cdp_url == "http://127.0.0.1:9222"
+
+
+def test_capture_parser_accepts_isolated_chromium_fallback():
+    args = capture_agent_ui._parser().parse_args(["--browser", "chromium"])
+
+    assert args.browser == "chromium"
+
+
+def test_is_agent_url_rejects_other_pages_and_query_strings():
+    assert capture_agent_ui.is_agent_url("http://127.0.0.1:8501")
+    assert capture_agent_ui.is_agent_url("http://127.0.0.1:8501/")
+    assert not capture_agent_ui.is_agent_url("http://127.0.0.1:8501/?foo=bar")
+    assert not capture_agent_ui.is_agent_url("http://127.0.0.1:8502")
+    assert not capture_agent_ui.is_agent_url("https://example.com")
+
+
 def test_make_capture_dir_uses_timestamp_and_avoids_collision(tmp_path: Path):
     now = datetime(2026, 8, 3, 12, 30, 45, tzinfo=timezone.utc)
 

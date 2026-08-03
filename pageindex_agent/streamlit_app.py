@@ -33,6 +33,7 @@ def _inject_styles() -> None:
         """
         <style>
         :root {
+            color-scheme: light;
             --pi-canvas: #f5f7f6;
             --pi-panel: #ffffff;
             --pi-sidebar: #edf2f0;
@@ -46,6 +47,38 @@ def _inject_styles() -> None:
 
         [data-testid="stAppViewContainer"] {
             background: var(--pi-canvas);
+            color: var(--pi-ink);
+        }
+
+        body,
+        [data-testid="stSidebar"] {
+            color-scheme: light;
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stAppViewContainer"] p,
+        [data-testid="stAppViewContainer"] label,
+        [data-testid="stAppViewContainer"] [data-testid="stMarkdownContainer"],
+        [data-testid="stSidebar"] p,
+        [data-testid="stSidebar"] label,
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] {
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stAppViewContainer"] input,
+        [data-testid="stAppViewContainer"] textarea,
+        [data-testid="stSidebar"] input,
+        [data-testid="stSidebar"] textarea {
+            color: var(--pi-ink);
+            caret-color: var(--pi-accent);
+        }
+
+        [data-testid="stAppViewContainer"] input::placeholder,
+        [data-testid="stAppViewContainer"] textarea::placeholder,
+        [data-testid="stSidebar"] input::placeholder,
+        [data-testid="stSidebar"] textarea::placeholder {
+            color: var(--pi-muted);
+            opacity: 1;
         }
 
         [data-testid="stHeader"] {
@@ -143,7 +176,9 @@ def _inject_styles() -> None:
         }
 
         .stButton > button {
+            background: var(--pi-panel);
             border-radius: 6px;
+            color: var(--pi-ink);
             font-weight: 600;
             min-height: 2.35rem;
         }
