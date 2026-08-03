@@ -135,6 +135,21 @@ class PublicFailure(StrictModel):
     public_message: str = Field(min_length=1)
 
 
+class TurnSummary(StrictModel):
+    """Lightweight metadata used to navigate a long conversation."""
+
+    turn_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    turn_number: int = Field(ge=1)
+    retry_of_turn_id: str | None = None
+    status: Literal["running", "completed", "failed", "interrupted"]
+    outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
+    failure: PublicFailure | None = None
+    question: str = ""
+    started_at: str
+    finished_at: str | None = None
+
+
 TurnRecord.model_rebuild()
 
 
@@ -150,5 +165,6 @@ __all__ = [
     "TurnRecord",
     "TurnRequest",
     "TurnResult",
+    "TurnSummary",
     "utc_now",
 ]

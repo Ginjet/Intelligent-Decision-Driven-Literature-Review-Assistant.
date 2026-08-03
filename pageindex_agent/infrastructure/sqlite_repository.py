@@ -18,6 +18,7 @@ from ..domain import (
     ProgressRecord,
     RecentTurn,
     TurnRecord,
+    TurnSummary,
     TurnResult,
     utc_now,
 )
@@ -329,6 +330,23 @@ class SQLiteConversationRepository:
             created_at=row["created_at"],
         )
 
+    def _turn_summary(self, row: sqlite3.Row | None) -> TurnSummary | None:
+        turn = self._turn(row)
+        if turn is None or row is None:
+            return None
+        return TurnSummary(
+            turn_id=turn.turn_id,
+            conversation_id=turn.conversation_id,
+            turn_number=turn.turn_number,
+            retry_of_turn_id=turn.retry_of_turn_id,
+            status=turn.status,
+            outcome=turn.outcome,
+            failure=turn.failure,
+            question=str(row["question"] or ""),
+            started_at=turn.started_at,
+            finished_at=turn.finished_at,
+        )
+
     @_database_locked
     def get_user_message(self, turn_id: str) -> Message | None:
         return self._message(self._connection.execute("SELECT * FROM messages WHERE turn_id=? AND role='user'", (turn_id,)).fetchone())
@@ -345,6 +363,46 @@ class SQLiteConversationRepository:
     def list_turns(self, conversation_id: str) -> list[TurnRecord]:
         rows = self._connection.execute("SELECT * FROM turns WHERE conversation_id=? ORDER BY turn_number", (conversation_id,)).fetchall()
         return [turn for row in rows if (turn := self._turn(row)) is not None]
+
+    @_database_locked
+    def list_turn_summaries(self, conversation_id: str) -> list[TurnSummary]:
+        rows = self._connection.execute(
+            """
+            SELECT t.*, m.content AS question
+            FROM turns t
+            LEFT JOIN messages m ON m.turn_id=t.turn_id AND m.role='user'
+            WHERE t.conversation_id=?
+            ORDER BY t.turn_number
+            """,
+            (conversation_id,),
+        ).fetchall()
+        return [summary for row in rows if (summary := self._turn_summary(row)) is not None]
+
+    @_database_locked
+    def list_turns_window(self, conversation_id: str, offset: int, limit: int) -> list[TurnRecord]:
+        offset = max(0, offset)
+        limit = max(1, limit)
+        rows = self._connection.execute(
+            "SELECT * FROM turns WHERE conversation_id=? ORDER BY turn_number LIMIT ? OFFSET ?",
+            (conversation_id, limit, offset),
+        ).fetchall()
+        return [turn for row in rows if (turn := self._turn(row)) is not None]
+
+    @_database_locked
+    def list_messages_window(self, conversation_id: str, offset: int, limit: int) -> list[Message]:
+        offset = max(0, offset)
+        limit = max(1, limit)
+        rows = self._connection.execute(
+            """
+            SELECT m.*
+            FROM messages m
+            JOIN turns t ON t.turn_id=m.turn_id
+            WHERE t.conversation_id=? AND t.turn_number>? AND t.turn_number<=?
+            ORDER BY t.turn_number, CASE WHEN m.role='user' THEN 0 ELSE 1 END, m.created_at, m.message_id
+            """,
+            (conversation_id, offset, offset + limit),
+        ).fetchall()
+        return [message for row in rows if (message := self._message(row)) is not None]
 
     @_database_locked
     def recent_completed_turns(self, conversation_id: str, max_turns: int, max_chars: int) -> list[RecentTurn]:

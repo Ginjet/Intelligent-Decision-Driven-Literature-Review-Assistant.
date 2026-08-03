@@ -17,6 +17,7 @@ from .domain import (
     TurnRecord,
     TurnRequest,
     TurnResult,
+    TurnSummary,
 )
 
 
@@ -76,6 +77,12 @@ class ConversationRepository(Protocol):
     def list_turns(self, conversation_id: str) -> list[TurnRecord]: ...
 
     def list_messages(self, conversation_id: str) -> list[Message]: ...
+
+    def list_turn_summaries(self, conversation_id: str) -> list[TurnSummary]: ...
+
+    def list_turns_window(self, conversation_id: str, offset: int, limit: int) -> list[TurnRecord]: ...
+
+    def list_messages_window(self, conversation_id: str, offset: int, limit: int) -> list[Message]: ...
 
     def recent_completed_turns(self, conversation_id: str, max_turns: int, max_chars: int) -> list[RecentTurn]: ...
 

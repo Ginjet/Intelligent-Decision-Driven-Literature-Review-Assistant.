@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from html import escape
+import json
 
 import streamlit as st
 
 from pageindex_agent.application import AgentApplicationService
 from pageindex_agent.bootstrap import build_application
 from pageindex_agent.config import ConfigError
-from pageindex_agent.domain import PublicFailure, TurnRecord, TurnResult
+from pageindex_agent.domain import PublicFailure, TurnRecord, TurnResult, TurnSummary
 from pageindex_agent.ports import ProgressEvent
 
 
 _APP_TITLE = "PageIndex Research"
 _WORKSPACE_TAGLINE = "本地证据研究工作台"
+_HISTORY_WINDOW_SIZE = 10
+_HISTORY_WINDOW_SHIFT = 5
+_HISTORY_CONTAINER_HEIGHT = 720
+_HISTORY_LOAD_PREVIOUS_LABEL = "加载更早的对话"
+_HISTORY_LOAD_NEXT_LABEL = "加载更新的对话"
 
 _PROGRESS_LABELS = {
     "planning": "正在理解问题并制定研究计划",
@@ -155,6 +161,42 @@ def _inject_styles() -> None:
             line-height: 1.55;
         }
 
+        [class*="st-key-history-window-"] {
+            border: 1px solid var(--pi-line);
+            border-radius: 8px;
+            padding: 0.35rem 0.7rem;
+        }
+
+        [class*="st-key-history-timeline-"] {
+            position: sticky;
+            top: 1rem;
+        }
+
+        [class*="st-key-history-timeline-"] .stButton {
+            display: flex;
+            justify-content: center;
+            margin: 0.24rem 0;
+        }
+
+        [class*="st-key-history-timeline-"] .stButton > button {
+            border-radius: 999px;
+            min-height: 2.1rem;
+            min-width: 2.35rem;
+            padding: 0.15rem 0.35rem;
+        }
+
+        .pi-history-heading {
+            color: var(--pi-muted);
+            font-size: 0.76rem;
+            font-weight: 650;
+            margin: 0.25rem 0 0.45rem;
+        }
+
+        .pi-turn-anchor {
+            height: 0;
+            scroll-margin: 1rem;
+        }
+
         [data-testid="stChatMessage"] {
             background: var(--pi-panel);
             border: 1px solid var(--pi-line);
@@ -213,12 +255,108 @@ def _progress_label(stage: str) -> str:
     return _PROGRESS_LABELS.get(stage, "正在处理研究请求")
 
 
-def _retry_attempt_numbers(turns: list[TurnRecord]) -> dict[str, int]:
+def _retry_attempt_numbers(turns: Sequence[TurnRecord | TurnSummary]) -> dict[str, int]:
     attempts: dict[str, int] = {}
     for turn in turns:
         parent_attempt = attempts.get(turn.retry_of_turn_id or "", 0)
         attempts[turn.turn_id] = parent_attempt + 1
     return attempts
+
+
+def _history_offset_key(conversation_id: str) -> str:
+    return f"history-offset:{conversation_id}"
+
+
+def _history_scroll_key(conversation_id: str) -> str:
+    return f"history-scroll-target:{conversation_id}"
+
+
+def _history_session_state() -> object:
+    return getattr(st, "session_state", {})
+
+
+def _history_window_state(
+    application: AgentApplicationService,
+    conversation_id: str,
+) -> tuple[list[TurnSummary], int]:
+    summaries = application.turn_summaries(conversation_id)
+    max_start = max(0, len(summaries) - _HISTORY_WINDOW_SIZE)
+    session_state = _history_session_state()
+    stored = session_state.get(_history_offset_key(conversation_id))
+    start = stored if isinstance(stored, int) else max_start
+    return summaries, min(max(0, start), max_start)
+
+
+def _render_html(body: str, *, javascript: bool = False) -> None:
+    renderer = getattr(st, "html", None)
+    if callable(renderer):
+        renderer(body, width="stretch", unsafe_allow_javascript=javascript)
+        return
+    markdown = getattr(st, "markdown", None)
+    if callable(markdown):
+        markdown(body, unsafe_allow_html=True)
+
+
+def _turn_tooltip(summary: TurnSummary) -> str:
+    question = " ".join(summary.question.split()) or "问题内容不可用"
+    if len(question) > 120:
+        question = question[:117].rstrip() + "..."
+    status = {
+        "running": "进行中",
+        "completed": "已完成",
+        "failed": "研究失败",
+        "interrupted": "已中断",
+    }[summary.status]
+    return f"第 {summary.turn_number} 轮 · {status}\n{question}"
+
+
+def _focus_history_turn(
+    conversation_id: str,
+    summaries: Sequence[TurnSummary],
+    turn_number: int,
+) -> None:
+    if not summaries:
+        return
+    max_start = max(0, len(summaries) - _HISTORY_WINDOW_SIZE)
+    start = min(
+        max(0, turn_number - 1 - _HISTORY_WINDOW_SIZE // 2),
+        max_start,
+    )
+    session_state = _history_session_state()
+    session_state[_history_offset_key(conversation_id)] = start
+    session_state[_history_scroll_key(conversation_id)] = summaries[turn_number - 1].turn_id
+    if hasattr(st, "rerun"):
+        try:
+            st.rerun(scope="fragment")
+        except TypeError:
+            st.rerun()
+
+
+def _shift_history_window(
+    conversation_id: str,
+    summaries: Sequence[TurnSummary],
+    start: int,
+    direction: str,
+) -> None:
+    if not summaries:
+        return
+    max_start = max(0, len(summaries) - _HISTORY_WINDOW_SIZE)
+    if direction == "previous":
+        next_start = max(0, start - _HISTORY_WINDOW_SHIFT)
+        restore_index = min(start, len(summaries) - 1)
+    else:
+        next_start = min(max_start, start + _HISTORY_WINDOW_SHIFT)
+        restore_index = min(next_start, len(summaries) - 1)
+    if next_start == start:
+        return
+    session_state = _history_session_state()
+    session_state[_history_offset_key(conversation_id)] = next_start
+    session_state[_history_scroll_key(conversation_id)] = summaries[restore_index].turn_id
+    if hasattr(st, "rerun"):
+        try:
+            st.rerun(scope="fragment")
+        except TypeError:
+            st.rerun()
 
 
 def _run_live_turn(
@@ -451,36 +589,129 @@ def _render_scope_summary(
     )
 
 
-def _render_history(application: AgentApplicationService, conversation_id: str) -> None:
-    turns, messages = application.history(conversation_id)
-    by_turn = {turn.turn_id: turn for turn in turns}
-    retry_attempts = _retry_attempt_numbers(turns)
-    retried_turn_ids = {
-        turn.retry_of_turn_id
-        for turn in turns
-        if turn.retry_of_turn_id is not None
+def _legacy_turn_summaries(
+    conversation_id: str,
+    turns: Sequence[TurnRecord],
+    messages: Sequence[object],
+) -> list[TurnSummary]:
+    questions = {
+        message.turn_id: message.content
+        for message in messages
+        if getattr(message, "role", None) == "user"
     }
-    rendered_progress: set[str] = set()
-    for message in messages:
-        turn = by_turn.get(message.turn_id)
-        attempt = retry_attempts.get(message.turn_id, 1)
-        has_retry_child = turn is not None and turn.turn_id in retried_turn_ids
-        attempt_container = (
-            st.expander(
-                f"第 {attempt} 次尝试 · 研究失败",
-                expanded=not has_retry_child,
-            )
-            if turn and turn.status in {"failed", "interrupted"}
-            else nullcontext()
+    return [
+        TurnSummary(
+            turn_id=turn.turn_id,
+            conversation_id=conversation_id,
+            turn_number=turn.turn_number,
+            retry_of_turn_id=turn.retry_of_turn_id,
+            status=turn.status,
+            outcome=turn.outcome,
+            failure=turn.failure,
+            question=questions.get(turn.turn_id, ""),
+            started_at=turn.started_at,
+            finished_at=turn.finished_at,
         )
-        with attempt_container:
+        for turn in turns
+    ]
+
+
+def _history_scroll_controller(
+    top_id: str,
+    bottom_id: str,
+    conversation_id: str,
+    has_previous: bool,
+    has_next: bool,
+    target_turn_id: str | None,
+) -> str:
+    return f"""
+<script>
+(() => {{
+  const top = document.getElementById({json.dumps(top_id)});
+  const bottom = document.getElementById({json.dumps(bottom_id)});
+  const targetId = {json.dumps(target_turn_id)};
+  const controllerKey = {json.dumps(f"{conversation_id}:{top_id}:{has_previous}:{has_next}")};
+
+  const findScrollRoot = (node) => {{
+    let current = node ? node.parentElement : null;
+    while (current) {{
+      const style = window.getComputedStyle(current);
+      if (/(auto|scroll)/.test(style.overflowY)) return current;
+      current = current.parentElement;
+    }}
+    return document.scrollingElement;
+  }};
+
+  const root = findScrollRoot(top || bottom);
+  if (root && root.dataset.piHistoryController !== controllerKey) {{
+    if (root.piHistoryScrollHandler) {{
+      root.removeEventListener("scroll", root.piHistoryScrollHandler);
+    }}
+    root.dataset.piHistoryController = controllerKey;
+    let coolingDown = false;
+    const findButton = (label) => Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent.trim() === label);
+    const requestLoad = (label) => {{
+      if (coolingDown) return;
+      const button = findButton(label);
+      if (!button || button.disabled) return;
+      coolingDown = true;
+      button.click();
+      window.setTimeout(() => {{ coolingDown = false; }}, 900);
+    }};
+    root.piHistoryScrollHandler = () => {{
+      const nearTop = root.scrollTop <= 24;
+      const nearBottom = root.scrollHeight - root.clientHeight - root.scrollTop <= 24;
+      if ({str(has_previous).lower()} && nearTop) requestLoad("{_HISTORY_LOAD_PREVIOUS_LABEL}");
+      if ({str(has_next).lower()} && nearBottom) requestLoad("{_HISTORY_LOAD_NEXT_LABEL}");
+    }};
+    root.addEventListener("scroll", root.piHistoryScrollHandler, {{ passive: true }});
+  }}
+
+  if (targetId) {{
+    window.setTimeout(() => {{
+      const target = Array.from(document.querySelectorAll("[data-pi-turn-id]"))
+        .find((item) => item.dataset.piTurnId === targetId);
+      if (target) target.scrollIntoView({{ behavior: "auto", block: "center" }});
+    }}, 80);
+  }}
+}})();
+</script>
+"""
+
+
+def _render_turn(
+    application: AgentApplicationService,
+    turn: TurnRecord,
+    messages: Sequence[object],
+    retry_attempts: dict[str, int],
+    retried_turn_ids: set[str],
+) -> None:
+    turn_id = escape(turn.turn_id, quote=True)
+    _render_html(
+        f'<div class="pi-turn-anchor" data-pi-turn-id="{turn_id}" aria-hidden="true"></div>'
+        f'<div class="pi-history-heading">第 {turn.turn_number} 轮</div>'
+    )
+    attempt = retry_attempts.get(turn.turn_id, 1)
+    has_retry_child = turn.turn_id in retried_turn_ids
+    attempt_container = (
+        st.expander(
+            f"第 {attempt} 次尝试 · 研究失败",
+            expanded=not has_retry_child,
+        )
+        if turn.status in {"failed", "interrupted"}
+        else nullcontext()
+    )
+    rendered_progress = False
+    with attempt_container:
+        for message in messages:
             with st.chat_message(message.role):
                 if attempt > 1:
                     st.caption(f"第 {attempt} 次尝试")
                 st.write(message.content)
-                if turn and turn.failure and message.role == "user":
+                if turn.failure and message.role == "user":
                     st.error(turn.failure.public_message)
-                if turn and turn.progress_events and turn.turn_id not in rendered_progress:
+                if turn.progress_events and not rendered_progress:
                     show_progress = message.role == "assistant" or (
                         message.role == "user" and turn.status in {"failed", "interrupted"}
                     )
@@ -491,7 +722,7 @@ def _render_history(application: AgentApplicationService, conversation_id: str) 
                         ):
                             for index, event in enumerate(turn.progress_events, 1):
                                 st.write(f"{index}. {event.message}")
-                        rendered_progress.add(turn.turn_id)
+                        rendered_progress = True
                 if message.citations:
                     with st.expander(f"引用（{len(message.citations)}）", expanded=False):
                         for citation in message.citations:
@@ -504,19 +735,178 @@ def _render_history(application: AgentApplicationService, conversation_id: str) 
                                 locator += f", asset {citation.asset_id}"
                             st.caption(f"[{citation.citation_id}] {locator} · {citation.availability}")
                 if (
-                    turn
-                    and turn.status in {"failed", "interrupted"}
+                    turn.status in {"failed", "interrupted"}
                     and message.role == "user"
                     and not has_retry_child
+                    and st.button("Retry", key=f"retry-{turn.turn_id}")
                 ):
-                    if st.button("Retry", key=f"retry-{turn.turn_id}"):
-                        result = _run_live_turn(
-                            lambda progress: application.retry_turn(
-                                turn.turn_id, progress=progress
-                            )
+                    result = _run_live_turn(
+                        lambda progress: application.retry_turn(
+                            turn.turn_id, progress=progress
                         )
-                        if isinstance(result, (TurnResult, PublicFailure)):
-                            st.rerun()
+                    )
+                    if isinstance(result, (TurnResult, PublicFailure)):
+                        if hasattr(st, "rerun"):
+                            try:
+                                st.rerun(scope="fragment")
+                            except TypeError:
+                                st.rerun()
+
+
+def _render_history(
+    application: AgentApplicationService,
+    conversation_id: str,
+    *,
+    summaries: Sequence[TurnSummary] | None = None,
+    start: int = 0,
+    document_revisions: Mapping[str, str] | None = None,
+) -> None:
+    using_window = summaries is not None and callable(getattr(application, "history_window", None))
+    if summaries is None:
+        if callable(getattr(application, "turn_summaries", None)):
+            summaries = application.turn_summaries(conversation_id)
+        else:
+            turns, messages = application.history(conversation_id)
+            summaries = _legacy_turn_summaries(conversation_id, turns, messages)
+    summary_values = list(summaries)
+    max_start = max(0, len(summary_values) - _HISTORY_WINDOW_SIZE)
+    start = min(max(0, start), max_start)
+    if using_window:
+        if document_revisions is None:
+            turns, messages = application.history_window(
+                conversation_id,
+                start,
+                _HISTORY_WINDOW_SIZE,
+            )
+        else:
+            turns, messages = application.history_window(
+                conversation_id,
+                start,
+                _HISTORY_WINDOW_SIZE,
+                document_revisions=document_revisions,
+            )
+    else:
+        turns, messages = application.history(conversation_id)
+    if not turns:
+        if hasattr(st, "info"):
+            st.info("这段会话还没有研究记录。")
+        return
+
+    by_turn: dict[str, list[object]] = {}
+    for message in messages:
+        by_turn.setdefault(message.turn_id, []).append(message)
+    retry_attempts = _retry_attempt_numbers(summary_values)
+    retried_turn_ids = {
+        summary.retry_of_turn_id
+        for summary in summary_values
+        if summary.retry_of_turn_id is not None
+    }
+    has_previous = start > 0
+    has_next = start + len(turns) < len(summary_values)
+    target_turn_id = _history_session_state().pop(
+        _history_scroll_key(conversation_id),
+        None,
+    )
+    top_id = f"pi-history-top-{conversation_id}"
+    bottom_id = f"pi-history-bottom-{conversation_id}"
+    container_factory = getattr(st, "container", None)
+    history_container = (
+        container_factory(
+            height=_HISTORY_CONTAINER_HEIGHT,
+            border=False,
+            key=f"history-window-{conversation_id}",
+        )
+        if callable(container_factory)
+        else nullcontext()
+    )
+    with history_container:
+        if has_previous and st.button(
+            _HISTORY_LOAD_PREVIOUS_LABEL,
+            key=f"history-load-previous-{conversation_id}",
+            use_container_width=True,
+        ):
+            _shift_history_window(conversation_id, summary_values, start, "previous")
+        _render_html(f'<div id="{escape(top_id, quote=True)}"></div>')
+        for turn in turns:
+            _render_turn(
+                application,
+                turn,
+                by_turn.get(turn.turn_id, []),
+                retry_attempts,
+                retried_turn_ids,
+            )
+        _render_html(f'<div id="{escape(bottom_id, quote=True)}"></div>')
+        if has_next and st.button(
+            _HISTORY_LOAD_NEXT_LABEL,
+            key=f"history-load-next-{conversation_id}",
+            use_container_width=True,
+        ):
+            _shift_history_window(conversation_id, summary_values, start, "next")
+        _render_html(
+            _history_scroll_controller(
+                top_id,
+                bottom_id,
+                conversation_id,
+                has_previous,
+                has_next,
+                target_turn_id if isinstance(target_turn_id, str) else None,
+            ),
+            javascript=True,
+        )
+
+
+def _render_timeline(
+    conversation_id: str,
+    summaries: Sequence[TurnSummary],
+    start: int,
+) -> None:
+    st.markdown('<div class="pi-section-label">研究节点</div>', unsafe_allow_html=True)
+    st.caption(f"共 {len(summaries)} 轮 · 当前显示 {start + 1}-{min(len(summaries), start + _HISTORY_WINDOW_SIZE)}")
+    container_factory = getattr(st, "container", None)
+    timeline_container = (
+        container_factory(
+            height=_HISTORY_CONTAINER_HEIGHT,
+            border=False,
+            key=f"history-timeline-{conversation_id}",
+        )
+        if callable(container_factory)
+        else nullcontext()
+    )
+    with timeline_container:
+        for summary in summaries:
+            active = start < summary.turn_number <= start + _HISTORY_WINDOW_SIZE
+            button_type = "primary" if active else "secondary"
+            if st.button(
+                str(summary.turn_number),
+                key=f"history-node-{conversation_id}-{summary.turn_id}",
+                help=_turn_tooltip(summary),
+                type=button_type,
+            ):
+                _focus_history_turn(conversation_id, summaries, summary.turn_number)
+
+
+def _render_history_navigation(
+    application: AgentApplicationService,
+    conversation_id: str,
+    document_revisions: Mapping[str, str] | None = None,
+) -> None:
+    summaries, history_start = _history_window_state(application, conversation_id)
+    history_column, timeline_column = st.columns([6.2, 1.1], gap="large")
+    with history_column:
+        _render_history(
+            application,
+            conversation_id,
+            summaries=summaries,
+            start=history_start,
+            document_revisions=document_revisions,
+        )
+    with timeline_column:
+        _render_timeline(conversation_id, summaries, history_start)
+
+
+_fragment = getattr(st, "fragment", None)
+if callable(_fragment):
+    _render_history_navigation = _fragment(_render_history_navigation)
 
 
 def main() -> None:
@@ -536,7 +926,12 @@ def main() -> None:
     st.caption(_WORKSPACE_TAGLINE)
     _render_scope_summary(application, conversation_id, documents)
     st.divider()
-    _render_history(application, conversation_id)
+    document_revisions = {
+        item.doc_id: item.document_revision
+        for item in documents
+        if hasattr(item, "doc_id") and hasattr(item, "document_revision")
+    } or None
+    _render_history_navigation(application, conversation_id, document_revisions)
     question = st.chat_input("输入关于所选文档的问题")
     if question:
         with st.chat_message("user"):
@@ -547,6 +942,9 @@ def main() -> None:
             )
         )
         if isinstance(result, (TurnResult, PublicFailure)):
+            session_state = _history_session_state()
+            session_state[_history_offset_key(conversation_id)] = None
+            session_state.pop(_history_scroll_key(conversation_id), None)
             st.rerun()
 
 

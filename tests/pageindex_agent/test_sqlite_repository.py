@@ -104,3 +104,43 @@ def test_repository_migrates_existing_turn_table_for_progress_events(tmp_path):
         assert repository.get_turn(turn.turn_id).progress_events == [event]
     finally:
         repository.close()
+
+
+def test_repository_reads_turn_summaries_and_message_windows(tmp_path):
+    repository = SQLiteConversationRepository(tmp_path / "agent.db")
+    try:
+        conversation = repository.create_conversation("Long research")
+        for index in range(12):
+            turn = repository.begin_turn(
+                conversation.conversation_id,
+                f"Question {index + 1}",
+                [],
+            )
+            repository.complete_turn(
+                turn.turn_id,
+                TurnResult(
+                    outcome="answered",
+                    assistant_content=f"Answer {index + 1}",
+                ),
+            )
+
+        summaries = repository.list_turn_summaries(conversation.conversation_id)
+        turns = repository.list_turns_window(conversation.conversation_id, 5, 4)
+        messages = repository.list_messages_window(conversation.conversation_id, 5, 4)
+
+        assert len(summaries) == 12
+        assert [item.turn_number for item in summaries] == list(range(1, 13))
+        assert [item.question for item in summaries[:2]] == ["Question 1", "Question 2"]
+        assert [item.turn_number for item in turns] == [6, 7, 8, 9]
+        assert [item.content for item in messages] == [
+            "Question 6",
+            "Answer 6",
+            "Question 7",
+            "Answer 7",
+            "Question 8",
+            "Answer 8",
+            "Question 9",
+            "Answer 9",
+        ]
+    finally:
+        repository.close()

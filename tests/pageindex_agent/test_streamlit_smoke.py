@@ -303,3 +303,208 @@ def test_history_shows_retry_only_for_latest_failed_attempt(monkeypatch):
     assert ("第 2 次尝试 · 研究失败", True) in fake.expanders
     assert fake.buttons == ["retry-turn_2"]
     assert len(fake.errors) == 2
+
+
+def test_history_renders_only_the_requested_turn_window(monkeypatch):
+    import pageindex_agent.streamlit_app as streamlit_app
+    from pageindex_agent.domain import Message, TurnSummary, TurnRecord
+
+    summaries = [
+        TurnSummary(
+            turn_id=f"turn_{index}",
+            conversation_id="conv_1",
+            turn_number=index,
+            status="completed",
+            question=f"Question {index}",
+            started_at="2026-08-03T00:00:00+00:00",
+            finished_at="2026-08-03T00:01:00+00:00",
+        )
+        for index in range(1, 13)
+    ]
+    turns = [
+        TurnRecord(
+            turn_id=f"turn_{index}",
+            conversation_id="conv_1",
+            turn_number=index,
+            status="completed",
+            scope_doc_ids=["doc_1"],
+            started_at="2026-08-03T00:00:00+00:00",
+            finished_at="2026-08-03T00:01:00+00:00",
+        )
+        for index in (6, 7)
+    ]
+    messages = [
+        Message(
+            message_id=f"msg_{index}_{role}",
+            turn_id=f"turn_{index}",
+            role=role,
+            content=f"{role} {index}",
+            created_at="2026-08-03T00:00:00+00:00",
+        )
+        for index in (6, 7)
+        for role in ("user", "assistant")
+    ]
+
+    class FakeChatMessage:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class FakeContainer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class FakeStreamlit:
+        session_state = {}
+
+        def container(self, **_kwargs):
+            return FakeContainer()
+
+        def html(self, *_args, **_kwargs):
+            pass
+
+        def button(self, _label, **_kwargs):
+            return False
+
+        def chat_message(self, _role):
+            return FakeChatMessage()
+
+        def write(self, value):
+            self.values.append(value)
+
+        def __init__(self):
+            self.values = []
+
+    class FakeApplication:
+        def __init__(self):
+            self.window_calls = []
+
+        def history_window(self, conversation_id, offset, limit):
+            self.window_calls.append((conversation_id, offset, limit))
+            return turns, messages
+
+    fake = FakeStreamlit()
+    application = FakeApplication()
+    monkeypatch.setattr(streamlit_app, "st", fake)
+
+    streamlit_app._render_history(
+        application,
+        "conv_1",
+        summaries=summaries,
+        start=2,
+    )
+
+    assert application.window_calls == [("conv_1", 2, 10)]
+    assert fake.values == ["user 6", "assistant 6", "user 7", "assistant 7"]
+
+
+def test_history_navigation_renders_latest_window_and_reuses_document_revisions():
+    def app_fn():
+        import streamlit as st
+
+        import pageindex_agent.streamlit_app as streamlit_app
+        from pageindex_agent.domain import Message, TurnRecord, TurnSummary
+
+        summaries = [
+            TurnSummary(
+                turn_id=f"turn_{index}",
+                conversation_id="conv_1",
+                turn_number=index,
+                status="completed",
+                question=f"Question {index}",
+                started_at="2026-08-03T00:00:00+00:00",
+                finished_at="2026-08-03T00:01:00+00:00",
+            )
+            for index in range(1, 13)
+        ]
+        st.session_state.window_calls = st.session_state.get("window_calls", [])
+        revision = {"doc_1": "sha256:" + "0" * 64}
+
+        class FakeApplication:
+            def turn_summaries(self, conversation_id):
+                assert conversation_id == "conv_1"
+                return summaries
+
+            def history_window(
+                self,
+                conversation_id,
+                offset,
+                limit,
+                *,
+                document_revisions=None,
+            ):
+                assert conversation_id == "conv_1"
+                st.session_state.window_calls.append(
+                    (offset, limit, document_revisions)
+                )
+                turns = [
+                    TurnRecord(
+                        turn_id=f"turn_{index}",
+                        conversation_id=conversation_id,
+                        turn_number=index,
+                        status="completed",
+                        scope_doc_ids=["doc_1"],
+                        started_at="2026-08-03T00:00:00+00:00",
+                        finished_at="2026-08-03T00:01:00+00:00",
+                    )
+                    for index in range(offset + 1, min(offset + limit, 12) + 1)
+                ]
+                messages = [
+                    Message(
+                        message_id=f"msg_{index}_{role}",
+                        turn_id=f"turn_{index}",
+                        role=role,
+                        content=f"{role} {index}",
+                        created_at="2026-08-03T00:00:00+00:00",
+                    )
+                    for index in range(offset + 1, min(offset + limit, 12) + 1)
+                    for role in ("user", "assistant")
+                ]
+                return turns, messages
+
+        streamlit_app._render_history_navigation(
+            FakeApplication(),
+            "conv_1",
+            revision,
+        )
+
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_function(app_fn).run()
+    assert not app.exception
+    assert app.session_state.window_calls == [(2, 10, {"doc_1": "sha256:" + "0" * 64})]
+
+
+def test_history_focus_updates_offset_and_scroll_target(monkeypatch):
+    import pageindex_agent.streamlit_app as streamlit_app
+    from pageindex_agent.domain import TurnSummary
+
+    summaries = [
+        TurnSummary(
+            turn_id=f"turn_{index}",
+            conversation_id="conv_1",
+            turn_number=index,
+            status="completed",
+            question=f"Question {index}",
+            started_at="2026-08-03T00:00:00+00:00",
+            finished_at="2026-08-03T00:01:00+00:00",
+        )
+        for index in range(1, 13)
+    ]
+
+    class FakeStreamlit:
+        session_state = {}
+
+    monkeypatch.setattr(streamlit_app, "st", FakeStreamlit())
+
+    streamlit_app._focus_history_turn("conv_1", summaries, 1)
+
+    assert FakeStreamlit.session_state == {
+        "history-offset:conv_1": 0,
+        "history-scroll-target:conv_1": "turn_1",
+    }

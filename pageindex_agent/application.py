@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .domain import Conversation, DocumentSummary, Message, ProgressRecord, PublicFailure, TurnRecord, TurnRequest, TurnResult
+from .domain import Conversation, DocumentSummary, Message, ProgressRecord, PublicFailure, TurnRecord, TurnRequest, TurnResult, TurnSummary
 from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, ProgressEvent, TurnRunner
 
 
@@ -77,11 +77,36 @@ class AgentApplicationService:
         messages = self.repository.list_messages(conversation_id)
         return turns, self._annotate_citations(messages)
 
-    def _annotate_citations(self, messages: list[Message]) -> list[Message]:
-        try:
-            refs = {item["doc_id"]: item["document_revision"] for item in self.management.list_document_refs()}
-        except Exception:
-            refs = None
+    def turn_summaries(self, conversation_id: str) -> list[TurnSummary]:
+        self.get_conversation(conversation_id)
+        return self.repository.list_turn_summaries(conversation_id)
+
+    def history_window(
+        self,
+        conversation_id: str,
+        offset: int,
+        limit: int,
+        *,
+        document_revisions: Mapping[str, str] | None = None,
+    ) -> tuple[list[TurnRecord], list[Message]]:
+        self.get_conversation(conversation_id)
+        turns = self.repository.list_turns_window(conversation_id, offset, limit)
+        messages = self.repository.list_messages_window(conversation_id, offset, limit)
+        return turns, self._annotate_citations(messages, document_revisions=document_revisions)
+
+    def _annotate_citations(
+        self,
+        messages: list[Message],
+        *,
+        document_revisions: Mapping[str, str] | None = None,
+    ) -> list[Message]:
+        if document_revisions is None:
+            try:
+                refs = {item["doc_id"]: item["document_revision"] for item in self.management.list_document_refs()}
+            except Exception:
+                refs = None
+        else:
+            refs = dict(document_revisions)
         result: list[Message] = []
         for message in messages:
             citations = []
