@@ -3,16 +3,7 @@ families, page spacing measures, and document-wide recurrence signals used by
 classification and outline assembly.
 """
 
-import functools
-import json
-import math
-from pathlib import Path
-from typing import Optional
-
-from ..model import Span, _format_half_up_one_decimal, Line, info_weight, _max_nan_propagating
-
 from .scripts import (
-    _SCRIPT_BUCKET_TABLE_PATH,
     SCRIPT_BUCKET_TABLE,
     char_script_bucket,
     SCRIPT_FAMILY_WEIGHTS,
@@ -21,7 +12,6 @@ from .scripts import (
     dominant_script_family,
 )
 from .aggregates import (
-    _percentile_sample_cmp,
     weighted_percentile,
     style_key,
     PageStats,
