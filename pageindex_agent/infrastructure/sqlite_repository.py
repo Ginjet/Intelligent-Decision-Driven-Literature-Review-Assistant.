@@ -15,6 +15,7 @@ from ..domain import (
     Conversation,
     Message,
     PublicFailure,
+    ProgressRecord,
     RecentTurn,
     TurnRecord,
     TurnResult,
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS turns (
     outcome TEXT,
     stop_reason TEXT,
     observed_revisions_json TEXT,
+    progress_events_json TEXT NOT NULL DEFAULT '[]',
     failure_code TEXT,
     retryable INTEGER,
     public_message TEXT,
@@ -77,6 +79,14 @@ class SQLiteConversationRepository:
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._connection.executescript(SCHEMA)
+        columns = {
+            row[1]
+            for row in self._connection.execute("PRAGMA table_info(turns)").fetchall()
+        }
+        if "progress_events_json" not in columns:
+            self._connection.execute(
+                "ALTER TABLE turns ADD COLUMN progress_events_json TEXT NOT NULL DEFAULT '[]'"
+            )
         self._connection.commit()
 
     @_database_locked
@@ -191,8 +201,15 @@ class SQLiteConversationRepository:
         turn_number = int(row[0])
         with self._connection:
             self._connection.execute(
-                "INSERT INTO turns VALUES (?, ?, ?, ?, 'running', ?, NULL, NULL, '{}', NULL, NULL, NULL, ?, NULL)",
-                (turn_id, conversation_id, turn_number, retry_of_turn_id, json.dumps(scope), now),
+                """
+                INSERT INTO turns (
+                    turn_id, conversation_id, turn_number, retry_of_turn_id, status,
+                    scope_doc_ids_json, outcome, stop_reason, observed_revisions_json,
+                    progress_events_json, failure_code, retryable, public_message,
+                    started_at, finished_at
+                ) VALUES (?, ?, ?, ?, 'running', ?, NULL, NULL, ?, ?, NULL, NULL, NULL, ?, NULL)
+                """,
+                (turn_id, conversation_id, turn_number, retry_of_turn_id, json.dumps(scope), "{}", "[]", now),
             )
             self._connection.execute(
                 "INSERT INTO messages VALUES (?, ?, 'user', ?, '[]', ?)",
@@ -223,6 +240,10 @@ class SQLiteConversationRepository:
             outcome=row["outcome"],
             stop_reason=row["stop_reason"],
             observed_revisions=json.loads(row["observed_revisions_json"] or "{}"),
+            progress_events=[
+                ProgressRecord.model_validate(item)
+                for item in json.loads(row["progress_events_json"] or "[]")
+            ],
             failure=failure,
             started_at=row["started_at"],
             finished_at=row["finished_at"],
@@ -233,15 +254,27 @@ class SQLiteConversationRepository:
         return self._turn(self._connection.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,)).fetchone())
 
     @_database_locked
-    def complete_turn(self, turn_id: str, result: TurnResult) -> TurnRecord:
+    def complete_turn(
+        self,
+        turn_id: str,
+        result: TurnResult,
+        progress_events: Sequence[ProgressRecord] = (),
+    ) -> TurnRecord:
         now = utc_now()
         with self._connection:
             row = self._connection.execute("SELECT conversation_id FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()
             if row is None:
                 raise KeyError(turn_id)
             self._connection.execute(
-                "UPDATE turns SET status='completed', outcome=?, stop_reason=?, observed_revisions_json=?, finished_at=? WHERE turn_id=?",
-                (result.outcome, result.stop_reason, json.dumps(result.observed_revisions), now, turn_id),
+                "UPDATE turns SET status='completed', outcome=?, stop_reason=?, observed_revisions_json=?, progress_events_json=?, finished_at=? WHERE turn_id=?",
+                (
+                    result.outcome,
+                    result.stop_reason,
+                    json.dumps(result.observed_revisions),
+                    json.dumps([event.model_dump(mode="json") for event in progress_events]),
+                    now,
+                    turn_id,
+                ),
             )
             self._connection.execute(
                 "INSERT INTO messages VALUES (?, ?, 'assistant', ?, ?, ?)",
@@ -251,12 +284,24 @@ class SQLiteConversationRepository:
         return self.get_turn(turn_id)  # type: ignore[return-value]
 
     @_database_locked
-    def fail_turn(self, turn_id: str, failure: PublicFailure) -> TurnRecord:
+    def fail_turn(
+        self,
+        turn_id: str,
+        failure: PublicFailure,
+        progress_events: Sequence[ProgressRecord] = (),
+    ) -> TurnRecord:
         now = utc_now()
         with self._connection:
             result = self._connection.execute(
-                "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, finished_at=? WHERE turn_id=?",
-                (failure.failure_code, int(failure.retryable), failure.public_message, now, turn_id),
+                "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, progress_events_json=?, finished_at=? WHERE turn_id=?",
+                (
+                    failure.failure_code,
+                    int(failure.retryable),
+                    failure.public_message,
+                    json.dumps([event.model_dump(mode="json") for event in progress_events]),
+                    now,
+                    turn_id,
+                ),
             )
             if result.rowcount != 1:
                 raise KeyError(turn_id)

@@ -95,3 +95,104 @@ def test_live_turn_renders_assistant_status_and_final_answer(monkeypatch):
         "3. 研究完成",
     ]
     assert fake.markdown_values == ["Answer"]
+
+
+def test_history_collapses_research_process_and_citations(monkeypatch):
+    import pageindex_agent.streamlit_app as streamlit_app
+    from pageindex_agent.domain import CitationSnapshot, Message, ProgressRecord, TurnRecord
+
+    revision = "sha256:" + "0" * 64
+    turn = TurnRecord(
+        turn_id="turn_1",
+        conversation_id="conv_1",
+        turn_number=1,
+        status="completed",
+        scope_doc_ids=["doc_1"],
+        progress_events=[
+            ProgressRecord(kind="phase", message="正在查询"),
+            ProgressRecord(kind="evidence", message="已获得视觉证据"),
+        ],
+        started_at="2026-08-03T00:00:00+00:00",
+        finished_at="2026-08-03T00:01:00+00:00",
+    )
+    citation = CitationSnapshot(
+        citation_id="cite_001",
+        doc_id="doc_1",
+        document_revision=revision,
+        document_name="report.pdf",
+        source_kind="pdf_page",
+        physical_page=2,
+        availability="current",
+    )
+    messages = [
+        Message(
+            message_id="msg_1",
+            turn_id="turn_1",
+            role="user",
+            content="What is this?",
+            created_at="2026-08-03T00:00:00+00:00",
+        ),
+        Message(
+            message_id="msg_2",
+            turn_id="turn_1",
+            role="assistant",
+            content="Answer [cite_001]",
+            citations=[citation],
+            created_at="2026-08-03T00:01:00+00:00",
+        ),
+    ]
+
+    class FakeChatMessage:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class FakeExpander:
+        def __init__(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class FakeStreamlit:
+        def __init__(self):
+            self.expanders = []
+            self.writes = []
+            self.captions = []
+
+        def chat_message(self, _role):
+            return FakeChatMessage()
+
+        def write(self, value):
+            self.writes.append(value)
+
+        def expander(self, label, expanded):
+            self.expanders.append((label, expanded))
+            return FakeExpander()
+
+        def caption(self, value):
+            self.captions.append(value)
+
+    class FakeApplication:
+        def history(self, conversation_id):
+            assert conversation_id == "conv_1"
+            return [turn], messages
+
+    fake = FakeStreamlit()
+    monkeypatch.setattr(streamlit_app, "st", fake)
+
+    streamlit_app._render_history(FakeApplication(), "conv_1")
+
+    assert fake.expanders == [("研究过程（2 个阶段）", False), ("引用（1）", False)]
+    assert fake.writes == [
+        "What is this?",
+        "Answer [cite_001]",
+        "1. 正在查询",
+        "2. 已获得视觉证据",
+    ]
+    assert fake.captions == ["[cite_001] report.pdf, page 2 · current"]

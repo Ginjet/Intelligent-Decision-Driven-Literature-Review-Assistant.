@@ -151,29 +151,43 @@ def _render_documents(application: AgentApplicationService, conversation_id: str
 def _render_history(application: AgentApplicationService, conversation_id: str) -> None:
     turns, messages = application.history(conversation_id)
     by_turn = {turn.turn_id: turn for turn in turns}
+    rendered_progress: set[str] = set()
     for message in messages:
+        turn = by_turn.get(message.turn_id)
         with st.chat_message(message.role):
             st.write(message.content)
-            if message.citations:
-                for citation in message.citations:
-                    locator = citation.document_name
-                    if citation.physical_page is not None:
-                        locator += f", page {citation.physical_page}"
-                    if citation.start_line is not None:
-                        locator += f", lines {citation.start_line}-{citation.end_line}"
-                    if citation.asset_id:
-                        locator += f", asset {citation.asset_id}"
-                    st.caption(f"[{citation.citation_id}] {locator} · {citation.availability}")
-        turn = by_turn.get(message.turn_id)
-        if turn and turn.status in {"failed", "interrupted"} and message.role == "user":
-            if st.button("Retry", key=f"retry-{turn.turn_id}"):
-                result = _run_live_turn(
-                    lambda progress: application.retry_turn(
-                        turn.turn_id, progress=progress
-                    )
+            if turn and turn.progress_events and turn.turn_id not in rendered_progress:
+                show_progress = message.role == "assistant" or (
+                    message.role == "user" and turn.status in {"failed", "interrupted"}
                 )
-                if isinstance(result, TurnResult):
-                    st.rerun()
+                if show_progress:
+                    with st.expander(
+                        f"研究过程（{len(turn.progress_events)} 个阶段）",
+                        expanded=False,
+                    ):
+                        for index, event in enumerate(turn.progress_events, 1):
+                            st.write(f"{index}. {event.message}")
+                    rendered_progress.add(turn.turn_id)
+            if message.citations:
+                with st.expander(f"引用（{len(message.citations)}）", expanded=False):
+                    for citation in message.citations:
+                        locator = citation.document_name
+                        if citation.physical_page is not None:
+                            locator += f", page {citation.physical_page}"
+                        if citation.start_line is not None:
+                            locator += f", lines {citation.start_line}-{citation.end_line}"
+                        if citation.asset_id:
+                            locator += f", asset {citation.asset_id}"
+                        st.caption(f"[{citation.citation_id}] {locator} · {citation.availability}")
+            if turn and turn.status in {"failed", "interrupted"} and message.role == "user":
+                if st.button("Retry", key=f"retry-{turn.turn_id}"):
+                    result = _run_live_turn(
+                        lambda progress: application.retry_turn(
+                            turn.turn_id, progress=progress
+                        )
+                    )
+                    if isinstance(result, TurnResult):
+                        st.rerun()
 
 
 def main() -> None:

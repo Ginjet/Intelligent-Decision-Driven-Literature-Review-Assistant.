@@ -12,6 +12,7 @@ from .domain import (
     DocumentSummary,
     Message,
     PublicFailure,
+    ProgressRecord,
     RecentTurn,
     TurnRecord,
     TurnRequest,
@@ -51,9 +52,19 @@ class ConversationRepository(Protocol):
         retry_of_turn_id: str | None = None,
     ) -> TurnRecord: ...
 
-    def complete_turn(self, turn_id: str, result: TurnResult) -> TurnRecord: ...
+    def complete_turn(
+        self,
+        turn_id: str,
+        result: TurnResult,
+        progress_events: Sequence[ProgressRecord] = (),
+    ) -> TurnRecord: ...
 
-    def fail_turn(self, turn_id: str, failure: PublicFailure) -> TurnRecord: ...
+    def fail_turn(
+        self,
+        turn_id: str,
+        failure: PublicFailure,
+        progress_events: Sequence[ProgressRecord] = (),
+    ) -> TurnRecord: ...
 
     def mark_running_interrupted(self) -> int: ...
 

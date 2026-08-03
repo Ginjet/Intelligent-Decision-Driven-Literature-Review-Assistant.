@@ -52,6 +52,11 @@ class CitationSnapshot(StrictModel):
         return self
 
 
+class ProgressRecord(StrictModel):
+    kind: Literal["phase", "action", "evidence", "checkpoint", "output", "complete", "error"]
+    message: str = Field(min_length=1)
+
+
 class TurnRecord(StrictModel):
     turn_id: str = Field(min_length=1)
     conversation_id: str = Field(min_length=1)
@@ -62,6 +67,7 @@ class TurnRecord(StrictModel):
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
     stop_reason: str | None = None
     observed_revisions: dict[str, str] = Field(default_factory=dict)
+    progress_events: list[ProgressRecord] = Field(default_factory=list)
     failure: PublicFailure | None = None
     started_at: str
     finished_at: str | None = None
@@ -138,6 +144,7 @@ __all__ = [
     "DocumentSummary",
     "Message",
     "PublicFailure",
+    "ProgressRecord",
     "RecentTurn",
     "ResearchLimits",
     "TurnRecord",

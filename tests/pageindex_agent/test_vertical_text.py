@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pageindex_agent.application import AgentApplicationService
 from pageindex_agent.domain import PublicFailure, TurnResult
+from pageindex_agent.ports import ProgressEvent
 from pageindex_agent.research.graph import ResearchTurnRunner
 
 from conftest import FakeManagement, FakeResearch, ScriptedSession, make_repository, make_runtime
@@ -37,6 +38,7 @@ def test_submit_turn_persists_text_answer_and_evidence_citation(tmp_path):
     assert any(event.kind == "evidence" for event in progress)
     turns, messages = application.history(conversation.conversation_id)
     assert [turn.status for turn in turns] == ["completed"]
+    assert turns[0].progress_events[0].message == "正在理解问题并制定研究计划"
     assert [message.role for message in messages] == ["user", "assistant"]
     assert messages[1].citations[0].availability == "current"
     assert sessions[0].closed
@@ -49,6 +51,8 @@ def test_provider_failure_is_persisted_as_retryable_failure(tmp_path):
 
     class FailingRunner:
         def run(self, request, progress=None):
+            if progress is not None:
+                progress(ProgressEvent(kind="phase", message="正在连接模型服务"))
             error = RuntimeError("provider details must not be shown")
             error.code = "provider_unavailable"
             error.retryable = True
@@ -65,4 +69,5 @@ def test_provider_failure_is_persisted_as_retryable_failure(tmp_path):
     turns, _messages = application.history(conversation.conversation_id)
     assert turns[0].status == "failed"
     assert turns[0].failure is not None and turns[0].failure.retryable
+    assert [event.message for event in turns[0].progress_events] == ["正在连接模型服务"]
     repository.close()

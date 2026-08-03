@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .domain import Conversation, DocumentSummary, Message, PublicFailure, TurnRecord, TurnRequest, TurnResult
-from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, TurnRunner
+from .domain import Conversation, DocumentSummary, Message, ProgressRecord, PublicFailure, TurnRecord, TurnRequest, TurnResult
+from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, ProgressEvent, TurnRunner
 
 
 class AgentApplicationService:
@@ -99,16 +99,25 @@ class AgentApplicationService:
         if not conversation.scope_doc_ids:
             raise ValueError("Select at least one document before asking a question.")
         turn = self.repository.begin_turn(conversation_id, question, conversation.scope_doc_ids, retry_of_turn_id)
+        progress_events: list[ProgressRecord] = []
+
+        def capture_progress(event: ProgressEvent) -> None:
+            record = ProgressRecord(kind=event.kind, message=event.message)
+            if not progress_events or progress_events[-1] != record:
+                progress_events.append(record)
+            if progress is not None:
+                progress(event)
+
         try:
             documents = self._scope_documents(conversation.scope_doc_ids)
             recent = self.repository.recent_completed_turns(conversation_id, self.runtime.max_recent_turns, self.runtime.max_recent_chars)
             request = TurnRequest(turn_id=turn.turn_id, conversation_id=conversation_id, question=question, scope_doc_ids=list(turn.scope_doc_ids), recent_turns=recent, documents=documents)
-            result = self.runner.run(request, progress)
+            result = self.runner.run(request, capture_progress)
         except Exception as exc:
             failure = self._failure(exc)
-            self.repository.fail_turn(turn.turn_id, failure)
+            self.repository.fail_turn(turn.turn_id, failure, progress_events)
             return failure
-        self.repository.complete_turn(turn.turn_id, result)
+        self.repository.complete_turn(turn.turn_id, result, progress_events)
         return result
 
     def retry_turn(self, turn_id: str, progress: ProgressCallback | None = None) -> TurnResult | PublicFailure:
