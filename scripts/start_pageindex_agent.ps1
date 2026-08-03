@@ -9,6 +9,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $runtimeRoot = Join-Path $repoRoot ".local\runtime"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:UV_CACHE_DIR = Join-Path $runtimeRoot "uv-cache"
+$env:STREAMLIT_SERVER_RUN_ON_SAVE = "true"
 
 Push-Location $repoRoot
 try {
