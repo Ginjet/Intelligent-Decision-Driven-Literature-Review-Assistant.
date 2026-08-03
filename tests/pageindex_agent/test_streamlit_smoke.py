@@ -17,7 +17,7 @@ def test_streamlit_first_screen_is_operational():
     app = AppTest.from_function(app_fn).run()
 
     assert app.title[0].value == "PageIndex Research"
-    assert app.info[0].value == "Create a conversation to begin."
+    assert app.info[0].value == "新建一个会话即可开始研究。"
 
 
 def test_live_turn_renders_assistant_status_and_final_answer(monkeypatch):
