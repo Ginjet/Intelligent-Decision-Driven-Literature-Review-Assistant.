@@ -158,7 +158,10 @@ class RepeatedVisualCitationSession:
                 status="answered",
                 answer_blocks=[
                     AnswerBlock(
-                        text="The chart is on the page.",
+                        text=(
+                            "The chart is on the page.\ue000cite\ue002"
+                            "obs_003\ue001"
+                        ),
                         evidence_ids=["obs_002"],
                     ),
                     AnswerBlock(
@@ -202,6 +205,8 @@ def test_repeated_page_citations_are_rendered_once_in_result_list():
     assert len(result.citations) == 1
     assert result.citations[0].physical_page == 1
     assert result.assistant_content.count("[cite_001]") == 2
+    assert "\ue000" not in result.assistant_content
+    assert "obs_003" not in result.assistant_content
 
 
 class MultiPageVisualResearch(VisualResearch):

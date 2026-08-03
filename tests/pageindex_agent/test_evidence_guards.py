@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from pageindex_agent.research.state import CitationRegistry, ObservationRegistry, RefRegistry, ResearchContractError
+from pageindex_agent.research.state import (
+    CitationRegistry,
+    ObservationRegistry,
+    RefRegistry,
+    ResearchContractError,
+    normalize_answer_evidence,
+)
 from pageindex_agent.research.tools import ResearchTools
 
 from conftest import FakeResearch, REVISION
@@ -53,6 +59,41 @@ def test_same_source_identity_is_deduplicated_across_observations():
 
     assert len(citations) == 1
     assert citations[0].citation_id == "cite_001"
+
+
+def test_provider_citations_merge_valid_observations_and_drop_unknown_ids():
+    observations = ObservationRegistry()
+    first = observations.add(
+        source_kind="rendered_page",
+        source_ref={
+            "doc_id": "doc_1",
+            "document_revision": REVISION,
+            "physical_page": 2,
+        },
+        text="first render",
+        document_name="report.pdf",
+    )
+    second = observations.add(
+        source_kind="pdf_page",
+        source_ref={
+            "doc_id": "doc_1",
+            "document_revision": REVISION,
+            "physical_page": 3,
+        },
+        text="second page",
+        document_name="report.pdf",
+    )
+
+    clean_text, evidence_ids = normalize_answer_evidence(
+        "A related detail.\ue000cite\ue002"
+        f"{first.observation_id}\ue002{second.observation_id}"
+        "\ue002obs_999\ue001",
+        [],
+        observations,
+    )
+
+    assert clean_text == "A related detail."
+    assert evidence_ids == [first.observation_id, second.observation_id]
 
 
 def test_navigation_candidates_and_visual_tools_do_not_become_evidence():

@@ -11,7 +11,12 @@ from langgraph.graph import END, StateGraph
 from ..domain import CitationSnapshot, TurnRequest, TurnResult
 from ..ports import ModelTurnSession, PageIndexResearchView
 from .contracts import Clarification, Decision, FinalAnswer, QueryPlan
-from .state import CitationRegistry, ResearchContext, ResearchContractError
+from .state import (
+    CitationRegistry,
+    ResearchContext,
+    ResearchContractError,
+    normalize_answer_evidence,
+)
 from .tools import ResearchTools
 
 
@@ -210,13 +215,21 @@ class ResearchTurnRunner:
                 rendered: list[str] = []
                 citation_ids: set[str] = set()
                 for block in answer.answer_blocks:
-                    block_citations = registry.citations_for(block.evidence_ids)
+                    clean_text, evidence_ids = normalize_answer_evidence(
+                        block.text, block.evidence_ids, context.observations
+                    )
+                    if not clean_text:
+                        raise ResearchContractError(
+                            "invalid_model_output",
+                            "An answer block became empty after citation normalization.",
+                        )
+                    block_citations = registry.citations_for(evidence_ids)
                     for citation in block_citations:
                         if citation.citation_id not in citation_ids:
                             citation_ids.add(citation.citation_id)
                             citations.append(citation)
                     markers = " ".join(f"[{citation.citation_id}]" for citation in block_citations)
-                    rendered.append(f"{block.text} {markers}".strip())
+                    rendered.append(f"{clean_text} {markers}".strip())
                 content = "\n\n".join(rendered)
                 outcome = "answered"
             else:

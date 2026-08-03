@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
 from ..domain import CitationSnapshot, DocumentSummary, TurnRequest
+
+
+_PROVIDER_CITATION_RE = re.compile(
+    r"\ue000cite(?P<references>(?:\ue002[^\ue001]+)+)\ue001"
+)
+_PROVIDER_OBSERVATION_RE = re.compile(r"\ue002(obs_[0-9]{3,})")
 
 
 class ResearchContractError(RuntimeError):
@@ -94,6 +101,26 @@ class ObservationRegistry:
             }
             for item in self.items.values()
         ]
+
+
+def normalize_answer_evidence(
+    text: str,
+    evidence_ids: Sequence[str],
+    observations: ObservationRegistry,
+) -> tuple[str, list[str]]:
+    """Normalize provider inline citations into the Agent evidence contract."""
+
+    provider_ids = [
+        observation_id
+        for match in _PROVIDER_CITATION_RE.finditer(text)
+        for observation_id in _PROVIDER_OBSERVATION_RE.findall(
+            match.group("references")
+        )
+        if observation_id in observations.items
+    ]
+    merged_ids = list(dict.fromkeys([*evidence_ids, *provider_ids]))
+    clean_text = _PROVIDER_CITATION_RE.sub("", text).strip()
+    return clean_text, merged_ids
 
 
 def _safe_ref(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -311,4 +338,13 @@ class ResearchContext:
         }
 
 
-__all__ = ["Candidate", "CitationRegistry", "Observation", "ObservationRegistry", "RefRegistry", "ResearchContext", "ResearchContractError"]
+__all__ = [
+    "Candidate",
+    "CitationRegistry",
+    "Observation",
+    "ObservationRegistry",
+    "RefRegistry",
+    "ResearchContext",
+    "ResearchContractError",
+    "normalize_answer_evidence",
+]

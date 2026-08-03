@@ -40,7 +40,9 @@ never fill a gap with an unsupported claim. For page-location questions such as
 first rendered page as a candidate rather than confirmation. Continue checking
 unexamined candidate or adjacent PageRefs, and answer the location only after a
 visual observation identifies the requested figure; if candidates are exhausted,
-return insufficient_evidence. Do not reveal hidden reasoning.
+return insufficient_evidence. Put every supporting observation ID in the
+answer block's evidence_ids field. Do not emit provider-specific inline citation
+markup such as private Unicode cite tags. Do not reveal hidden reasoning.
 """
 
 
