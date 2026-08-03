@@ -16,6 +16,7 @@ DEFAULT_BROWSER = "chrome"
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
 DEFAULT_OUTPUT_ROOT = Path(".local") / "scratch" / "ui"
 AGENT_PAGE_TITLE = "PageIndex Research"
+MAIN_SCROLL_CONTAINER_SELECTOR = '[data-testid="stAppScrollToBottomContainer"]'
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,12 +165,14 @@ def capture_ui(
             try:
                 page = _find_agent_page(connected_browser)
                 original_viewport = page.viewport_size
+                original_scroll = _get_scroll_position(page)
                 try:
                     for viewport in viewports:
                         try:
                             page.set_viewport_size(
                                 {"width": viewport.width, "height": viewport.height}
                             )
+                            _scroll_to_top(page)
                             _assert_agent_page(page)
                             page.locator('[data-testid="stAppViewContainer"]').wait_for(
                                 state="visible",
@@ -201,6 +204,7 @@ def capture_ui(
                 finally:
                     if original_viewport is not None:
                         page.set_viewport_size(original_viewport)
+                    _restore_scroll_position(page, original_scroll)
             finally:
                 connected_browser.close()
         else:
@@ -303,6 +307,64 @@ def _assert_agent_page(page: Any) -> None:
         )
     if page.title().strip() != AGENT_PAGE_TITLE:
         raise RuntimeError("Refusing to capture: the page is not the PageIndex Agent UI.")
+
+
+def _get_scroll_position(
+    page: Any,
+) -> dict[str, tuple[float, float] | None]:
+    positions = page.evaluate(
+        f"""() => {{
+            const main = document.querySelector({MAIN_SCROLL_CONTAINER_SELECTOR!r});
+            return {{
+                window: {{x: window.scrollX, y: window.scrollY}},
+                main: main ? {{x: main.scrollLeft, y: main.scrollTop}} : null,
+            }};
+        }}"""
+    )
+    if not isinstance(positions, dict):
+        raise RuntimeError("Could not read the Agent page scroll position.")
+    return {
+        "window": _scroll_coordinates(positions.get("window")),
+        "main": _optional_scroll_coordinates(positions.get("main")),
+    }
+
+
+def _scroll_to_top(page: Any) -> None:
+    page.evaluate(
+        f"""() => {{
+            window.scrollTo(0, 0);
+            const main = document.querySelector({MAIN_SCROLL_CONTAINER_SELECTOR!r});
+            if (main) main.scrollTo(0, 0);
+        }}"""
+    )
+
+
+def _restore_scroll_position(page: Any, positions: dict[str, tuple[float, float] | None]) -> None:
+    payload = {
+        "window": list(positions["window"]),
+        "main": list(positions["main"]) if positions["main"] is not None else None,
+    }
+    page.evaluate(
+        f"""(positions) => {{
+            window.scrollTo(positions.window[0], positions.window[1]);
+            const main = document.querySelector({MAIN_SCROLL_CONTAINER_SELECTOR!r});
+            if (main && positions.main) main.scrollTo(positions.main[0], positions.main[1]);
+        }}""",
+        payload,
+    )
+
+
+def _scroll_coordinates(value: Any) -> tuple[float, float]:
+    if not isinstance(value, dict):
+        raise RuntimeError("Could not read the Agent page scroll position.")
+    try:
+        return float(value["x"]), float(value["y"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Could not read the Agent page scroll position.") from exc
+
+
+def _optional_scroll_coordinates(value: Any) -> tuple[float, float] | None:
+    return None if value is None else _scroll_coordinates(value)
 
 
 def main(argv: list[str] | None = None) -> int:

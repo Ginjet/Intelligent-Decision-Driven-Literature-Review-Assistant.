@@ -56,6 +56,44 @@ def test_is_agent_url_rejects_other_pages_and_query_strings():
     assert not capture_agent_ui.is_agent_url("https://example.com")
 
 
+def test_capture_scroll_helpers_restore_the_user_position():
+    class FakePage:
+        def __init__(self):
+            self.position = {
+                "window": {"x": 0, "y": 120},
+                "main": {"x": 0, "y": 640},
+            }
+
+        def evaluate(self, expression, argument=None):
+            if argument is None:
+                if "scrollX" in expression:
+                    return self.position
+                self.position = {
+                    "window": {"x": 0, "y": 0},
+                    "main": {"x": 0, "y": 0},
+                }
+            else:
+                self.position = {
+                    "window": {"x": argument["window"][0], "y": argument["window"][1]},
+                    "main": {"x": argument["main"][0], "y": argument["main"][1]},
+                }
+
+    page = FakePage()
+    original = capture_agent_ui._get_scroll_position(page)
+
+    capture_agent_ui._scroll_to_top(page)
+    assert page.position == {
+        "window": {"x": 0, "y": 0},
+        "main": {"x": 0, "y": 0},
+    }
+
+    capture_agent_ui._restore_scroll_position(page, original)
+    assert page.position == {
+        "window": {"x": 0, "y": 120},
+        "main": {"x": 0, "y": 640},
+    }
+
+
 def test_make_capture_dir_uses_timestamp_and_avoids_collision(tmp_path: Path):
     now = datetime(2026, 8, 3, 12, 30, 45, tzinfo=timezone.utc)
 
