@@ -43,7 +43,6 @@ ollama pull qwen3-embedding:0.6b
 
 ## 配置
 
-旧 `examples/react_agent` 不再作为默认运行入口。
 PageIndex backend/RAG 与正式 `pageindex_agent` 使用 `config/backend.toml`、
 `config/agent.toml`，以及显式选择的 `.env.local`。
 不要把真实密钥提交到任何版本化文件。
@@ -160,11 +159,9 @@ uv run python examples/backend_agent_client.py `
   --allow-degraded
 ```
 
-需要由模型自主规划检索、导航、证据读取和引用时，使用
-[`examples/react_agent`](examples/react_agent/README.md) 中的终端 ReAct Agent。它是一个
-通过公开 HTTP API 使用后端的参考客户端；如果重新实现 Agent，应以
-[HTTP API 文档](docs/backend-api.md) 的接口、引用和错误契约为准，不需要复用该示例的
-模型协议、状态结构、Trace 或调度策略。
+需要由模型自主规划检索、导航、证据读取和引用时，使用上面的正式本地研究 Agent MVP。
+它通过公开 HTTP API 使用 backend；如果接入其他 Agent，应以
+[HTTP API 文档](docs/backend-api.md) 的接口、引用和错误契约为准。
 
 ## Python 接口
 
@@ -192,7 +189,7 @@ HTTP API；嵌入同一 Python 进程时，可以直接使用公开的类型和 
 
 ## 本地研究 Agent MVP
 
-正式的本地研究工作区位于 `pageindex_agent/`，不导入 PageIndex backend 或参考 Agent。
+正式的本地研究工作区位于 `pageindex_agent/`，不导入 PageIndex backend 的内部实现。
 它通过公开 HTTP API 管理文档和读取证据，用 SQLite 保存会话、turn、回答和引用，并用一张同步
 LangGraph 执行每轮研究。Responses 是默认模型路径；Chat Completions 只有在
 `config/agent.toml` 显式选择 `chat-compatibility` 时启用，不会作为 fallback。

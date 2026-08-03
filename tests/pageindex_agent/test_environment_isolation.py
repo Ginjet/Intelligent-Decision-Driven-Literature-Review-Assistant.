@@ -134,23 +134,9 @@ def test_subprocess_reads_only_selected_environment(tmp_path: Path) -> None:
     assert result.stdout.strip() == "selected|selected-workspace"
 
 
-def test_legacy_backend_and_formal_agent_config_processes_are_isolated(
+def test_backend_and_formal_agent_config_processes_are_isolated(
     tmp_path: Path,
 ) -> None:
-    legacy_config = tmp_path / "legacy-agent.toml"
-    legacy_config.write_text(
-        """
-[model]
-model = "legacy-model"
-base_url = "https://legacy-provider.test/v1"
-wire_api = "chat_completions"
-api_key_env = "LEGACY_AGENT_KEY"
-
-[pageindex]
-base_url = "http://config-default.test"
-""".strip(),
-        encoding="utf-8",
-    )
     backend_config = tmp_path / "pageindex.toml"
     backend_config.write_text(
         "[pageindex.parser]\npdf_parser = 'native'\n",
@@ -180,9 +166,7 @@ vision = false
         encoding="utf-8",
     )
     (tmp_path / ".env").write_text(
-        "PAGEINDEX_AGENT_SENTINEL=legacy\n"
-        "PAGEINDEX_API_BASE_URL=http://shared-backend.test\n"
-        "LEGACY_AGENT_KEY=legacy-secret\n",
+        "PAGEINDEX_API_BASE_URL=http://shared-backend.test\n",
         encoding="utf-8",
     )
     selected = tmp_path / ".env.pageindex"
@@ -197,7 +181,6 @@ vision = false
     inherited = dict(os.environ)
     inherited.update(
         {
-            "PAGEINDEX_AGENT_SENTINEL": "inherited-legacy",
             "PAGEINDEX_SENTINEL": "inherited-selected",
             "PAGEINDEX_WORKSPACE": "inherited-workspace",
         }
@@ -205,34 +188,6 @@ vision = false
     selected_environment = build_isolated_environment(
         selected,
         inherited=inherited,
-    )
-    legacy_environment = {
-        name: value
-        for name, value in os.environ.items()
-        if not name.startswith("PAGEINDEX_")
-    }
-    legacy_environment["PYTHONDONTWRITEBYTECODE"] = "1"
-
-    legacy = _run_config_probe(
-        """
-import json
-import sys
-from pathlib import Path
-from examples.react_agent.config import _load_environment, load_agent_config
-
-source = Path(sys.argv[1])
-environment = _load_environment(source)
-config = load_agent_config(source)
-print(json.dumps({
-    "legacy_sentinel": environment.get("PAGEINDEX_AGENT_SENTINEL"),
-    "selected_sentinel": environment.get("PAGEINDEX_SENTINEL"),
-    "api_base_url": config.pageindex.base_url,
-    "credential_present": bool(config.model.api_key),
-}))
-""".strip(),
-        legacy_config,
-        environment=legacy_environment,
-        cwd=tmp_path,
     )
     backend = _run_config_probe(
         """
@@ -245,7 +200,6 @@ source = Path(sys.argv[1])
 environment = load_project_environment(config_path=source)
 settings = load_settings(default_path=source)
 print(json.dumps({
-    "legacy_sentinel": environment.get("PAGEINDEX_AGENT_SENTINEL"),
     "selected_sentinel": environment.get("PAGEINDEX_SENTINEL"),
     "api_base_url": environment.get("PAGEINDEX_API_BASE_URL"),
     "workspace": environment.get("PAGEINDEX_WORKSPACE"),
@@ -267,7 +221,6 @@ from pageindex_environment import load_environment
 config = load_agent_config(Path(sys.argv[1]))
 environment = load_environment()
 print(json.dumps({
-    "legacy_sentinel": environment.get("PAGEINDEX_AGENT_SENTINEL"),
     "selected_sentinel": environment.get("PAGEINDEX_SENTINEL"),
     "api_base_url": config.pageindex.base_url,
     "credential_present": bool(config.api_key()),
@@ -279,21 +232,13 @@ print(json.dumps({
         cwd=tmp_path,
     )
 
-    assert legacy == {
-        "legacy_sentinel": "legacy",
-        "selected_sentinel": None,
-        "api_base_url": "http://shared-backend.test",
-        "credential_present": True,
-    }
     assert backend == {
-        "legacy_sentinel": None,
         "selected_sentinel": "selected",
         "api_base_url": "http://shared-backend.test",
         "workspace": "selected-workspace",
         "pdf_parser": "native",
     }
     assert formal == {
-        "legacy_sentinel": None,
         "selected_sentinel": "selected",
         "api_base_url": "http://shared-backend.test",
         "credential_present": True,

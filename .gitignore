@@ -24,7 +24,6 @@ dist-*/
 .env.*
 !.env.local.example
 /agent.toml
-/examples/react_agent/agent.toml
 *.pem
 *.key
 *.p12

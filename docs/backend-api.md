@@ -8,12 +8,11 @@ the tree-search strategy, and writes the final answer.
 The backend does **not** provide an answer endpoint. Search mode `tree` is not
 supported; valid search modes are `auto`, `semantic`, `bm25`, and `fusion`.
 
-This document is the stable integration boundary for a new Agent. A client only
+This document is the stable integration boundary for an Agent. A client only
 needs the HTTP API, the JSON request and response shapes, revision-bound refs,
-and the status/error semantics documented below. The implementation in
-`examples/react_agent` is a reference client, not a required runtime or
-orchestration layer. It may share the repository's TOML and `.env` for
-convenience, but another Agent can use its own configuration, model protocol,
+and the status/error semantics documented below. The repository's formal Agent
+UI is implemented separately in `pageindex_agent`; it is not part of this
+backend contract. Another Agent can use its own configuration, model protocol,
 state representation, citation format, and transport client.
 
 ## Agent integration contract

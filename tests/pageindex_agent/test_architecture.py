@@ -6,7 +6,7 @@ from pathlib import Path
 
 def test_formal_agent_does_not_import_reference_or_backend():
     root = Path(__file__).parents[2] / "pageindex_agent"
-    forbidden = {"index_tree", "examples.react_agent", "reference.agent"}
+    forbidden = {"index_tree", "reference.agent"}
     for path in root.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         imports = []

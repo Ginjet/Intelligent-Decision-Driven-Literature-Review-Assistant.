@@ -72,7 +72,6 @@ include = [
     "/docs/backend-api.md",
     "/docs/backend-environment.md",
 "/examples/backend_agent_client.py",
-"/examples/react_agent",
 "/index_tree",
     "/pageindex_agent",
     "/pageindex_environment",
