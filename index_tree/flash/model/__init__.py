@@ -5,26 +5,14 @@ alignment predicates. Coordinate convention follows PDF (origin bottom-left, y i
 storage fields are implementation details; public callers should use the semantic accessors.
 """
 
-import math
-import re
-import unicodedata
-from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Iterator, Optional, Protocol
-
-import regex as regex_module  # supports Unicode \p{...} property classes
-
 from .char_stats import (
-    _SENTENCE_END_CHARS,
-    _MINUS_SIGN_CHARS,
-    _max_nan_propagating,
-    _min_nan_propagating,
+    _max_nan_propagating as _max_nan_propagating,
     char_category,
     is_word_category,
     is_punct_category,
-    _UNICODE_WHITESPACE_CHARS,
-    _trim_unicode_ws,
-    _UNICODE_WHITESPACE_CLASS,
-    _round_half_up_to_int,
+    _trim_unicode_ws as _trim_unicode_ws,
+    _UNICODE_WHITESPACE_CLASS as _UNICODE_WHITESPACE_CLASS,
+    _round_half_up_to_int as _round_half_up_to_int,
     CharStats,
     merge_char_stats,
     letter_count,
@@ -58,21 +46,15 @@ from .rects import (
     x_centers_close,
 )
 from .span_line import (
-    _bold_font_re,
-    _italic_font_re,
-    _font_name_aliases,
-    _subset_prefix_re,
     Span,
     Line,
     append_span,
     last_span,
-    _HasCharCount,
     avg_char_width,
     raw_text_of_line,
     text_of_line,
     avg_char_width2,
-    _ONE_DECIMAL_QUANTUM,
-    _format_half_up_one_decimal,
+    _format_half_up_one_decimal as _format_half_up_one_decimal,
     style_key,
 )
 from .block import (
@@ -84,25 +66,16 @@ from .block import (
     dominant_style_of,
     dominant_font_size,
     is_caps_heavy,
-    is_sentence_like,
+    is_sentence_like as is_sentence_like,
     heading_score,
     case_signal,
     alignment_code,
     block_text,
     deaccented_text,
-    _COMBINING_MARKS,
-    _strip_diacritics,
+    _strip_diacritics as _strip_diacritics,
 )
 from .numbering import (
-    _NUMBERING_PREFIX_RE,
-    _BRACKETED_NUM_RE,
-    _TO_NUMBER_DEC,
-    _TO_NUMBER_INF,
-    _TO_NUMBER_HEX,
-    _TO_NUMBER_OCT,
-    _TO_NUMBER_BIN,
     to_number,
-    _detect_numbering,
     numbering_text,
     numbering_value,
     numbering_kind,

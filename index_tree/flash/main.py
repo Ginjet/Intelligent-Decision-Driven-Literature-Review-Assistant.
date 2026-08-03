@@ -196,7 +196,8 @@ def extract_toc(
     # ----- 7) Title selection ------------------------------------------
     # Title selection and title-echo marking must run before labeled-section
     # detection and heading collection so title blocks are excluded from both.
-    from .classification import bounded_edit_distance, _normalize_text_key
+    from .classification import bounded_edit_distance
+    from .classification.keyword_tables import _normalize_text_key
     doc_title: Optional[str] = None
     title_winner = detect_title(doc)
     if title_winner is not None:
@@ -240,7 +241,7 @@ def extract_toc(
         for block in (page.secondary_slot or []):
             page_lookup[id(block)] = page.page_index
 
-    from .heading_detection import find_section_openers as _find_section_openers
+    from .heading_detection.page_scan import find_section_openers as _find_section_openers
     title_page_idx = title_winner.page.page_index if title_winner is not None else 0
     section_openers = _find_section_openers(doc, title_page_idx)
 
