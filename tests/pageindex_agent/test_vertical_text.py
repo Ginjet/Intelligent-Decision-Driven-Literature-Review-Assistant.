@@ -22,7 +22,7 @@ def test_submit_turn_persists_text_answer_and_evidence_citation(tmp_path):
     application = AgentApplicationService(repository, management, runner, make_runtime())
     conversation = application.create_conversation("Deadline study")
     application.set_scope(conversation.conversation_id, ["doc_1"])
-    progress: list[str] = []
+    progress = []
 
     result = application.submit_turn(conversation.conversation_id, "What is the reporting deadline?", progress.append)
 
@@ -32,7 +32,9 @@ def test_submit_turn_persists_text_answer_and_evidence_citation(tmp_path):
     assert result.citations[0].start_line == 2
     assert "[cite_001]" in result.assistant_content
     assert research.search_scopes == [["doc_1"]]
-    assert progress[0:2] == ["planning", "searching"]
+    assert progress[0].message == "正在理解问题并制定研究计划"
+    assert any(event.message.startswith("正在查询：") for event in progress)
+    assert any(event.kind == "evidence" for event in progress)
     turns, messages = application.history(conversation.conversation_id)
     assert [turn.status for turn in turns] == ["completed"]
     assert [message.role for message in messages] == ["user", "assistant"]

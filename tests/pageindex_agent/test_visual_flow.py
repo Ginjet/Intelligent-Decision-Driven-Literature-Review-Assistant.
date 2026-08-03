@@ -99,6 +99,39 @@ def test_visual_observation_uses_page_citation_without_persisting_bytes():
     assert "iVBORw0KGgo" not in result.model_dump_json()
 
 
+def test_research_progress_reports_safe_evidence_timeline():
+    research = VisualResearch()
+    session = VisualSession()
+    events = []
+    request = TurnRequest(
+        turn_id="turn_1",
+        conversation_id="conv_1",
+        question="What does the chart show?",
+        scope_doc_ids=["doc_1"],
+        documents=[
+            DocumentSummary(
+                doc_id="doc_1",
+                document_revision=REVISION,
+                document_type="pdf",
+                doc_name="report.pdf",
+                page_count=1,
+            )
+        ],
+    )
+
+    result = ResearchTurnRunner(
+        research, lambda: session, max_actions=8, max_no_progress_actions=3
+    ).run(request, progress=events.append)
+    messages = [event.message for event in events]
+
+    assert result.outcome == "answered"
+    assert any(message.startswith("正在查询：") for message in messages)
+    assert any(message.startswith("正在阅读视觉证据：") for message in messages)
+    assert "信息已收集完成，准备组织答案" in messages
+    assert "现在输出结果" in messages
+    assert events[-1].kind == "complete"
+
+
 def test_visual_intent_bootstraps_rendered_evidence_without_forcing_finalization():
     research = VisualResearch()
     session = AutoVisualSession()

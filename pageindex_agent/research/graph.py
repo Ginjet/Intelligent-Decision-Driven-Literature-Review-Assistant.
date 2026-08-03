@@ -9,7 +9,7 @@ from typing import Any, NotRequired, TypedDict
 from langgraph.graph import END, StateGraph
 
 from ..domain import CitationSnapshot, TurnRequest, TurnResult
-from ..ports import ModelTurnSession, PageIndexResearchView
+from ..ports import ModelTurnSession, PageIndexResearchView, ProgressCallback, ProgressEvent
 from .contracts import Clarification, Decision, FinalAnswer, QueryPlan
 from .state import (
     CitationRegistry,
@@ -21,6 +21,106 @@ from .tools import ResearchTools
 
 
 _EXPLICIT_PAGE_RE = re.compile(r"\b(?:physical\s+)?page\s+(\d+)\b", re.IGNORECASE)
+
+
+def _emit(progress: ProgressCallback, kind: str, message: str) -> None:
+    progress(ProgressEvent(kind=kind, message=message))
+
+
+def _page_labels(
+    context: ResearchContext | None, page_ids: object
+) -> tuple[str, list[int]]:
+    if context is None or not isinstance(page_ids, list):
+        return "", []
+    labels: list[str] = []
+    pages: list[int] = []
+    for page_id in page_ids:
+        if not isinstance(page_id, str):
+            continue
+        ref = context.page_refs.get(page_id)
+        if not isinstance(ref, Mapping):
+            continue
+        physical_page = ref.get("physical_page")
+        if not isinstance(physical_page, int):
+            continue
+        pages.append(physical_page)
+        labels.append(
+            f"{context.document_name(str(ref.get('doc_id', 'document')))} 第 {physical_page} 页"
+        )
+    return "、".join(labels), pages
+
+
+def _tool_start_message(
+    name: str, arguments: Mapping[str, Any], context: ResearchContext | None
+) -> str:
+    if name == "search_documents":
+        return f"正在查询：{str(arguments.get('query', '')).strip()}"
+    if name == "inspect_more_candidates":
+        return f"正在扩大候选范围：再检查 {arguments.get('count', 0)} 个候选"
+    if name == "read_node_evidence":
+        values = arguments.get("candidate_ids")
+        count = len(values) if isinstance(values, list) else 0
+        return f"正在读取 {count} 个候选节点的文本和页面证据"
+    if name == "read_node_descriptors":
+        values = arguments.get("candidate_ids")
+        count = len(values) if isinstance(values, list) else 0
+        return f"正在检查 {count} 个候选节点的摘要和图表线索"
+    if name == "read_document_tree":
+        doc_id = arguments.get("doc_id", "document")
+        document_name = context.document_name(str(doc_id)) if context else str(doc_id)
+        return f"正在查看文档结构：{document_name}"
+    if name == "read_node_guide":
+        return "正在检查候选节点的父子结构"
+    if name == "explore_page_window":
+        return "正在查找候选节点附近的页面"
+    if name == "view_pages":
+        labels, _pages = _page_labels(context, arguments.get("page_ids"))
+        return f"正在阅读视觉证据：{labels or '候选页面'}"
+    if name == "view_assets":
+        values = arguments.get("asset_ids")
+        count = len(values) if isinstance(values, list) else 0
+        return f"正在阅读提取的图表或图片证据：{count} 项"
+    return "正在执行研究步骤"
+
+
+def _tool_result_message(
+    name: str, result: Mapping[str, Any], context: ResearchContext
+) -> tuple[str, str]:
+    error = result.get("error")
+    if isinstance(error, Mapping):
+        return "error", "这一步没有获得新证据，正在调整研究范围"
+
+    if name == "search_documents":
+        visible = result.get("candidate_ids")
+        total = result.get("candidate_pool_size", len(visible) if isinstance(visible, list) else 0)
+        return "checkpoint", f"已找到 {len(visible) if isinstance(visible, list) else 0} 个候选节点，候选池共 {total} 个"
+    if name == "inspect_more_candidates":
+        candidates = result.get("candidates")
+        remaining = result.get("remaining", 0)
+        return "checkpoint", f"已新增 {len(candidates) if isinstance(candidates, list) else 0} 个候选，剩余 {remaining} 个待检查"
+    if name == "read_node_descriptors":
+        descriptors = result.get("descriptors")
+        return "checkpoint", f"已读取 {len(descriptors) if isinstance(descriptors, list) else 0} 个节点摘要和视觉线索"
+    if name == "read_node_guide":
+        return "checkpoint", "已完成一轮节点层级核对"
+    if name == "read_document_tree":
+        return "checkpoint", "已完成一轮文档结构核对"
+    if name == "explore_page_window":
+        page_ids = result.get("page_ids")
+        return "checkpoint", f"已发现 {len(page_ids) if isinstance(page_ids, list) else 0} 个相邻页面候选"
+    if name == "view_pages":
+        images = result.get("images")
+        message = f"已获得 {len(images) if isinstance(images, list) else 0} 条视觉证据"
+        return "evidence", message
+    if name == "view_assets":
+        images = result.get("images")
+        message = f"已获得 {len(images) if isinstance(images, list) else 0} 条图像或表格证据"
+        return "evidence", message
+    if name == "read_node_evidence":
+        observations = result.get("observations")
+        count = len(observations) if isinstance(observations, list) else 0
+        return "evidence", f"已读取 {count} 条可引用证据"
+    return "checkpoint", "已完成当前研究步骤"
 
 
 def _explicit_page_id(context: ResearchContext) -> str | None:
@@ -67,15 +167,15 @@ class ResearchTurnRunner:
         self.max_actions = max_actions
         self.max_no_progress_actions = max_no_progress_actions
 
-    def run(self, request: TurnRequest, progress: Callable[[str], None] | None = None) -> TurnResult:
+    def run(self, request: TurnRequest, progress: ProgressCallback | None = None) -> TurnResult:
         session = self.session_factory()
         context = ResearchContext.create(request)
         tools = ResearchTools(self.view, context, vision=bool(getattr(session, "vision", False)))
         context.vision_enabled = tools.vision
-        progress = progress or (lambda _stage: None)
+        progress = progress or (lambda _event: None)
 
         def plan_node(state: _GraphState) -> dict[str, Any]:
-            progress("planning")
+            _emit(progress, "phase", "正在理解问题并制定研究计划")
             try:
                 response = session.plan_or_clarify(request)
             except Exception as exc:
@@ -83,18 +183,31 @@ class ResearchTurnRunner:
                     raise
                 response = self._repair(session, "plan", exc)
             if isinstance(response, Clarification):
+                _emit(progress, "checkpoint", "问题需要先澄清，暂时无法开始检索")
                 return {"clarification": response}
             if not isinstance(response, QueryPlan):
                 raise ResearchContractError("invalid_model_output", "The model returned an invalid research plan.")
+            _emit(
+                progress,
+                "checkpoint",
+                f"研究目标已拆分为 {len(response.required_aspects)} 个待核对方面",
+            )
             return {"plan": response}
 
         def bootstrap_node(state: _GraphState) -> dict[str, Any]:
-            progress("searching")
+            _emit(progress, "phase", "正在准备初始检索")
             plan = state.get("plan")
             if plan is None:
                 raise ResearchContractError("invalid_model_output", "A research plan is required.")
             context.action_count += 1
-            result = self._execute_tool(tools, "search_documents", {"query": plan.standalone_query}, session, context=context)
+            result = self._execute_tool(
+                tools,
+                "search_documents",
+                {"query": plan.standalone_query},
+                session,
+                context=context,
+                progress=progress,
+            )
             tool_results = [result]
             explicit_page_id = (
                 _explicit_page_id(context)
@@ -110,6 +223,7 @@ class ResearchTurnRunner:
                         {"page_ids": [explicit_page_id]},
                         session,
                         context=context,
+                        progress=progress,
                     )
                 )
             elif (
@@ -125,6 +239,7 @@ class ResearchTurnRunner:
                     {"candidate_ids": result["candidate_ids"][:1]},
                     session,
                     context=context,
+                    progress=progress,
                 )
                 tool_results.append(window)
                 page_ids = window.get("page_ids")
@@ -138,6 +253,7 @@ class ResearchTurnRunner:
                             {"page_ids": [anchor_page]},
                             session,
                             context=context,
+                            progress=progress,
                         )
                     )
             context.no_progress_count = 0 if result.get("candidate_ids") else 1
@@ -148,7 +264,13 @@ class ResearchTurnRunner:
             return {"tool_results": tool_results, "must_finalize": must_finalize}
 
         def decide_node(state: _GraphState) -> dict[str, Any]:
-            progress("finalizing" if state.get("must_finalize") else "reading")
+            _emit(
+                progress,
+                "phase",
+                "正在核对信息是否足够，准备收尾"
+                if state.get("must_finalize")
+                else "正在判断还需要查询什么信息",
+            )
             model_context = context.model_context(state.get("plan"))
             model_context["tools"] = tools.schemas() if not state.get("must_finalize") else []
             model_context["tool_results"] = state.get("tool_results", [])
@@ -173,6 +295,12 @@ class ResearchTurnRunner:
                         missing_aspects=["additional evidence"],
                     ),
                 )
+            if decision.action == "tool":
+                _emit(progress, "checkpoint", "证据仍需补充，继续核查相关信息")
+            elif decision.final_answer is not None and decision.final_answer.status == "answered":
+                _emit(progress, "checkpoint", "信息已收集完成，准备组织答案")
+            else:
+                _emit(progress, "checkpoint", "当前证据不足，准备说明限制")
             return {"decision": decision}
 
         def execute_node(state: _GraphState) -> dict[str, Any]:
@@ -186,7 +314,12 @@ class ResearchTurnRunner:
                 context.action_count += 1
                 results.append(
                     self._execute_tool(
-                        tools, call.name, call.arguments, session, context=context
+                        tools,
+                        call.name,
+                        call.arguments,
+                        session,
+                        context=context,
+                        progress=progress,
                     )
                 )
                 if results[-1].get("made_progress") is True or results[-1].get("observations"):
@@ -197,6 +330,8 @@ class ResearchTurnRunner:
 
         def limits_node(_state: _GraphState) -> dict[str, Any]:
             must_finalize = context.action_count >= self.max_actions or context.no_progress_count >= self.max_no_progress_actions
+            if must_finalize:
+                _emit(progress, "checkpoint", "已达到研究边界，正在收尾")
             return {"must_finalize": must_finalize}
 
         def validate_node(state: _GraphState) -> dict[str, Any]:
@@ -206,6 +341,7 @@ class ResearchTurnRunner:
             decision = state.get("decision")
             if decision is None or decision.final_answer is None:
                 raise ResearchContractError("invalid_model_output", "The model did not return a final answer.")
+            _emit(progress, "output", "现在输出结果")
             answer = decision.final_answer
             citations: list[CitationSnapshot] = []
             if answer.status == "answered":
@@ -270,7 +406,7 @@ class ResearchTurnRunner:
             result = final_state.get("result")
             if not isinstance(result, TurnResult):
                 raise ResearchContractError("invalid_model_output", "The research graph returned no result.")
-            progress("completed")
+            _emit(progress, "complete", "研究完成")
             return result
         finally:
             close = getattr(session, "close", None)
@@ -295,7 +431,10 @@ class ResearchTurnRunner:
         session: ModelTurnSession,
         *,
         context: ResearchContext | None = None,
+        progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
+        if progress is not None:
+            _emit(progress, "action", _tool_start_message(name, arguments, context))
         try:
             result = tools.execute(name, arguments)
         except ResearchContractError as exc:
@@ -307,6 +446,8 @@ class ResearchTurnRunner:
             }
             if context is not None:
                 context.record_tool_result(name, result)
+            if progress is not None:
+                _emit(progress, "error", "这一步没有获得新证据，正在调整研究范围")
             return result
         images = result.pop("images", []) if isinstance(result, dict) else []
         sanitized_images: list[dict[str, Any]] = []
@@ -326,6 +467,9 @@ class ResearchTurnRunner:
             result["images"] = sanitized_images
         if context is not None:
             context.record_tool_result(name, result)
+            kind, message = _tool_result_message(name, result, context)
+            if progress is not None:
+                _emit(progress, kind, message)
         return result
 
 

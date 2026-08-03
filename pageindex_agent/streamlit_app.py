@@ -10,6 +10,7 @@ from pageindex_agent.application import AgentApplicationService
 from pageindex_agent.bootstrap import build_application
 from pageindex_agent.config import ConfigError
 from pageindex_agent.domain import PublicFailure, TurnResult
+from pageindex_agent.ports import ProgressEvent
 
 
 _PROGRESS_LABELS = {
@@ -26,27 +27,34 @@ def _progress_label(stage: str) -> str:
 
 
 def _run_live_turn(
-    operation: Callable[[Callable[[str], None]], TurnResult | PublicFailure],
+    operation: Callable[[Callable[[ProgressEvent], None]], TurnResult | PublicFailure],
 ) -> TurnResult | PublicFailure:
     with st.chat_message("assistant"):
         status = st.status("正在准备研究", expanded=True)
+        timeline = st.empty()
+        events: list[str] = []
 
-        def progress(stage: str) -> None:
-            if stage == "completed":
-                status.update(
-                    label=_progress_label(stage), state="complete", expanded=False
+        def progress(event: ProgressEvent) -> None:
+            message = event.message
+            if not events or events[-1] != message:
+                events.append(message)
+                timeline.markdown(
+                    "\n".join(f"{index}. {item}" for index, item in enumerate(events, 1))
                 )
-                return
-            status.update(
-                label=_progress_label(stage), state="running", expanded=True
-            )
+            if event.kind == "complete":
+                status.update(label=message, state="complete", expanded=False)
+            elif event.kind == "error":
+                status.update(label=message, state="error", expanded=True)
+            else:
+                status.update(label=message, state="running", expanded=True)
 
         result = operation(progress)
         if isinstance(result, PublicFailure):
             status.update(label="研究失败", state="error", expanded=True)
             st.error(result.public_message)
         else:
-            status.update(label="研究完成", state="complete", expanded=False)
+            if not events or events[-1] != "研究完成":
+                progress(ProgressEvent(kind="complete", message="研究完成"))
             st.markdown(result.assistant_content)
     return result
 

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .domain import Conversation, DocumentSummary, Message, PublicFailure, TurnRecord, TurnRequest, TurnResult
-from .ports import ConversationRepository, PageIndexManagementView, TurnRunner
+from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, TurnRunner
 
 
 class AgentApplicationService:
@@ -91,7 +91,7 @@ class AgentApplicationService:
             result.append(message.model_copy(update={"citations": citations}))
         return result
 
-    def submit_turn(self, conversation_id: str, question: str, progress: Callable[[str], None] | None = None, *, retry_of_turn_id: str | None = None) -> TurnResult | PublicFailure:
+    def submit_turn(self, conversation_id: str, question: str, progress: ProgressCallback | None = None, *, retry_of_turn_id: str | None = None) -> TurnResult | PublicFailure:
         conversation = self.get_conversation(conversation_id)
         question = question.strip()
         if not question:
@@ -111,7 +111,7 @@ class AgentApplicationService:
         self.repository.complete_turn(turn.turn_id, result)
         return result
 
-    def retry_turn(self, turn_id: str, progress: Callable[[str], None] | None = None) -> TurnResult | PublicFailure:
+    def retry_turn(self, turn_id: str, progress: ProgressCallback | None = None) -> TurnResult | PublicFailure:
         turn = self.repository.get_turn(turn_id)
         if turn is None:
             raise KeyError(turn_id)

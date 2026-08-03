@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal
 from typing import Any, Protocol
 
 from .domain import (
@@ -15,6 +17,15 @@ from .domain import (
     TurnRequest,
     TurnResult,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressEvent:
+    kind: Literal["phase", "action", "evidence", "checkpoint", "output", "complete", "error"]
+    message: str
+
+
+ProgressCallback = Callable[[ProgressEvent], None]
 
 
 class ConversationRepository(Protocol):
@@ -106,7 +117,7 @@ class ModelTurnSession(Protocol):
 
 
 class TurnRunner(Protocol):
-    def run(self, request: TurnRequest, progress: Callable[[str], None] | None = None) -> TurnResult: ...
+    def run(self, request: TurnRequest, progress: ProgressCallback | None = None) -> TurnResult: ...
 
 
 __all__ = [
@@ -114,5 +125,7 @@ __all__ = [
     "ModelTurnSession",
     "PageIndexManagementView",
     "PageIndexResearchView",
+    "ProgressCallback",
+    "ProgressEvent",
     "TurnRunner",
 ]
