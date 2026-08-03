@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from pageindex_agent.config import ModelProfile
-from pageindex_agent.infrastructure.model_adapter import _DECISION_SCHEMA, _PLAN_SCHEMA
+from pageindex_agent.infrastructure.model_adapter import ModelAdapter, _DECISION_SCHEMA, _PLAN_SCHEMA
 from pageindex_agent.infrastructure import openai_transport
 from pageindex_agent.infrastructure.openai_transport import OpenAITransport, ProviderError
 
@@ -92,6 +92,21 @@ def test_default_openai_client_disables_implicit_retries(monkeypatch: pytest.Mon
 
     assert captured["timeout"] == 45
     assert captured["max_retries"] == 0
+
+
+def test_model_adapter_forwards_retry_policy_to_transport():
+    api = ResponsesAPI()
+    adapter = ModelAdapter(
+        ModelProfile(model="gpt-test"),
+        "key",
+        client=SimpleNamespace(responses=api),
+        timeout_seconds=45,
+        retry_attempts=2,
+        retry_backoff_seconds=0.25,
+    )
+
+    assert adapter.transport.retry_attempts == 2
+    assert adapter.transport.retry_backoff_seconds == 0.25
 
 
 def test_transport_retries_failed_provider_calls_with_bounded_attempts():

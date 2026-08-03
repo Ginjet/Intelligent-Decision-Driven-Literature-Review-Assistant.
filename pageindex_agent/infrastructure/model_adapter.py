@@ -158,9 +158,25 @@ class ModelTurnSession:
 
 
 class ModelAdapter:
-    def __init__(self, profile: ModelProfile, api_key: str, *, client: Any | None = None, timeout_seconds: float = 120):
+    def __init__(
+        self,
+        profile: ModelProfile,
+        api_key: str,
+        *,
+        client: Any | None = None,
+        timeout_seconds: float = 120,
+        retry_attempts: int = 3,
+        retry_backoff_seconds: float = 1.0,
+    ):
         self.profile = profile
-        self.transport = OpenAITransport(profile, api_key, client=client, timeout_seconds=timeout_seconds)
+        self.transport = OpenAITransport(
+            profile,
+            api_key,
+            client=client,
+            timeout_seconds=timeout_seconds,
+            retry_attempts=retry_attempts,
+            retry_backoff_seconds=retry_backoff_seconds,
+        )
 
     def new_session(self) -> ModelTurnSession:
         return ModelTurnSession(self.transport, self.profile)
