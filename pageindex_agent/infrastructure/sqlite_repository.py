@@ -6,7 +6,9 @@ import json
 import sqlite3
 import uuid
 from collections.abc import Sequence
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 
 from ..domain import (
     CitationSnapshot,
@@ -57,16 +59,27 @@ CREATE TABLE IF NOT EXISTS messages (
 """
 
 
+def _database_locked(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class SQLiteConversationRepository:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(self.path)
+        self._lock = RLock()
+        self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._connection.executescript(SCHEMA)
         self._connection.commit()
 
+    @_database_locked
     def close(self) -> None:
         self._connection.close()
 
@@ -81,6 +94,7 @@ class SQLiteConversationRepository:
             updated_at=row["updated_at"],
         )
 
+    @_database_locked
     def create_conversation(self, title: str) -> Conversation:
         title = title.strip() or "New research"
         now = utc_now()
@@ -97,12 +111,14 @@ class SQLiteConversationRepository:
             )
         return conversation
 
+    @_database_locked
     def list_conversations(self) -> list[Conversation]:
         rows = self._connection.execute(
             "SELECT * FROM conversations ORDER BY updated_at DESC, conversation_id"
         ).fetchall()
         return [self._conversation(row) for row in rows if row is not None]
 
+    @_database_locked
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         return self._conversation(
             self._connection.execute(
@@ -110,6 +126,7 @@ class SQLiteConversationRepository:
             ).fetchone()
         )
 
+    @_database_locked
     def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
         if not title.strip():
             raise ValueError("Conversation title cannot be empty")
@@ -122,10 +139,12 @@ class SQLiteConversationRepository:
                 raise KeyError(conversation_id)
         return self.get_conversation(conversation_id)  # type: ignore[return-value]
 
+    @_database_locked
     def delete_conversation(self, conversation_id: str) -> None:
         with self._connection:
             self._connection.execute("DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,))
 
+    @_database_locked
     def set_scope(self, conversation_id: str, doc_ids: Sequence[str]) -> Conversation:
         unique_ids = list(dict.fromkeys(doc_id.strip() for doc_id in doc_ids if doc_id.strip()))
         with self._connection:
@@ -137,6 +156,7 @@ class SQLiteConversationRepository:
                 raise KeyError(conversation_id)
         return self.get_conversation(conversation_id)  # type: ignore[return-value]
 
+    @_database_locked
     def remove_doc_from_scopes(self, doc_id: str) -> None:
         rows = self._connection.execute("SELECT conversation_id, scope_doc_ids_json FROM conversations").fetchall()
         with self._connection:
@@ -147,6 +167,7 @@ class SQLiteConversationRepository:
                     (json.dumps(scope), utc_now(), row["conversation_id"]),
                 )
 
+    @_database_locked
     def begin_turn(
         self,
         conversation_id: str,
@@ -207,9 +228,11 @@ class SQLiteConversationRepository:
             finished_at=row["finished_at"],
         )
 
+    @_database_locked
     def get_turn(self, turn_id: str) -> TurnRecord | None:
         return self._turn(self._connection.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,)).fetchone())
 
+    @_database_locked
     def complete_turn(self, turn_id: str, result: TurnResult) -> TurnRecord:
         now = utc_now()
         with self._connection:
@@ -227,6 +250,7 @@ class SQLiteConversationRepository:
             self._connection.execute("UPDATE conversations SET updated_at=? WHERE conversation_id=?", (now, row["conversation_id"]))
         return self.get_turn(turn_id)  # type: ignore[return-value]
 
+    @_database_locked
     def fail_turn(self, turn_id: str, failure: PublicFailure) -> TurnRecord:
         now = utc_now()
         with self._connection:
@@ -238,6 +262,7 @@ class SQLiteConversationRepository:
                 raise KeyError(turn_id)
         return self.get_turn(turn_id)  # type: ignore[return-value]
 
+    @_database_locked
     def mark_running_interrupted(self) -> int:
         now = utc_now()
         with self._connection:
@@ -259,9 +284,11 @@ class SQLiteConversationRepository:
             created_at=row["created_at"],
         )
 
+    @_database_locked
     def get_user_message(self, turn_id: str) -> Message | None:
         return self._message(self._connection.execute("SELECT * FROM messages WHERE turn_id=? AND role='user'", (turn_id,)).fetchone())
 
+    @_database_locked
     def list_messages(self, conversation_id: str) -> list[Message]:
         rows = self._connection.execute(
             "SELECT m.* FROM messages m JOIN turns t ON t.turn_id=m.turn_id WHERE t.conversation_id=? ORDER BY t.turn_number, CASE WHEN m.role='user' THEN 0 ELSE 1 END, m.created_at, m.message_id",
@@ -269,10 +296,12 @@ class SQLiteConversationRepository:
         ).fetchall()
         return [message for row in rows if (message := self._message(row)) is not None]
 
+    @_database_locked
     def list_turns(self, conversation_id: str) -> list[TurnRecord]:
         rows = self._connection.execute("SELECT * FROM turns WHERE conversation_id=? ORDER BY turn_number", (conversation_id,)).fetchall()
         return [turn for row in rows if (turn := self._turn(row)) is not None]
 
+    @_database_locked
     def recent_completed_turns(self, conversation_id: str, max_turns: int, max_chars: int) -> list[RecentTurn]:
         rows = self._connection.execute(
             "SELECT * FROM turns WHERE conversation_id=? AND status='completed' ORDER BY turn_number DESC LIMIT ?",
