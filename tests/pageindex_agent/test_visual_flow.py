@@ -114,6 +114,96 @@ def test_visual_intent_bootstraps_rendered_evidence_without_forcing_finalization
     assert session.saw_attachment
 
 
+class RepeatedVisualCitationSession:
+    vision = True
+
+    def __init__(self):
+        self.step = 0
+        self.attachments = {}
+
+    def plan_or_clarify(self, request):
+        return QueryPlan(
+            standalone_query=request.question,
+            required_aspects=["chart"],
+            visual_intent=False,
+        )
+
+    def decide(self, request, context, *, must_finalize=False):
+        self.step += 1
+        if self.step == 1:
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id="read",
+                        name="read_node_evidence",
+                        arguments={"candidate_ids": ["cand_001"]},
+                    )
+                ],
+            )
+        if self.step in {2, 3}:
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id=f"view-{self.step}",
+                        name="view_pages",
+                        arguments={"page_ids": ["page_001"]},
+                    )
+                ],
+            )
+        return Decision(
+            action="answer",
+            final_answer=FinalAnswer(
+                status="answered",
+                answer_blocks=[
+                    AnswerBlock(
+                        text="The chart is on the page.",
+                        evidence_ids=["obs_002"],
+                    ),
+                    AnswerBlock(
+                        text="The chart contains the reported values.",
+                        evidence_ids=["obs_003"],
+                    ),
+                ],
+                covered_aspects=["chart"],
+            ),
+        )
+
+    def add_attachment(self, attachment_ref, media_type, data_base64):
+        self.attachments[attachment_ref] = media_type
+
+    def close(self):
+        self.attachments.clear()
+
+
+def test_repeated_page_citations_are_rendered_once_in_result_list():
+    request = TurnRequest(
+        turn_id="turn_1",
+        conversation_id="conv_1",
+        question="Describe the chart.",
+        scope_doc_ids=["doc_1"],
+        documents=[
+            DocumentSummary(
+                doc_id="doc_1",
+                document_revision=REVISION,
+                document_type="pdf",
+                doc_name="report.pdf",
+                page_count=1,
+            )
+        ],
+    )
+    session = RepeatedVisualCitationSession()
+
+    result = ResearchTurnRunner(
+        VisualResearch(), lambda: session, max_actions=8, max_no_progress_actions=3
+    ).run(request)
+
+    assert len(result.citations) == 1
+    assert result.citations[0].physical_page == 1
+    assert result.assistant_content.count("[cite_001]") == 2
+
+
 class MultiPageVisualResearch(VisualResearch):
     def search(self, query, doc_ids, *, levels=None, top_k=20):
         return {

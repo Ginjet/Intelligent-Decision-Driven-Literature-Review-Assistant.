@@ -115,14 +115,30 @@ class CitationRegistry:
     def __init__(self, observations: ObservationRegistry):
         self.observations = observations
         self._by_observation: dict[str, CitationSnapshot] = {}
+        self._by_identity: dict[tuple[object, ...], CitationSnapshot] = {}
+
+    @staticmethod
+    def _identity(source_kind: str, ref: Mapping[str, Any]) -> tuple[object, ...]:
+        """Use the public locator, not the observation ID, as citation identity."""
+
+        return (
+            source_kind,
+            ref.get("doc_id"),
+            ref.get("document_revision"),
+            ref.get("physical_page"),
+            ref.get("start_line"),
+            ref.get("end_line"),
+            ref.get("asset_id"),
+        )
 
     def citations_for(self, evidence_ids: list[str]) -> list[CitationSnapshot]:
         citations: list[CitationSnapshot] = []
-        seen: set[str] = set()
+        seen_evidence_ids: set[str] = set()
+        seen_citation_ids: set[str] = set()
         for evidence_id in evidence_ids:
-            if evidence_id in seen:
+            if evidence_id in seen_evidence_ids:
                 continue
-            seen.add(evidence_id)
+            seen_evidence_ids.add(evidence_id)
             try:
                 observation = self.observations.items[evidence_id]
             except KeyError as exc:
@@ -130,8 +146,11 @@ class CitationRegistry:
             ref = observation.source_ref
             citation = self._by_observation.get(evidence_id)
             if citation is None:
+                identity = self._identity(observation.source_kind, ref)
+                citation = self._by_identity.get(identity)
+            if citation is None:
                 citation = CitationSnapshot(
-                    citation_id=f"cite_{len(self._by_observation) + 1:03d}",
+                    citation_id=f"cite_{len(self._by_identity) + 1:03d}",
                     doc_id=str(ref["doc_id"]),
                     document_revision=str(ref["document_revision"]),
                     document_name=observation.document_name,
@@ -143,7 +162,11 @@ class CitationRegistry:
                     asset_id=ref.get("asset_id"),
                     availability="current",
                 )
-                self._by_observation[evidence_id] = citation
+                self._by_identity[self._identity(observation.source_kind, ref)] = citation
+            self._by_observation[evidence_id] = citation
+            if citation.citation_id in seen_citation_ids:
+                continue
+            seen_citation_ids.add(citation.citation_id)
             citations.append(citation)
         return citations
 

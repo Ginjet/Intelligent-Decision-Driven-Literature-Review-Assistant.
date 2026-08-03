@@ -26,6 +26,35 @@ def test_only_registered_observations_can_be_cited():
     assert registry.citations_for([observation.observation_id])[0].source_kind == "markdown_lines"
 
 
+def test_same_source_identity_is_deduplicated_across_observations():
+    observations = ObservationRegistry()
+    registry = CitationRegistry(observations)
+    source = {
+        "doc_id": "doc_1",
+        "document_revision": REVISION,
+        "physical_page": 2,
+    }
+    first = observations.add(
+        source_kind="rendered_page",
+        source_ref=source,
+        text="first render",
+        document_name="report.pdf",
+    )
+    second = observations.add(
+        source_kind="rendered_page",
+        source_ref=source,
+        text="second render",
+        document_name="report.pdf",
+    )
+
+    citations = registry.citations_for(
+        [first.observation_id, second.observation_id]
+    )
+
+    assert len(citations) == 1
+    assert citations[0].citation_id == "cite_001"
+
+
 def test_navigation_candidates_and_visual_tools_do_not_become_evidence():
     from pageindex_agent.domain import DocumentSummary, TurnRequest
 

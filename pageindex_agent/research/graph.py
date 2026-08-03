@@ -208,9 +208,13 @@ class ResearchTurnRunner:
                     raise ResearchContractError("invalid_model_output", "An answered result requires answer blocks.")
                 registry = CitationRegistry(context.observations)
                 rendered: list[str] = []
+                citation_ids: set[str] = set()
                 for block in answer.answer_blocks:
                     block_citations = registry.citations_for(block.evidence_ids)
-                    citations.extend(block_citations)
+                    for citation in block_citations:
+                        if citation.citation_id not in citation_ids:
+                            citation_ids.add(citation.citation_id)
+                            citations.append(citation)
                     markers = " ".join(f"[{citation.citation_id}]" for citation in block_citations)
                     rendered.append(f"{block.text} {markers}".strip())
                 content = "\n\n".join(rendered)
