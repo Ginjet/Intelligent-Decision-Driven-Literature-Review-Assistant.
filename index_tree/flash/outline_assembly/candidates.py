@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .style_context import StyleCluster
+
 from ..model import (
     heading_score, first_span_of, block_text, dominant_style_of, dominant_font_size, Block,
 )
@@ -241,7 +246,6 @@ def has_style_neighbor(style: "StyleCluster", other_heading_candidate: HeadingCa
     if style.secondary_slot is None:
         return False
     # SortedKeyList walk
-    target_key = (candidate_score, heading_order_key(other_heading_candidate))
     idx = style.secondary_slot.bisect_right(other_heading_candidate)
     for scan_index in range(idx, len(style.secondary_slot)):
         if fcheck(style.secondary_slot[scan_index]):

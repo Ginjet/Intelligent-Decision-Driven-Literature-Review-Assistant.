@@ -348,10 +348,6 @@ def detect_heading_with_body(page_scan: PageScanState, other_block: Block) -> Op
     # When there is no above block, the infinite gap is sufficient for this
     # branch and later above-block checks must remain guarded.
     if first_anchor is not None:
-        cond_outer = (
-            first_anchor.measure_slot
-            and not first_anchor_span(next_token).measure_slot if next_token is not None else False
-        )
         # First-line anchor, second-line anchor, gap, neighbor, and punctuation
         # checks together identify a centered heading prefix.
         if (first_anchor.measure_slot

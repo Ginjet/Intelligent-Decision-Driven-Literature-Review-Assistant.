@@ -24,9 +24,10 @@ from .outline_assembly import (
 )
 from .parser_pdfium_charlevel import parse_charlevel_meta
 from .phases import assign_reading_order, PageView, process_page
-PageView = PageView  # re-export for type hints
 from .stats import compute_doc_stats
 from .title import detect_title
+
+PageView = PageView  # re-export for type hints
 
 
 # --------------------------------------------------------------------------- #

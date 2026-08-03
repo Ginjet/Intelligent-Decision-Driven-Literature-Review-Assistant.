@@ -40,7 +40,6 @@ def _extract_raw_chars(page, text_page) -> tuple[list[dict], list[dict]]:
         # really contain chr(0) for extension-font pieces at code 0, and the
         # textpage char carries normal geometry. Skipping it lost the char AND desynced
         # the unicode walk's object pairing around it.
-        ch_str = chr(codepoint)
         is_gen = bool(pdfium_c.FPDFText_IsGenerated(text_page, index_value))
         # PDFium inserts is_generated chars as layout placeholders for
         # Td/Tm jumps with no literal content-stream char (typically
@@ -65,8 +64,10 @@ def _extract_raw_chars(page, text_page) -> tuple[list[dict], list[dict]]:
         # with sub-pt gaps, where origin x falls inside the wrong obj's
         # tolerance window). Using bbox center gives unambiguous
         # containment.
-        char_left_box = ctypes.c_double(0); char_right_box = ctypes.c_double(0)
-        value = ctypes.c_double(0); char_top_box = ctypes.c_double(0)
+        char_left_box = ctypes.c_double(0)
+        char_right_box = ctypes.c_double(0)
+        value = ctypes.c_double(0)
+        char_top_box = ctypes.c_double(0)
         pdfium_c.FPDFText_GetCharBox(
             text_page, index_value,
             ctypes.byref(char_left_box), ctypes.byref(char_right_box),

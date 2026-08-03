@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import regex as regex_module  # Unicode \p{...} property classes.
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .caption_regions import CaptionEntry
 from ..model import (
     _trim_unicode_ws,
     Line,

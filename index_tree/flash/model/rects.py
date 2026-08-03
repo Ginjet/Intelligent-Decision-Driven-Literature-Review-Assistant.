@@ -210,9 +210,12 @@ def center_aligned(primary_item: Bounded, secondary_item: Bounded, candidate_ite
     """Return whether two boxes are center-aligned within the tolerance. Their left and right edge offsets must have opposite signs, then pass the center-distance tolerance."""
     reference_item = primary_item.left_edge() - secondary_item.left_edge()
     entry_item = primary_item.right_edge() - secondary_item.right_edge()
+
     def sign(signed_delta):
-        if signed_delta > 0: return 1
-        if signed_delta < 0: return -1
+        if signed_delta > 0:
+            return 1
+        if signed_delta < 0:
+            return -1
         return 0
     if sign(reference_item) != -sign(entry_item):
         return False
