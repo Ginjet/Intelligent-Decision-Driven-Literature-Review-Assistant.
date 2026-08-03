@@ -8,23 +8,14 @@ from typing import Optional
 from sortedcontainers import SortedKeyList
 
 from ..model import (
-    _UNICODE_WHITESPACE_CLASS,
-    avg_char_width2,
     Span,
-    magnitude_ratio,
     same_x_extent,
     same_y_extent,
     append_span,
     last_span,
-    avg_char_width,
-    raw_text_of_line,
-    text_of_line,
     reading_order_key,
     left_edge_key,
-    numbering_kind,
     Line,
-    letter_count,
-    is_upper_dominant,
 )
 
 from .merge_rules import (

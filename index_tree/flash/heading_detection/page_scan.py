@@ -3,20 +3,15 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
-from ..outline_assembly import HeadingCandidate, OutlineNode
-from ..labels import is_uppercase_dominant, trie_matches_all, advance_past_line, skip_bracketed_word, token_case_signal, format_caption_label, CaptionEntry, extract_structural_number
+from typing import Optional
+from ..outline_assembly import HeadingCandidate
+from ..labels import trie_matches_all, advance_past_line
 from ..model import (
-    _UNICODE_WHITESPACE_CLASS,
-    _strip_diacritics,
-    _trim_unicode_ws,
-    style_key, magnitude_ratio, same_x_extent, same_y_extent, y_overlaps, left_aligned, right_aligned, center_aligned, x_aligned, x_centers_close, to_number,
-    last_span, avg_char_width, raw_text_of_line, heading_score, numbering_text, numbering_value, numbering_kind, Line, last_line_of, first_span_of, is_word_category, block_text, is_punct_category, deaccented_text, letter_count, punct_count, dominant_style_of,
-    info_weight, dominant_font_size, is_upper_dominant, is_caps_heavy, CharStats, alignment_code, Block,
+    style_key, center_aligned, x_aligned, last_span, heading_score, last_line_of, first_span_of, letter_count, info_weight, is_upper_dominant, Block,
 )
 from ..tokens import (
-    is_trimmable_token, token_numeric_value, Token, TokenView, wrap_tokens, enumerate_tokens, last_token, trie_prefix_match, strip_trie_match, strip_leading_if_in, COMMA_CHARS, strip_trailing_comma, first_token, trim_trailing_punct, set_case_fold, TrieConfig, build_trie, tokenize_block,
-    trie_full_match, last_token_anchor, first_anchor_span, is_char_token, is_word_token,
+    token_numeric_value, first_token, tokenize_block,
+    trie_full_match, is_char_token, is_word_token,
 )
 
 from .keyword_tables import (
@@ -297,7 +292,6 @@ def filter_page_candidates(doc_collector: DocCandidateCollector, page, page_cand
     """Per-page candidate filter for noisy pages, title overlap, page headers, and numbering continuity."""
     from ..outline_assembly import is_script_compatible
     from ..model import intervals_overlap, is_caps_heavy
-    from ..stats import column_index_of
 
     # Advance document-level numbering state through outline entries up to this page.
     while doc_collector.option_slot < len(doc_collector.measure_slot):

@@ -6,56 +6,16 @@ import math
 from typing import Optional
 
 from ..model import (
-    _UNICODE_WHITESPACE_CLASS,
-    _strip_diacritics,
-    _round_half_up_to_int,
-    magnitude_ratio,
-    intervals_overlap,
-    y_overlaps,
-    center_aligned,
-    to_number,
-    last_span,
     heading_score,
-    text_of_line,
-    Line,
-    last_line_of,
-    first_span_of,
-    is_word_category,
-    block_text,
     deaccented_text,
     letter_count,
-    dominant_style_of,
-    punct_count,
     info_weight,
-    is_upper_dominant,
-    is_caps_heavy,
-    alignment_code,
     Block,
 )
-from ..stats import style_key, DocStats, weighted_percentile, column_index_of, char_script_bucket
+from ..stats import weighted_percentile
 from ..tokens import (
-    is_trimmable_token,
-    token_numeric_value,
-    Token,
-    TokenView,
-    wrap_tokens,
-    enumerate_tokens,
-    jenkins_hash,
     trie_prefix_match,
-    strip_trie_match,
-    strip_leading_if_in,
-    COMMA_CHARS,
-    strip_trailing_comma,
-    trim_trailing_punct,
-    set_case_fold,
-    TrieConfig,
-    build_trie,
-    LineTokenizer,
     tokenize_block,
-    BuiltTrie,
-    trie_full_match,
-    is_char_token,
-    is_word_token,
 )
 
 from .keyword_tables import (

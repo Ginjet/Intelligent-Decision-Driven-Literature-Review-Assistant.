@@ -5,11 +5,10 @@ from __future__ import annotations
 import regex as regex_module  # Unicode \p{...} property classes.
 from typing import Optional
 from ..model import (
-    Rect, rect_union, extend_top_to, extend_bottom_to, EMPTY_RECT, Bounded,
     _trim_unicode_ws,
-    center_aligned, last_span, heading_score, reading_order_key, numbering_text, Line, last_line_of, first_span_of, dominant_style_of, info_weight, Block,
+    Line,
 )
-from ..tokens import Token, TokenView, wrap_tokens, enumerate_tokens, last_token, trie_prefix_match, strip_leading_if_in, first_token, set_case_fold, TrieConfig, build_trie, tokenize_block, BuiltTrie, is_word_token
+from ..tokens import Token, TokenView, last_token, trie_prefix_match, first_token, set_case_fold, TrieConfig, build_trie, tokenize_block, BuiltTrie, is_word_token
 
 
 # --------------------------------------------------------------------------- #

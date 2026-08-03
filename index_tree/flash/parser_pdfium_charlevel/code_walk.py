@@ -5,9 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from PyPDF2.generic import (
-    IndirectObject as PdfIndirectRef, NameObject as PdfName, NumberObject as PdfNumber,
-    FloatObject as PdfFloat, BooleanObject as PdfBoolean,
-    DictionaryObject as PdfDictionary, ArrayObject as PdfArray,
+    IndirectObject as PdfIndirectRef,
 )
 
 from .pdf_objects import _decode_pdf_name

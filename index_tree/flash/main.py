@@ -8,7 +8,6 @@ into the public PageIndex JSON tree shape.
 from __future__ import annotations
 
 import json
-import re
 import unicodedata
 from io import BytesIO
 from pathlib import Path
@@ -19,9 +18,9 @@ from typing import Optional, Union
 from .blocks import cluster_lines_into_blocks, BlockClusterContext
 from .classification import is_body_paragraph, detect_header_footer, HeaderFooterContext, mark_watermarks, mark_toc_and_boilerplate
 from .labels import detect_captions, build_caption_regions, CaptionContext
-from .model import Rect, numbering_kind, block_text, deaccented_text, Block
+from .model import Rect, deaccented_text, Block
 from .outline_assembly import (
-    build_heading_from_block, is_landscape_or_empty, is_outline_valid, is_chapter_outline_valid, mark_outline_block_types, assemble_outline, compute_max_heading_gap, OutlineNode, outline_to_dict_tree,
+    is_landscape_or_empty, is_outline_valid, is_chapter_outline_valid, mark_outline_block_types, assemble_outline, compute_max_heading_gap, outline_to_dict_tree,
 )
 from .parser_pdfium_charlevel import parse_charlevel_meta
 from .phases import assign_reading_order, PageView, process_page

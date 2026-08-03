@@ -7,11 +7,6 @@ from typing import Optional
 
 from sortedcontainers import SortedKeyList
 from ..model import (
-    Span,
-    left_aligned,
-    right_aligned,
-    center_aligned,
-    x_centers_close,
     to_number,
     Rect,
     append_span,
