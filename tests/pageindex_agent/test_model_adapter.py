@@ -5,9 +5,20 @@ from types import SimpleNamespace
 import pytest
 
 from pageindex_agent.config import ModelProfile
-from pageindex_agent.infrastructure.model_adapter import ModelAdapter, _DECISION_SCHEMA, _PLAN_SCHEMA
+from pageindex_agent.domain import DocumentSummary, TurnRequest
+from pageindex_agent.infrastructure.model_adapter import (
+    ModelAdapter,
+    ModelTurnSession,
+    _DECISION_SCHEMA,
+    _PLAN_SCHEMA,
+    _normalize_decision_payload,
+)
 from pageindex_agent.infrastructure import openai_transport
-from pageindex_agent.infrastructure.openai_transport import OpenAITransport, ProviderError
+from pageindex_agent.infrastructure.openai_transport import (
+    OpenAITransport,
+    ProviderError,
+    ProviderReply,
+)
 
 
 class ResponsesAPI:
@@ -27,7 +38,7 @@ class ResponsesFunctionCallAPI:
     def create(self, **kwargs):
         self.calls.append(kwargs)
         return SimpleNamespace(
-            output_text="",
+            output_text="I will call the search tool.",
             output=[
                 {
                     "type": "function_call",
@@ -54,11 +65,11 @@ def test_agent_response_schemas_are_strict_responses_schemas():
 
     arguments = _DECISION_SCHEMA["properties"]["tool_calls"]["items"]["properties"]["arguments"]
     assert arguments == {
-        "type": "object",
-        "properties": {},
-        "required": [],
-        "additionalProperties": False,
+        "type": "string",
+        "description": "A JSON object encoded as a string.",
     }
+    assert _DECISION_SCHEMA["properties"]["final_answer"]["type"] == "object"
+    assert _DECISION_SCHEMA["properties"]["clarification"]["type"] == "object"
 
 
 def test_responses_projection_is_stored_false_and_keeps_image_block():
@@ -78,6 +89,24 @@ def test_responses_projection_is_stored_false_and_keeps_image_block():
     assert kwargs["reasoning"] == {"effort": "xhigh"}
     assert kwargs["input"][0]["content"][1]["type"] == "input_image"
     assert "data_base64" not in str(kwargs)
+
+
+def test_responses_normalizes_object_schema_wrapper_in_provider_output():
+    api = ResponsesAPI('{"type":"object","properties":{"kind":"plan"}}')
+    transport = OpenAITransport(
+        ModelProfile(model="gpt-test", wire_api="responses"),
+        "key",
+        client=SimpleNamespace(responses=api),
+    )
+
+    reply = transport.complete(
+        system_prompt="system",
+        user_prompt="prompt",
+        schema_name="test",
+        schema={"type": "object"},
+    )
+
+    assert reply.parsed == {"kind": "plan"}
 
 
 def test_default_openai_client_disables_implicit_retries(monkeypatch: pytest.MonkeyPatch):
@@ -251,47 +280,140 @@ def test_transport_retries_retryable_provider_status():
     assert retries == [(2, 3)]
 
 
-def test_deepseek_responses_omits_store_and_rejects_images():
+def test_deepseek_responses_uses_common_store_policy_and_rejects_images():
     api = ResponsesAPI()
     profile = ModelProfile(provider="deepseek", model="deepseek-v4-flash", wire_api="responses", vision=False)
     transport = OpenAITransport(profile, "key", client=SimpleNamespace(responses=api))
     transport.complete(system_prompt="system", user_prompt="prompt", schema_name="test", schema={"type": "object"})
-    assert "store" not in api.calls[0]
+    assert api.calls[0]["store"] is False
     with pytest.raises(ProviderError):
         transport.complete(system_prompt="system", user_prompt="prompt", schema_name="test", schema={"type": "object"}, images=[{"media_type": "image/png", "data_base64": "abc"}])
 
 
-def test_deepseek_responses_requires_all_schema_properties():
+def test_deepseek_responses_uses_the_common_schema_projection():
     api = ResponsesAPI()
     profile = ModelProfile(provider="deepseek", model="deepseek-v4-flash", wire_api="responses")
     transport = OpenAITransport(profile, "key", client=SimpleNamespace(responses=api))
+    schema = {
+        "type": "object",
+        "properties": {
+            "required_value": {"type": "string"},
+            "optional_value": {"type": "string"},
+        },
+        "required": ["required_value"],
+    }
+    parameters = {
+        "type": "object",
+        "properties": {"count": {"type": "integer"}},
+        "required": ["count"],
+        "additionalProperties": False,
+    }
 
     transport.complete(
         system_prompt="system",
         user_prompt="prompt",
         schema_name="test",
-        schema={
-            "type": "object",
-            "properties": {"required_value": {"type": "string"}, "optional_value": {"type": "string"}},
-            "required": ["required_value"],
-        },
+        schema=schema,
         tools=[
             {
                 "name": "inspect",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"count": {"type": "integer"}},
-                },
+                "parameters": parameters,
             }
         ],
     )
 
     kwargs = api.calls[0]
-    assert kwargs["text"]["format"]["schema"]["required"] == [
-        "required_value",
-        "optional_value",
-    ]
-    assert kwargs["tools"][0]["parameters"]["required"] == ["count"]
+    assert kwargs["store"] is False
+    assert kwargs["text"]["format"]["schema"] == schema
+    assert kwargs["tools"][0]["parameters"] == parameters
+
+
+def test_common_decision_payload_is_normalized_for_domain_contracts():
+    normalized = _normalize_decision_payload(
+        {
+            "action": "tool",
+            "tool_calls": [
+                {
+                    "call_id": "call_1",
+                    "name": "search_documents",
+                    "arguments": '{"query":"framework"}',
+                }
+            ],
+            "final_answer": {
+                "present": False,
+                "status": "insufficient_evidence",
+                "answer_blocks": [],
+                "limitations": [],
+                "covered_aspects": [],
+                "missing_aspects": [],
+                "unresolved_conflicts": [],
+            },
+            "clarification": {"present": True, "question": "Which scope?"},
+        }
+    )
+
+    assert normalized["tool_calls"][0]["arguments"] == {"query": "framework"}
+    assert normalized["final_answer"] is None
+    assert normalized["clarification"] == {"question": "Which scope?"}
+
+
+def test_model_session_decision_accepts_common_wire_payload():
+    class DecisionTransport:
+        def complete(self, **kwargs):
+            return ProviderReply(
+                text="wire payload",
+                parsed={
+                    "action": "tool",
+                    "tool_calls": [
+                        {
+                            "call_id": "call_1",
+                            "name": "search_documents",
+                            "arguments": '{"query":"framework"}',
+                        }
+                    ],
+                    "final_answer": {
+                        "present": False,
+                        "status": "insufficient_evidence",
+                        "answer_blocks": [],
+                        "limitations": [],
+                        "covered_aspects": [],
+                        "missing_aspects": [],
+                        "unresolved_conflicts": [],
+                    },
+                    "clarification": {"present": False, "question": ""},
+                },
+                tool_calls=[],
+                usage={},
+            )
+
+    request = TurnRequest(
+        turn_id="turn_1",
+        conversation_id="conversation_1",
+        question="Find the framework diagram.",
+        scope_doc_ids=["doc_1"],
+        documents=[
+            DocumentSummary(
+                doc_id="doc_1",
+                document_revision="sha256:" + "a" * 64,
+                document_type="pdf",
+                doc_name="sample.pdf",
+            )
+        ],
+    )
+    session = ModelTurnSession(
+        DecisionTransport(),
+        ModelProfile(model="gpt-test", wire_api="responses"),
+    )
+
+    decision = session.decide(
+        request,
+        {"plan": {}, "observations": [], "capabilities": {"vision_enabled": False}},
+    )
+
+    assert decision.action == "tool"
+    assert decision.tool_calls[0].arguments == {"query": "framework"}
+    assert decision.final_answer is None
+    assert decision.clarification is None
 
 
 def test_responses_function_call_output_is_normalized_with_usage():

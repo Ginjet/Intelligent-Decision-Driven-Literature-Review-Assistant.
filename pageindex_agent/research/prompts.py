@@ -43,6 +43,9 @@ visual observation identifies the requested figure; if candidates are exhausted,
 return insufficient_evidence. Put every supporting observation ID in the
 answer block's evidence_ids field. Do not emit provider-specific inline citation
 markup such as private Unicode cite tags. Do not reveal hidden reasoning.
+Always return final_answer and clarification objects. Set present=false and use
+empty values when one is not applicable. Encode each tool_calls.arguments value
+as a JSON object string.
 """
 
 
@@ -61,7 +64,8 @@ Bind every factual claim to one or more valid observation IDs. Do not cite searc
 descriptors, tree navigation, captions, summaries, or unviewed images. If
 the observations do not cover all required aspects, return insufficient_evidence
 with explicit missing aspects and limitations. Do not call tools or add facts while
-finalizing. Never reveal hidden reasoning; return only the required structured
+finalizing. Return final_answer with present=true and clarification with
+present=false. Never reveal hidden reasoning; return only the required structured
 result.
 """
 

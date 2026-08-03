@@ -136,9 +136,17 @@ def _json_value(text: str) -> object | None:
         if candidate.startswith("json"):
             candidate = candidate[4:]
     try:
-        return json.loads(candidate)
+        parsed = json.loads(candidate)
     except (ValueError, TypeError):
         return None
+    if (
+        isinstance(parsed, dict)
+        and parsed.get("type") == "object"
+        and set(parsed) == {"type", "properties"}
+        and isinstance(parsed.get("properties"), dict)
+    ):
+        return parsed["properties"]
+    return parsed
 
 
 def _function_arguments(value: object) -> dict[str, Any]:
@@ -149,23 +157,6 @@ def _function_arguments(value: object) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
     return {}
-
-
-def _deepseek_required_schema(value: object) -> object:
-    """Normalize object schemas for DeepSeek's strict Responses validator."""
-
-    if isinstance(value, list):
-        return [_deepseek_required_schema(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-
-    normalized = {
-        key: _deepseek_required_schema(item) for key, item in value.items()
-    }
-    properties = normalized.get("properties")
-    if isinstance(properties, dict):
-        normalized["required"] = list(properties)
-    return normalized
 
 
 class OpenAITransport:
@@ -262,28 +253,18 @@ class OpenAITransport:
             "instructions": system,
             "input": [{"role": "user", "content": content}],
         }
-        if self.profile.provider != "deepseek":
-            kwargs["store"] = False
+        kwargs["store"] = False
         if self.profile.reasoning_effort is not None:
             kwargs["reasoning"] = {"effort": self.profile.reasoning_effort}
         if self.profile.structured_output:
-            output_schema = (
-                _deepseek_required_schema(schema)
-                if self.profile.provider == "deepseek"
-                else schema
-            )
-            kwargs["text"] = {"format": {"type": "json_schema", "name": name, "schema": output_schema, "strict": True}}
+            kwargs["text"] = {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}}
         if tools and self.profile.tool_calling:
             kwargs["tools"] = [
                 {
                     "type": "function",
                     "name": item["name"],
                     "description": item.get("description", ""),
-                    "parameters": (
-                        _deepseek_required_schema(item["parameters"])
-                        if self.profile.provider == "deepseek"
-                        else item["parameters"]
-                    ),
+                    "parameters": item["parameters"],
                     "strict": True,
                 }
                 for item in tools
@@ -330,7 +311,7 @@ class OpenAITransport:
                         text_parts.append(value)
         if not text.strip():
             text = "\n".join(text_parts)
-        if (not isinstance(text, str) or not text.strip()) and tool_calls:
+        if tool_calls and not isinstance(_json_value(text), dict):
             text = json.dumps({"action": "tool", "tool_calls": tool_calls, "final_answer": None, "clarification": None})
         if not isinstance(text, str) or not text.strip():
             raise ProviderError("The model provider returned no usable output.")

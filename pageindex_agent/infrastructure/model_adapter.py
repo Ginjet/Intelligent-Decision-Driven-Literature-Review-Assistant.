@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -55,13 +56,133 @@ _DECISION_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {"type": "string", "enum": ["tool", "answer", "clarify"]},
-        "tool_calls": {"type": "array", "items": {"type": "object", "properties": {"call_id": {"type": "string"}, "name": {"type": "string"}, "arguments": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}, "required": ["call_id", "name", "arguments"], "additionalProperties": False}},
-        "final_answer": {"type": ["object", "null"], "properties": {"status": {"type": "string", "enum": ["answered", "insufficient_evidence"]}, "answer_blocks": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}}, "claim_type": {"type": "string", "enum": ["direct", "inference"]}}, "required": ["text", "evidence_ids", "claim_type"], "additionalProperties": False}}, "limitations": {"type": "array", "items": {"type": "string"}}, "covered_aspects": {"type": "array", "items": {"type": "string"}}, "missing_aspects": {"type": "array", "items": {"type": "string"}}, "unresolved_conflicts": {"type": "array", "items": {"type": "string"}}}, "required": ["status", "answer_blocks", "limitations", "covered_aspects", "missing_aspects", "unresolved_conflicts"], "additionalProperties": False},
-        "clarification": {"type": ["object", "null"], "properties": {"question": {"type": "string"}}, "required": ["question"], "additionalProperties": False},
+        "tool_calls": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "call_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "arguments": {
+                        "type": "string",
+                        "description": "A JSON object encoded as a string.",
+                    },
+                },
+                "required": ["call_id", "name", "arguments"],
+                "additionalProperties": False,
+            },
+        },
+        "final_answer": {
+            "type": "object",
+            "properties": {
+                "present": {"type": "boolean"},
+                "status": {
+                    "type": "string",
+                    "enum": ["answered", "insufficient_evidence"],
+                },
+                "answer_blocks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "evidence_ids": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "claim_type": {
+                                "type": "string",
+                                "enum": ["direct", "inference"],
+                            },
+                        },
+                        "required": ["text", "evidence_ids", "claim_type"],
+                        "additionalProperties": False,
+                    },
+                },
+                "limitations": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "covered_aspects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "missing_aspects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "unresolved_conflicts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+            "required": [
+                "present",
+                "status",
+                "answer_blocks",
+                "limitations",
+                "covered_aspects",
+                "missing_aspects",
+                "unresolved_conflicts",
+            ],
+            "additionalProperties": False,
+        },
+        "clarification": {
+            "type": "object",
+            "properties": {
+                "present": {"type": "boolean"},
+                "question": {"type": "string"},
+            },
+            "required": ["present", "question"],
+            "additionalProperties": False,
+        },
     },
     "required": ["action", "tool_calls", "final_answer", "clarification"],
     "additionalProperties": False,
 }
+
+
+def _json_object(value: object) -> object:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return value
+        return parsed if isinstance(parsed, Mapping) else value
+    return value
+
+
+def _normalize_decision_payload(value: object) -> object:
+    if not isinstance(value, Mapping):
+        return value
+    clean = dict(value)
+    raw_tool_calls = clean.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        normalized_calls: list[object] = []
+        for raw_call in raw_tool_calls:
+            if not isinstance(raw_call, Mapping):
+                normalized_calls.append(raw_call)
+                continue
+            call = dict(raw_call)
+            if "arguments" in call:
+                call["arguments"] = _json_object(call["arguments"])
+            normalized_calls.append(call)
+        clean["tool_calls"] = normalized_calls
+
+    for field in ("final_answer", "clarification"):
+        raw_value = clean.get(field)
+        if not isinstance(raw_value, Mapping):
+            continue
+        nested = dict(raw_value)
+        present = nested.get("present")
+        if present is False:
+            clean[field] = None
+        elif present is True:
+            nested.pop("present", None)
+            clean[field] = nested
+    return clean
 
 
 class ModelTurnSession:
@@ -133,7 +254,7 @@ class ModelTurnSession:
                 if isinstance(refs, list):
                     images.extend(self.attachments_for([item for item in refs if isinstance(item, str)]))
         reply = self.transport.complete(system_prompt="You are the sole decision operation of an evidence research Agent.", user_prompt=decision_prompt(request, dict(context), must_finalize=must_finalize), schema_name="research_decision", schema=_DECISION_SCHEMA, tools=context.get("tools") if isinstance(context.get("tools"), list) else [], images=images, retry_callback=self._retry_callback)
-        data = reply.parsed
+        data = _normalize_decision_payload(reply.parsed)
         if not isinstance(data, Mapping):
             raise InvalidModelOutput()
         try:
@@ -143,12 +264,13 @@ class ModelTurnSession:
 
     def repair_structured_output(self, operation: str, raw_output: object) -> QueryPlan | Clarification | Decision:
         reply = self.transport.complete(system_prompt="Repair one invalid structured model output.", user_prompt=repair_prompt(operation, raw_output), schema_name=operation, schema=_DECISION_SCHEMA if operation == "decision" else _PLAN_SCHEMA, retry_callback=self._retry_callback)
-        if not isinstance(reply.parsed, Mapping):
+        parsed = _normalize_decision_payload(reply.parsed) if operation == "decision" else reply.parsed
+        if not isinstance(parsed, Mapping):
             raise InvalidModelOutput()
         try:
             if operation == "decision":
-                return Decision.model_validate(reply.parsed)
-            clean = dict(reply.parsed)
+                return Decision.model_validate(parsed)
+            clean = dict(parsed)
             kind = clean.pop("kind", None)
             if kind == "clarify":
                 return Clarification.model_validate(clean)
