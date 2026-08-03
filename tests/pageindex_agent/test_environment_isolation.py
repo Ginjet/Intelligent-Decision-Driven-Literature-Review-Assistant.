@@ -6,6 +6,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from pageindex_environment import launcher
 from pageindex_environment.launcher import build_isolated_environment
 
 
@@ -50,6 +53,53 @@ def test_launcher_removes_inherited_project_conflicts(tmp_path: Path) -> None:
     assert child["OPENAI_API_KEY"] == "selected-key"
     assert child["MINERU_DEVICE_MODE"] == "cpu"
     assert child["PAGEINDEX_ENV_FILE"] == str(env_file.resolve())
+
+
+def test_launcher_returns_child_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = tmp_path / ".env.pageindex"
+    env_file.write_text("PAGEINDEX_WORKSPACE=selected-workspace\n", encoding="utf-8")
+
+    class CompletedProcess:
+        pid = 1234
+
+        def poll(self) -> int:
+            return 17
+
+        def wait(self) -> int:
+            return 17
+
+    process = CompletedProcess()
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *args, **kwargs: process)
+
+    assert launcher._run(["service"], env_file=str(env_file), repo_root=tmp_path) == 17
+
+
+def test_launcher_terminates_process_tree_on_keyboard_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env.pageindex"
+    env_file.write_text("PAGEINDEX_WORKSPACE=selected-workspace\n", encoding="utf-8")
+
+    class InterruptedProcess:
+        pid = 1234
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self) -> int:
+            raise KeyboardInterrupt
+
+    process = InterruptedProcess()
+    terminated: list[object] = []
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(
+        launcher,
+        "_terminate_process_tree",
+        lambda value: terminated.append(value),
+    )
+
+    assert launcher._run(["service"], env_file=str(env_file), repo_root=tmp_path) == 130
+    assert terminated == [process]
 
 
 def test_subprocess_reads_only_selected_environment(tmp_path: Path) -> None:

@@ -53,12 +53,38 @@ def build_isolated_environment(
     return child
 
 
+def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
+    """Stop one launched service and all of its descendants."""
+
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
 def _run(command: list[str], *, env_file: str, repo_root: Path) -> int:
     environment = build_isolated_environment(
         env_file,
         repo_root=repo_root,
     )
-    return subprocess.call(command, cwd=repo_root, env=environment)
+    process = subprocess.Popen(command, cwd=repo_root, env=environment)
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        _terminate_process_tree(process)
+        return 130
 
 
 def _parser() -> argparse.ArgumentParser:
