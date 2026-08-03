@@ -196,3 +196,110 @@ def test_history_collapses_research_process_and_citations(monkeypatch):
         "2. 已获得视觉证据",
     ]
     assert fake.captions == ["[cite_001] report.pdf, page 2 · current"]
+
+
+def test_history_shows_retry_only_for_latest_failed_attempt(monkeypatch):
+    import pageindex_agent.streamlit_app as streamlit_app
+    from pageindex_agent.domain import Message, ProgressRecord, PublicFailure, TurnRecord
+
+    failure = PublicFailure(
+        failure_code="provider_unavailable",
+        retryable=True,
+        public_message="The model provider is unavailable. The turn can be retried.",
+    )
+    turns = [
+        TurnRecord(
+            turn_id="turn_1",
+            conversation_id="conv_1",
+            turn_number=1,
+            status="failed",
+            scope_doc_ids=["doc_1"],
+            progress_events=[ProgressRecord(kind="phase", message="正在查询")],
+            failure=failure,
+            started_at="2026-08-03T00:00:00+00:00",
+            finished_at="2026-08-03T00:00:01+00:00",
+        ),
+        TurnRecord(
+            turn_id="turn_2",
+            conversation_id="conv_1",
+            turn_number=2,
+            retry_of_turn_id="turn_1",
+            status="failed",
+            scope_doc_ids=["doc_1"],
+            progress_events=[ProgressRecord(kind="phase", message="正在重试模型调用")],
+            failure=failure,
+            started_at="2026-08-03T00:01:00+00:00",
+            finished_at="2026-08-03T00:01:01+00:00",
+        ),
+    ]
+    messages = [
+        Message(
+            message_id="msg_1",
+            turn_id="turn_1",
+            role="user",
+            content="What is this?",
+            created_at="2026-08-03T00:00:00+00:00",
+        ),
+        Message(
+            message_id="msg_2",
+            turn_id="turn_2",
+            role="user",
+            content="What is this?",
+            created_at="2026-08-03T00:01:00+00:00",
+        ),
+    ]
+
+    class FakeChatMessage:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class FakeExpander:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class FakeStreamlit:
+        def __init__(self):
+            self.expanders = []
+            self.buttons = []
+            self.errors = []
+
+        def expander(self, label, expanded):
+            self.expanders.append((label, expanded))
+            return FakeExpander()
+
+        def chat_message(self, _role):
+            return FakeChatMessage()
+
+        def caption(self, _value):
+            pass
+
+        def write(self, _value):
+            pass
+
+        def error(self, value):
+            self.errors.append(value)
+
+        def button(self, _label, key):
+            self.buttons.append(key)
+            return False
+
+    class FakeApplication:
+        def history(self, conversation_id):
+            assert conversation_id == "conv_1"
+            return turns, messages
+
+    fake = FakeStreamlit()
+    monkeypatch.setattr(streamlit_app, "st", fake)
+
+    streamlit_app._render_history(FakeApplication(), "conv_1")
+
+    assert ("第 1 次尝试 · 研究失败", False) in fake.expanders
+    assert ("第 2 次尝试 · 研究失败", True) in fake.expanders
+    assert fake.buttons == ["retry-turn_2"]
+    assert len(fake.errors) == 2
