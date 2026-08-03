@@ -99,7 +99,7 @@ def test_visual_observation_uses_page_citation_without_persisting_bytes():
     assert "iVBORw0KGgo" not in result.model_dump_json()
 
 
-def test_visual_intent_bootstraps_rendered_evidence_before_finalization():
+def test_visual_intent_bootstraps_rendered_evidence_without_forcing_finalization():
     research = VisualResearch()
     session = AutoVisualSession()
     request = TurnRequest(turn_id="turn_1", conversation_id="conv_1", question="What does the figure show?", scope_doc_ids=["doc_1"], documents=[DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="pdf", doc_name="report.pdf", page_count=1)])
@@ -110,8 +110,161 @@ def test_visual_intent_bootstraps_rendered_evidence_before_finalization():
     assert isinstance(result, TurnResult)
     assert result.outcome == "answered"
     assert result.citations[0].source_kind == "rendered_page"
-    assert session.must_finalize is True
+    assert session.must_finalize is False
     assert session.saw_attachment
+
+
+class MultiPageVisualResearch(VisualResearch):
+    def search(self, query, doc_ids, *, levels=None, top_k=20):
+        return {
+            "node_hits": [
+                {
+                    "doc_id": "doc_1",
+                    "node_id": "0001",
+                    "document_revision": REVISION,
+                    "match_level": "node",
+                    "rank": 1,
+                },
+                {
+                    "doc_id": "doc_1",
+                    "node_id": "0002",
+                    "document_revision": REVISION,
+                    "match_level": "node",
+                    "rank": 2,
+                },
+            ],
+            "document_hits": [],
+            "warnings": [],
+            "visible_top_k": 1,
+        }
+
+    def evidence_refs(self, node_refs):
+        return [
+            {
+                "doc_id": "doc_1",
+                "node_id": ref["node_id"],
+                "document_revision": REVISION,
+                "page_refs": [
+                    {
+                        "doc_id": "doc_1",
+                        "document_revision": REVISION,
+                        "physical_page": 8 if ref["node_id"] == "0001" else 2,
+                    }
+                ],
+                "extracted_asset_refs": [],
+            }
+            for ref in node_refs
+        ]
+
+
+class PageLocationSession:
+    vision = True
+
+    def __init__(self):
+        self.steps = []
+        self.attachments = {}
+
+    def plan_or_clarify(self, request):
+        return QueryPlan(
+            standalone_query=request.question,
+            required_aspects=["framework diagram page"],
+            visual_intent=True,
+        )
+
+    def decide(self, request, context, *, must_finalize=False):
+        self.steps.append((must_finalize, context["candidate_pool"]["cursor"]))
+        if len(self.steps) == 1:
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id="inspect",
+                        name="inspect_more_candidates",
+                        arguments={"count": 1},
+                    )
+                ],
+            )
+        if len(self.steps) == 2:
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id="read",
+                        name="read_node_evidence",
+                        arguments={"candidate_ids": ["cand_002"]},
+                    )
+                ],
+            )
+        if len(self.steps) == 3:
+            page_id = next(
+                item["page_id"]
+                for item in context["registered_refs"]["page_refs"]
+                if item["ref"].get("physical_page") == 2
+            )
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id="view",
+                        name="view_pages",
+                        arguments={"page_ids": [page_id]},
+                    )
+                ],
+            )
+        visual_observation_id = next(
+            item["observation_id"]
+            for item in context["observations"]
+            if item["source_kind"] == "rendered_page"
+            and item["source_ref"].get("physical_page") == 2
+        )
+        return Decision(
+            action="answer",
+            final_answer=FinalAnswer(
+                status="answered",
+                answer_blocks=[
+                    AnswerBlock(
+                        text="The framework diagram is on physical page 2.",
+                        evidence_ids=[visual_observation_id],
+                    )
+                ],
+                covered_aspects=["framework diagram page"],
+            ),
+        )
+
+    def add_attachment(self, attachment_ref, media_type, data_base64):
+        self.attachments[attachment_ref] = media_type
+
+    def close(self):
+        self.attachments.clear()
+
+
+def test_page_location_search_continues_after_first_visual_candidate():
+    research = MultiPageVisualResearch()
+    session = PageLocationSession()
+    request = TurnRequest(
+        turn_id="turn_1",
+        conversation_id="conv_1",
+        question="Which page contains the framework diagram?",
+        scope_doc_ids=["doc_1"],
+        documents=[
+            DocumentSummary(
+                doc_id="doc_1",
+                document_revision=REVISION,
+                document_type="pdf",
+                doc_name="report.pdf",
+                page_count=10,
+            )
+        ],
+    )
+
+    result = ResearchTurnRunner(
+        research, lambda: session, max_actions=10, max_no_progress_actions=3
+    ).run(request)
+
+    assert result.outcome == "answered"
+    assert result.citations[0].physical_page == 2
+    assert len(session.steps) == 4
+    assert all(not must_finalize for must_finalize, _ in session.steps[:3])
 
 
 def test_visual_tools_reject_invalid_base64():

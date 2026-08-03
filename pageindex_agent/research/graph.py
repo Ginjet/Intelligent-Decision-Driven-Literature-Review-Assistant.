@@ -91,7 +91,6 @@ class ResearchTurnRunner:
             context.action_count += 1
             result = self._execute_tool(tools, "search_documents", {"query": plan.standalone_query}, session, context=context)
             tool_results = [result]
-            visual_bootstrapped = False
             explicit_page_id = (
                 _explicit_page_id(context)
                 if getattr(plan, "visual_intent", False) and tools.vision
@@ -108,7 +107,6 @@ class ResearchTurnRunner:
                         context=context,
                     )
                 )
-                visual_bootstrapped = bool(tool_results[-1].get("images"))
             elif (
                 getattr(plan, "visual_intent", False)
                 and tools.vision
@@ -137,12 +135,10 @@ class ResearchTurnRunner:
                             context=context,
                         )
                     )
-                    visual_bootstrapped = bool(tool_results[-1].get("images"))
             context.no_progress_count = 0 if result.get("candidate_ids") else 1
             must_finalize = (
                 context.action_count >= self.max_actions
                 or context.no_progress_count >= self.max_no_progress_actions
-                or visual_bootstrapped
             )
             return {"tool_results": tool_results, "must_finalize": must_finalize}
 

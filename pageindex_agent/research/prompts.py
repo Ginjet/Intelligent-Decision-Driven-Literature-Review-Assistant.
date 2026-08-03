@@ -35,7 +35,12 @@ can support an answer. Reuse registered refs and observations. Do not repeat an
 identical query, candidate window, or evidence read. Batch independent reads, but
 do not guess at actions that depend on an unread result. Every answered block must
 cite observation IDs. If evidence is insufficient, return insufficient_evidence;
-never fill a gap with an unsupported claim. Do not reveal hidden reasoning.
+never fill a gap with an unsupported claim. For page-location questions such as
+"which page", figure-number, or framework-diagram location requests, treat the
+first rendered page as a candidate rather than confirmation. Continue checking
+unexamined candidate or adjacent PageRefs, and answer the location only after a
+visual observation identifies the requested figure; if candidates are exhausted,
+return insufficient_evidence. Do not reveal hidden reasoning.
 """
 
 
@@ -92,7 +97,9 @@ def _visual_capability(context: Mapping[str, object]) -> str:
             "vision=true: visual tools are available. If the question depends on a "
             "figure, chart, image, or layout, first obtain a related PageRef or "
             "AssetRef, then use view_pages or view_assets. Only the returned visual "
-            "observation can be cited."
+            "observation can be cited. For page-location questions, one rendered "
+            "page is only a candidate; compare unexamined candidate or adjacent "
+            "PageRefs before confirming the location."
         )
     return (
         "vision=false: visual tools are unavailable and must not be called. Read "

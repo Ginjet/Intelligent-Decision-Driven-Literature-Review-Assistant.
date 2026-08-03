@@ -36,13 +36,19 @@ def test_visual_plan_requires_visual_evidence_before_finalizing():
 
     prompt = decision_prompt(
         request,
-        {"plan": {"visual_intent": True}, "observations": []},
+        {
+            "plan": {"visual_intent": True},
+            "observations": [],
+            "capabilities": {"vision_enabled": True},
+        },
         must_finalize=False,
     )
 
     assert "requires visual evidence" in prompt
     assert "explore_page_window" in prompt
     assert "view_pages" in prompt
+    assert "first rendered page" in prompt
+    assert "compare" in prompt
 
     final_prompt = decision_prompt(
         request,
