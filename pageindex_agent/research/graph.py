@@ -173,6 +173,15 @@ class ResearchTurnRunner:
         tools = ResearchTools(self.view, context, vision=bool(getattr(session, "vision", False)))
         context.vision_enabled = tools.vision
         progress = progress or (lambda _event: None)
+        set_retry_callback = getattr(session, "set_retry_callback", None)
+        if callable(set_retry_callback):
+            set_retry_callback(
+                lambda attempt, total: _emit(
+                    progress,
+                    "action",
+                    f"模型调用失败，正在重试（第 {attempt}/{total} 次）",
+                )
+            )
 
         def plan_node(state: _GraphState) -> dict[str, Any]:
             _emit(progress, "phase", "正在理解问题并制定研究计划")

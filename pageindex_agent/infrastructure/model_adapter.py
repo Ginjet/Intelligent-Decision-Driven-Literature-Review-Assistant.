@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from ..config import ModelProfile
 from ..domain import TurnRequest
+from ..ports import RetryCallback
 from ..research.contracts import Clarification, Decision, QueryPlan
 from ..research.prompts import decision_prompt, planning_prompt, repair_prompt
 from .openai_transport import OpenAITransport, ProviderError
@@ -70,6 +71,7 @@ class ModelTurnSession:
         self.vision = profile.vision
         self._attachments: dict[str, dict[str, str]] = {}
         self._replay: list[dict[str, Any]] = []
+        self._retry_callback: RetryCallback | None = None
 
     def __enter__(self) -> "ModelTurnSession":
         return self
@@ -80,6 +82,9 @@ class ModelTurnSession:
     def close(self) -> None:
         self._attachments.clear()
         self._replay.clear()
+
+    def set_retry_callback(self, callback: RetryCallback | None) -> None:
+        self._retry_callback = callback
 
     def add_attachment(self, attachment_ref: str, media_type: str, data_base64: str) -> None:
         if not self.vision or not media_type.startswith("image/") or not data_base64:
@@ -94,7 +99,7 @@ class ModelTurnSession:
         return values
 
     def plan_or_clarify(self, request: TurnRequest) -> QueryPlan | Clarification:
-        reply = self.transport.complete(system_prompt="You are the planning operation of an evidence research Agent.", user_prompt=planning_prompt(request), schema_name="query_plan", schema=_PLAN_SCHEMA)
+        reply = self.transport.complete(system_prompt="You are the planning operation of an evidence research Agent.", user_prompt=planning_prompt(request), schema_name="query_plan", schema=_PLAN_SCHEMA, retry_callback=self._retry_callback)
         data = reply.parsed
         if not isinstance(data, Mapping):
             raise InvalidModelOutput()
@@ -127,7 +132,7 @@ class ModelTurnSession:
                 refs = observation.get("attachment_refs", [])
                 if isinstance(refs, list):
                     images.extend(self.attachments_for([item for item in refs if isinstance(item, str)]))
-        reply = self.transport.complete(system_prompt="You are the sole decision operation of an evidence research Agent.", user_prompt=decision_prompt(request, dict(context), must_finalize=must_finalize), schema_name="research_decision", schema=_DECISION_SCHEMA, tools=context.get("tools") if isinstance(context.get("tools"), list) else [], images=images)
+        reply = self.transport.complete(system_prompt="You are the sole decision operation of an evidence research Agent.", user_prompt=decision_prompt(request, dict(context), must_finalize=must_finalize), schema_name="research_decision", schema=_DECISION_SCHEMA, tools=context.get("tools") if isinstance(context.get("tools"), list) else [], images=images, retry_callback=self._retry_callback)
         data = reply.parsed
         if not isinstance(data, Mapping):
             raise InvalidModelOutput()
@@ -137,7 +142,7 @@ class ModelTurnSession:
             raise InvalidModelOutput() from exc
 
     def repair_structured_output(self, operation: str, raw_output: object) -> QueryPlan | Clarification | Decision:
-        reply = self.transport.complete(system_prompt="Repair one invalid structured model output.", user_prompt=repair_prompt(operation, raw_output), schema_name=operation, schema=_DECISION_SCHEMA if operation == "decision" else _PLAN_SCHEMA)
+        reply = self.transport.complete(system_prompt="Repair one invalid structured model output.", user_prompt=repair_prompt(operation, raw_output), schema_name=operation, schema=_DECISION_SCHEMA if operation == "decision" else _PLAN_SCHEMA, retry_callback=self._retry_callback)
         if not isinstance(reply.parsed, Mapping):
             raise InvalidModelOutput()
         try:

@@ -27,6 +27,7 @@ class ProgressEvent:
 
 
 ProgressCallback = Callable[[ProgressEvent], None]
+RetryCallback = Callable[[int, int], None]
 
 
 class ConversationRepository(Protocol):
@@ -120,6 +121,8 @@ class PageIndexResearchView(Protocol):
 class ModelTurnSession(Protocol):
     vision: bool
 
+    def set_retry_callback(self, callback: RetryCallback | None) -> None: ...
+
     def plan_or_clarify(self, request: TurnRequest) -> Any: ...
 
     def decide(self, request: TurnRequest, context: Mapping[str, Any], *, must_finalize: bool = False) -> Any: ...
@@ -138,5 +141,6 @@ __all__ = [
     "PageIndexResearchView",
     "ProgressCallback",
     "ProgressEvent",
+    "RetryCallback",
     "TurnRunner",
 ]

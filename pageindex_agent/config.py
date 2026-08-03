@@ -42,6 +42,8 @@ class RuntimeConfig(StrictConfig):
     max_actions: int = Field(default=12, ge=1)
     max_no_progress_actions: int = Field(default=3, ge=1)
     model_timeout_seconds: float = Field(default=120, gt=0)
+    model_retry_attempts: int = Field(default=3, ge=1)
+    model_retry_backoff_seconds: float = Field(default=1.0, ge=0)
 
 
 class ModelProfile(StrictConfig):

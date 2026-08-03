@@ -34,7 +34,14 @@ def build_application(
     pageindex = PageIndexHTTPClient(active_config.pageindex.base_url, active_config.pageindex.timeout_seconds)
     management = pageindex.management_view()
     research = pageindex.research_view()
-    adapter = ModelAdapter(profile, key, client=model_client, timeout_seconds=active_config.runtime.model_timeout_seconds)
+    adapter = ModelAdapter(
+        profile,
+        key,
+        client=model_client,
+        timeout_seconds=active_config.runtime.model_timeout_seconds,
+        retry_attempts=active_config.runtime.model_retry_attempts,
+        retry_backoff_seconds=active_config.runtime.model_retry_backoff_seconds,
+    )
     runner = ResearchTurnRunner(research, adapter.new_session, max_actions=active_config.runtime.max_actions, max_no_progress_actions=active_config.runtime.max_no_progress_actions)
     application = AgentApplicationService(repository, management, runner, active_config.runtime)
     application.startup()

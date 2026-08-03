@@ -94,6 +94,71 @@ def test_default_openai_client_disables_implicit_retries(monkeypatch: pytest.Mon
     assert captured["max_retries"] == 0
 
 
+def test_transport_retries_failed_provider_calls_with_bounded_attempts():
+    class FlakyResponsesAPI:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if self.calls < 3:
+                raise RuntimeError("temporary provider failure")
+            return SimpleNamespace(output_text='{"kind":"plan"}', usage=None)
+
+    api = FlakyResponsesAPI()
+    retries = []
+    transport = OpenAITransport(
+        ModelProfile(model="gpt-test"),
+        "key",
+        client=SimpleNamespace(responses=api),
+        retry_attempts=3,
+        retry_backoff_seconds=0,
+    )
+
+    transport.complete(
+        system_prompt="system",
+        user_prompt="prompt",
+        schema_name="test",
+        schema={"type": "object"},
+        retry_callback=lambda attempt, total: retries.append((attempt, total)),
+    )
+
+    assert api.calls == 3
+    assert retries == [(2, 3), (3, 3)]
+
+
+def test_transport_stops_after_configured_retry_attempts():
+    class FailingResponsesAPI:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            raise RuntimeError("provider is unavailable")
+
+    api = FailingResponsesAPI()
+    retries = []
+    transport = OpenAITransport(
+        ModelProfile(model="gpt-test"),
+        "key",
+        client=SimpleNamespace(responses=api),
+        retry_attempts=2,
+        retry_backoff_seconds=0,
+    )
+
+    with pytest.raises(ProviderError):
+        transport.complete(
+            system_prompt="system",
+            user_prompt="prompt",
+            schema_name="test",
+            schema={"type": "object"},
+            retry_callback=lambda attempt, total: retries.append((attempt, total)),
+        )
+
+    assert api.calls == 2
+    assert retries == [(2, 2)]
+
+
 def test_deepseek_responses_omits_store_and_rejects_images():
     api = ResponsesAPI()
     profile = ModelProfile(provider="deepseek", model="deepseek-v4-flash", wire_api="responses", vision=False)

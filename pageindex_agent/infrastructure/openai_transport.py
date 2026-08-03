@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+import time
 from typing import Any
 
 from openai import OpenAI
 
 from ..config import ModelProfile
+from ..ports import RetryCallback
 
 
 class ProviderError(RuntimeError):
@@ -76,8 +78,19 @@ def _deepseek_required_schema(value: object) -> object:
 
 
 class OpenAITransport:
-    def __init__(self, profile: ModelProfile, api_key: str, *, client: Any | None = None, timeout_seconds: float = 120):
+    def __init__(
+        self,
+        profile: ModelProfile,
+        api_key: str,
+        *,
+        client: Any | None = None,
+        timeout_seconds: float = 120,
+        retry_attempts: int = 3,
+        retry_backoff_seconds: float = 1.0,
+    ):
         self.profile = profile
+        self.retry_attempts = max(1, retry_attempts)
+        self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
         self._client = client or OpenAI(
             api_key=api_key,
             base_url=profile.base_url,
@@ -94,15 +107,48 @@ class OpenAITransport:
         schema: dict[str, Any],
         tools: list[dict[str, Any]] | None = None,
         images: list[dict[str, str]] | None = None,
+        retry_callback: RetryCallback | None = None,
     ) -> ProviderReply:
         if images and not self.profile.vision:
             raise ProviderError("The active model profile does not support images.")
+        last_error: Exception | None = None
+        for attempt in range(1, self.retry_attempts + 1):
+            try:
+                return self._complete_once(
+                    system_prompt,
+                    user_prompt,
+                    schema_name,
+                    schema,
+                    tools or [],
+                    images or [],
+                )
+            except Exception as exc:
+                last_error = exc
+            if attempt == self.retry_attempts:
+                break
+            if retry_callback is not None:
+                retry_callback(attempt + 1, self.retry_attempts)
+            delay = self.retry_backoff_seconds * (2 ** (attempt - 1))
+            if delay > 0:
+                time.sleep(delay)
+        assert last_error is not None
+        raise ProviderError() from last_error
+
+    def _complete_once(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema_name: str,
+        schema: dict[str, Any],
+        tools: list[dict[str, Any]],
+        images: list[dict[str, str]],
+    ) -> ProviderReply:
         try:
             if self.profile.wire_api == "responses":
-                response = self._responses(system_prompt, user_prompt, schema_name, schema, tools or [], images or [])
+                response = self._responses(system_prompt, user_prompt, schema_name, schema, tools, images)
                 return self._normalize_response(response)
             if self.profile.wire_api == "chat_completions":
-                response = self._chat(system_prompt, user_prompt, schema_name, schema, tools or [], images or [])
+                response = self._chat(system_prompt, user_prompt, schema_name, schema, tools, images)
                 return self._normalize_chat(response)
         except ProviderError:
             raise

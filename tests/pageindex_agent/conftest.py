@@ -112,7 +112,7 @@ def make_repository(tmp_path):
 
 
 def make_runtime() -> RuntimeConfig:
-    return RuntimeConfig(max_recent_turns=4, max_recent_chars=4000, max_actions=6, max_no_progress_actions=2, model_timeout_seconds=30)
+    return RuntimeConfig(max_recent_turns=4, max_recent_chars=4000, max_actions=6, max_no_progress_actions=2, model_timeout_seconds=30, model_retry_attempts=3, model_retry_backoff_seconds=0)
 
 
 __all__ = ["FakeManagement", "FakeResearch", "REVISION", "ScriptedSession", "make_repository", "make_runtime"]
