@@ -508,3 +508,62 @@ def test_history_focus_updates_offset_and_scroll_target(monkeypatch):
         "history-offset:conv_1": 0,
         "history-scroll-target:conv_1": "turn_1",
     }
+
+
+def test_timeline_uses_native_anchors_for_loaded_turns(monkeypatch):
+    import pageindex_agent.streamlit_app as streamlit_app
+    from pageindex_agent.domain import TurnSummary
+
+    summaries = [
+        TurnSummary(
+            turn_id=f"turn_{index}",
+            conversation_id="conv_1",
+            turn_number=index,
+            status="completed",
+            question=f"Question {index}",
+            started_at="2026-08-03T00:00:00+00:00",
+            finished_at="2026-08-03T00:01:00+00:00",
+        )
+        for index in range(1, 13)
+    ]
+
+    class FakeContainer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class FakeStreamlit:
+        session_state = {}
+
+        def __init__(self):
+            self.html_values = []
+            self.buttons = []
+
+        def markdown(self, _value, **_kwargs):
+            pass
+
+        def caption(self, _value):
+            pass
+
+        def container(self, **_kwargs):
+            return FakeContainer()
+
+        def html(self, value, **_kwargs):
+            self.html_values.append(value)
+
+        def button(self, label, **kwargs):
+            self.buttons.append((label, kwargs))
+            return False
+
+    fake = FakeStreamlit()
+    monkeypatch.setattr(streamlit_app, "st", fake)
+
+    streamlit_app._render_timeline("conv_1", summaries, start=2)
+
+    rendered = "".join(fake.html_values)
+    assert 'href="#pi-turn-turn_3"' in rendered
+    assert 'href="#pi-turn-turn_12"' in rendered
+    assert [label for label, _kwargs in fake.buttons] == ["1", "2"]
+    assert 'href="#pi-turn-turn_1"' not in rendered

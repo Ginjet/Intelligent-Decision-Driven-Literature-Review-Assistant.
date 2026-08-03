@@ -185,6 +185,30 @@ def _inject_styles() -> None:
             padding: 0.15rem 0.35rem;
         }
 
+        .pi-timeline-node {
+            align-items: center;
+            border: 1px solid var(--pi-line);
+            border-radius: 999px;
+            color: var(--pi-muted);
+            display: flex;
+            font-size: 0.84rem;
+            font-weight: 650;
+            justify-content: center;
+            margin: 0.24rem auto;
+            min-height: 2.1rem;
+            min-width: 2.35rem;
+            text-decoration: none;
+            width: fit-content;
+        }
+
+        .pi-timeline-node:hover,
+        .pi-timeline-node:focus-visible {
+            border-color: var(--pi-accent);
+            color: var(--pi-accent);
+            outline: 2px solid var(--pi-accent-soft);
+            outline-offset: 2px;
+        }
+
         .pi-history-heading {
             color: var(--pi-muted);
             font-size: 0.76rem;
@@ -688,8 +712,9 @@ def _render_turn(
     retried_turn_ids: set[str],
 ) -> None:
     turn_id = escape(turn.turn_id, quote=True)
+    target_id = escape(f"pi-turn-{turn.turn_id}", quote=True)
     _render_html(
-        f'<div class="pi-turn-anchor" data-pi-turn-id="{turn_id}" aria-hidden="true"></div>'
+        f'<div id="{target_id}" class="pi-turn-anchor" data-pi-turn-id="{turn_id}" aria-hidden="true"></div>'
         f'<div class="pi-history-heading">第 {turn.turn_number} 轮</div>'
     )
     attempt = retry_attempts.get(turn.turn_id, 1)
@@ -873,16 +898,34 @@ def _render_timeline(
         else nullcontext()
     )
     with timeline_container:
+        anchor_nodes: list[str] = []
+
+        def flush_anchor_nodes() -> None:
+            if anchor_nodes:
+                _render_html("".join(anchor_nodes))
+                anchor_nodes.clear()
+
         for summary in summaries:
             active = start < summary.turn_number <= start + _HISTORY_WINDOW_SIZE
-            button_type = "primary" if active else "secondary"
+            if active:
+                summary_id = escape(summary.turn_id, quote=True)
+                tooltip = escape(_turn_tooltip(summary), quote=True)
+                anchor_nodes.append(
+                    f'<a class="pi-timeline-node" '
+                    f'href="#pi-turn-{summary_id}" '
+                    f'title="{tooltip}" '
+                    f'aria-label="{tooltip}">{summary.turn_number}</a>'
+                )
+                continue
+            flush_anchor_nodes()
             if st.button(
                 str(summary.turn_number),
                 key=f"history-node-{conversation_id}-{summary.turn_id}",
                 help=_turn_tooltip(summary),
-                type=button_type,
+                type="secondary",
             ):
                 _focus_history_turn(conversation_id, summaries, summary.turn_number)
+        flush_anchor_nodes()
 
 
 def _render_history_navigation(
