@@ -71,16 +71,17 @@ include = [
     "/THIRD_PARTY_NOTICES.md",
     "/docs/backend-api.md",
     "/docs/backend-environment.md",
-"/examples/backend_agent_client.py",
-"/index_tree",
+    "/examples/backend_agent_client.py",
+    "/index_tree",
     "/pageindex_agent",
     "/pageindex_environment",
     "/config/agent.toml",
     "/scripts/start_pageindex_backend.ps1",
-"/scripts/start_pageindex_agent.ps1",
-"/scripts/capture_agent_ui.py",
-"/scripts/prepare_agent_demo_data.py",
-"/uv.lock",
+    "/scripts/start_pageindex_agent.ps1",
+    "/scripts/build_agent_history_component.ps1",
+    "/scripts/capture_agent_ui.py",
+    "/scripts/prepare_agent_demo_data.py",
+    "/uv.lock",
 ]
 
 [tool.uv.sources]

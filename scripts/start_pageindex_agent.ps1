@@ -14,6 +14,11 @@ $env:STREAMLIT_CLIENT_TOOLBAR_MODE = "minimal"
 
 Push-Location $repoRoot
 try {
+    & (Join-Path $repoRoot "scripts\build_agent_history_component.ps1") -RepoRoot $repoRoot
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    $env:PAGEINDEX_AGENT_HISTORY_COMPONENT = "on"
     & uv run --frozen --no-sync python -m pageindex_environment.launcher agent `
         --env-file $EnvFile --repo-root $repoRoot --address $Address --port $Port
     exit $LASTEXITCODE

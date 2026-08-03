@@ -11,6 +11,7 @@ env/
 __pypackages__/
 .cache/
 /.local/
+node_modules/
 
 # Build output
 build/

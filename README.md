@@ -24,6 +24,7 @@ Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带�
 - 打通基于 Responses API 的 GPT 与 DeepSeek 模型 Profile，并保留显式 Chat 兼容模式。
 - 增加文本证据、页面渲染和视觉证据的协同检索，支持框架图等页面内容的定位与引用。
 - 增加有限次数重试、研究进度时间线、失败任务重试，以及可折叠的过程记录和引用区域。
+- 将长会话历史改为按轮次虚拟渲染，完整预加载文本并支持时间线即时跳转；桌面端显示右侧节点，移动端显示顶部横向节点栏。
 - 完成 Backend、RAG、Agent 的环境配置隔离，统一本地运行状态和测试工作区的位置。
 - 修复 Streamlit 重载场景下的 SQLite 线程访问问题，改善本地 Agent 的稳定性和可读性。
 - 优化研究工作区界面，并提供仅捕获 Agent 页面、支持本机 Chrome CDP 的 UI 截图工具。
@@ -57,6 +58,7 @@ Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带�
 - Windows 或 Linux；
 - Python 3.12；
 - [uv](https://docs.astral.sh/uv/)；
+- Node.js 与 npm（首次启动 Agent 时构建历史虚拟列表组件）；
 - 使用 Semantic 检索时，需要可用的 embedding provider；
 - 使用本地 reranker 或 MinerU 时，需要对应模型和运行环境。
 
@@ -128,6 +130,12 @@ pwsh -File .\scripts\start_pageindex_agent.ps1
 
 然后打开 `http://127.0.0.1:8501`。
 
+Agent 启动脚本会检查 `pageindex_agent/ui/history_component_frontend/dist/`。首次启动或
+前端源码更新后，会自动使用 npm 构建历史虚拟列表组件；npm 的依赖缓存放在
+`.local/runtime/npm-cache/`，构建产物和 `node_modules/` 不提交到 Git。默认使用国内 npm
+镜像，也可以通过 `PAGEINDEX_NPM_REGISTRY` 指定其他 registry。若组件尚未构建或构建失败，
+页面会回退到原有的窗口化历史实现。
+
 ### 3. 使用网页研究
 
 1. 在左侧文档库上传 PDF 或 Markdown，或选择已有文档。
@@ -173,6 +181,7 @@ $env:RUFF_CACHE_DIR = ".local/runtime/ruff-cache"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 uv run --frozen --no-sync ruff check .
 uv run --frozen --no-sync pytest tests/
+pwsh -File .\scripts\build_agent_history_component.ps1
 ```
 
 准备可重复的 Demo 输入：
