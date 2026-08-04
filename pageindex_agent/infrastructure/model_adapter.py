@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
 from typing import Any
 
 from pydantic import ValidationError
@@ -10,21 +11,8 @@ from pydantic import ValidationError
 from ..config import ModelProfile
 from ..domain import TurnRequest
 from ..ports import RetryCallback
-from ..research.contracts import (
-    Clarification,
-    Decision,
-    FinalAnswer,
-    QueryPlan,
-    ToolCall,
-)
-from ..research.prompts import (
-    FINALIZE_PROMPT,
-    QUERY_PLANNER_PROMPT,
-    RESEARCH_DECISION_PROMPT,
-    decision_prompt,
-    planning_prompt,
-    repair_prompt,
-)
+from ..research.contracts import Decision, ToolCall
+from ..research.prompts import FINALIZE_PROMPT, RESEARCH_DECISION_PROMPT, decision_prompt, repair_prompt
 from .openai_transport import OpenAITransport, ProviderError
 
 
@@ -42,66 +30,128 @@ class InvalidModelOutput(RuntimeError):
         self.raw_output = raw_output
 
 
-_PLAN_SCHEMA = {
+_ANSWER_BLOCK_SCHEMA = {
     "type": "object",
     "properties": {
-        "kind": {"type": "string", "enum": ["plan", "clarify"]},
-        "standalone_query": {"type": "string"},
-        "required_aspects": {"type": "array", "items": {"type": "string"}},
-        "visual_intent": {"type": "boolean"},
-        "question": {"type": "string"},
+        "text": {"type": "string"},
+        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+        "history_message_ids": {"type": "array", "items": {"type": "string"}},
+        "claim_type": {"type": "string", "enum": ["direct", "inference", "history_recall"]},
     },
-    # Responses strict JSON Schema requires every declared property to be
-    # required. Clarification-only fields are still returned with empty values
-    # when the model chooses a plan.
-    "required": [
-        "kind",
-        "standalone_query",
-        "required_aspects",
-        "visual_intent",
-        "question",
-    ],
+    "required": ["text", "evidence_ids", "history_message_ids", "claim_type"],
     "additionalProperties": False,
 }
 
 _FINAL_ANSWER_SCHEMA = {
     "type": "object",
     "properties": {
-        "status": {
-            "type": "string",
-            "enum": ["answered", "insufficient_evidence"],
-        },
-        "answer_blocks": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string"},
-                    "evidence_ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
-                    "claim_type": {
-                        "type": "string",
-                        "enum": ["direct", "inference"],
-                    },
-                },
-                "required": ["text", "evidence_ids", "claim_type"],
-                "additionalProperties": False,
-            },
-        },
-        "limitations": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "missing_aspects": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
+        "status": {"type": "string", "enum": ["answered", "insufficient_evidence"]},
+        "answer_blocks": {"type": "array", "items": _ANSWER_BLOCK_SCHEMA},
+        "limitations": {"type": "array", "items": {"type": "string"}},
+        "missing_aspects": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["status", "answer_blocks", "limitations", "missing_aspects"],
     "additionalProperties": False,
 }
+
+_DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["tool", "answer", "clarify"]},
+        "tool_calls": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "call_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    # Some OpenAI-compatible structured-output gateways reject
+                    # open objects with no declared properties. Tool calls from
+                    # the native wire channel still carry an object; JSON
+                    # decisions use a serialized object and are normalized below.
+                    "arguments": {"type": "string"},
+                },
+                "required": ["call_id", "name", "arguments"],
+                "additionalProperties": False,
+            },
+        },
+        "final_answer": {"anyOf": [_FINAL_ANSWER_SCHEMA, {"type": "null"}]},
+        "clarification": {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"question": {"type": "string"}},
+                    "required": ["question"],
+                    "additionalProperties": False,
+                },
+                {"type": "null"},
+            ]
+        },
+    },
+    "required": ["action", "tool_calls", "final_answer", "clarification"],
+    "additionalProperties": False,
+}
+
+
+_NULLABLE_TOOL_ARGUMENTS = frozenset(
+    {
+        "handles",
+        "doc_id",
+        "node_id",
+        "document_revision",
+        "physical_page",
+        "start_line",
+        "end_line",
+        "asset_id",
+    }
+)
+
+
+def _normalize_tool_name(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    for prefix in ("functions.", "function."):
+        if value.startswith(prefix):
+            return value[len(prefix) :]
+    return value
+
+
+def _normalize_tool_call(value: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = dict(value)
+    normalized["name"] = _normalize_tool_name(normalized.get("name"))
+    arguments = normalized.get("arguments")
+    if isinstance(arguments, Mapping):
+        clean_arguments = dict(arguments)
+        for key in _NULLABLE_TOOL_ARGUMENTS:
+            if clean_arguments.get(key) == "null" or (key == "handles" and clean_arguments.get(key) == []):
+                clean_arguments[key] = None
+        normalized["arguments"] = clean_arguments
+    return normalized
+
+
+def _normalize_decision_payload(value: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = dict(value)
+    calls = normalized.get("tool_calls")
+    if not isinstance(calls, list):
+        return normalized
+    normalized_calls: list[dict[str, Any]] = []
+    for call in calls:
+        if not isinstance(call, Mapping):
+            normalized_calls.append(dict(call) if isinstance(call, dict) else {})
+            continue
+        item = dict(call)
+        arguments = item.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except (TypeError, ValueError):
+                parsed = None
+            if not isinstance(parsed, dict):
+                raise InvalidModelOutput(raw_output=value)
+            item["arguments"] = parsed
+        normalized_calls.append(_normalize_tool_call(item))
+    normalized["tool_calls"] = normalized_calls
+    return normalized
 
 
 class ModelTurnSession:
@@ -129,36 +179,8 @@ class ModelTurnSession:
             raise InvalidModelOutput("The active model profile cannot accept this image.")
         self._attachments[attachment_ref] = {"media_type": media_type, "data_base64": data_base64}
 
-    def attachments_for(self, refs: list[str]) -> list[dict[str, str]]:
-        values: list[dict[str, str]] = []
-        for ref in refs:
-            if ref in self._attachments:
-                values.append(dict(self._attachments[ref]))
-        return values
-
-    def plan_or_clarify(self, request: TurnRequest) -> QueryPlan | Clarification:
-        reply = self.transport.complete(system_prompt=QUERY_PLANNER_PROMPT, user_prompt=planning_prompt(request), schema_name="query_plan", schema=_PLAN_SCHEMA, retry_callback=self._retry_callback)
-        data = reply.parsed
-        if not isinstance(data, Mapping):
-            raise InvalidModelOutput(raw_output=data)
-        try:
-            clean = dict(data)
-            kind = clean.pop("kind", None)
-            if kind == "clarify":
-                return Clarification.model_validate({"question": clean.get("question", "")})
-            return QueryPlan.model_validate(
-                {
-                    key: clean[key]
-                    for key in (
-                        "standalone_query",
-                        "required_aspects",
-                        "visual_intent",
-                    )
-                    if key in clean
-                }
-            )
-        except ValidationError as exc:
-            raise InvalidModelOutput(raw_output=data) from exc
+    def attachments_for(self, refs: Sequence[str]) -> list[dict[str, str]]:
+        return [dict(self._attachments[ref]) for ref in refs if ref in self._attachments]
 
     def decide(
         self,
@@ -168,70 +190,54 @@ class ModelTurnSession:
         tools: Sequence[Mapping[str, Any]] = (),
         must_finalize: bool = False,
     ) -> Decision:
-        images: list[dict[str, str]] = []
-        for observation in context.get("observations", []) or []:
-            if isinstance(observation, Mapping):
-                refs = observation.get("attachment_refs", [])
-                if isinstance(refs, list):
-                    images.extend(self.attachments_for([item for item in refs if isinstance(item, str)]))
+        research_state = context.get("research_state", {})
+        observations = research_state.get("observations", []) if isinstance(research_state, Mapping) else []
+        attachment_refs: list[str] = []
+        for observation in observations if isinstance(observations, list) else []:
+            if isinstance(observation, Mapping) and isinstance(observation.get("attachment_refs"), list):
+                attachment_refs.extend(item for item in observation["attachment_refs"] if isinstance(item, str))
+        images = self.attachments_for(list(dict.fromkeys(attachment_refs)))
         system_prompt = RESEARCH_DECISION_PROMPT
         if must_finalize:
             system_prompt = f"{system_prompt}\n\n{FINALIZE_PROMPT}"
         reply = self.transport.complete(
             system_prompt=system_prompt,
             user_prompt=decision_prompt(request, dict(context), must_finalize=must_finalize),
-            schema_name="final_answer",
-            schema=_FINAL_ANSWER_SCHEMA,
+            schema_name="research_decision",
+            schema=_DECISION_SCHEMA,
             tools=[] if must_finalize else [dict(item) for item in tools],
             images=images,
             retry_callback=self._retry_callback,
         )
         if reply.tool_calls:
             try:
-                calls = [ToolCall.model_validate(item) for item in reply.tool_calls]
+                calls = [ToolCall.model_validate(_normalize_tool_call(item)) for item in reply.tool_calls]
             except ValidationError as exc:
                 raise InvalidModelOutput(raw_output=reply.tool_calls) from exc
-            return Decision(action="tool", tool_calls=calls)
+            try:
+                return Decision(action="tool", tool_calls=calls)
+            except ValidationError as exc:
+                raise InvalidModelOutput(raw_output=reply.tool_calls) from exc
         data = reply.parsed
         if not isinstance(data, Mapping):
             raise InvalidModelOutput(raw_output=data)
         try:
-            return Decision(
-                action="answer",
-                final_answer=FinalAnswer.model_validate(data),
-            )
+            return Decision.model_validate(_normalize_decision_payload(data))
         except ValidationError as exc:
             raise InvalidModelOutput(raw_output=data) from exc
 
-    def repair_structured_output(self, operation: str, raw_output: object) -> QueryPlan | Clarification | Decision:
-        schema = _FINAL_ANSWER_SCHEMA if operation == "decision" else _PLAN_SCHEMA
-        reply = self.transport.complete(system_prompt="Repair one invalid structured model output.", user_prompt=repair_prompt(operation, raw_output), schema_name=operation, schema=schema, retry_callback=self._retry_callback)
-        parsed = reply.parsed
-        if not isinstance(parsed, Mapping):
+    def repair_structured_output(self, operation: str, raw_output: object) -> Decision:
+        reply = self.transport.complete(
+            system_prompt="Repair one invalid research decision.",
+            user_prompt=repair_prompt(operation, raw_output),
+            schema_name="research_decision_repair",
+            schema=_DECISION_SCHEMA,
+            retry_callback=self._retry_callback,
+        )
+        if not isinstance(reply.parsed, Mapping):
             raise InvalidModelOutput()
         try:
-            if operation == "decision":
-                return Decision(
-                    action="answer",
-                    final_answer=FinalAnswer.model_validate(parsed),
-                )
-            clean = dict(parsed)
-            kind = clean.pop("kind", None)
-            if kind == "clarify":
-                return Clarification.model_validate(
-                    {"question": clean.get("question", "")}
-                )
-            return QueryPlan.model_validate(
-                {
-                    key: clean[key]
-                    for key in (
-                        "standalone_query",
-                        "required_aspects",
-                        "visual_intent",
-                    )
-                    if key in clean
-                }
-            )
+            return Decision.model_validate(reply.parsed)
         except ValidationError as exc:
             raise InvalidModelOutput() from exc
 
@@ -261,4 +267,11 @@ class ModelAdapter:
         return ModelTurnSession(self.transport, self.profile)
 
 
-__all__ = ["InvalidModelOutput", "ModelAdapter", "ModelTurnSession", "ProviderError"]
+__all__ = [
+    "InvalidModelOutput",
+    "ModelAdapter",
+    "ModelTurnSession",
+    "ProviderError",
+    "_DECISION_SCHEMA",
+    "_FINAL_ANSWER_SCHEMA",
+]

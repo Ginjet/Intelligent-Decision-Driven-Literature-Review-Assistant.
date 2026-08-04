@@ -1,100 +1,50 @@
-"""Compact prompts for query preparation and evidence research."""
+"""Compact prompts for one autonomous research decision path."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from typing import Any
 
 from ..domain import TurnRequest
 
 
-QUERY_PLANNER_PROMPT = """Prepare a document-research query. Resolve references from
-the supplied recent turns, preserve exact names, identifiers, numbers, dates,
-negation, and quoted phrases, and identify visual intent and the required answer
-aspects. Return the required aspects explicitly. The selected documents are already
-available. Clarify only genuine ambiguity in the user's question. Return only the
-required structured result."""
+RESEARCH_DECISION_PROMPT = """You are the decision maker for a document research turn.
+Choose exactly one action: call one or more independent research tools, answer, or
+ask for clarification. Every tool call must state one short information objective.
+Navigation is not evidence. Only current-turn observations support document facts.
+Use history_recall only for what a listed history message already said, and cite its
+history_message_ids instead of PageIndex evidence. Use natural coordinates directly
+when the question identifies one document and page or line. Do not expose hidden reasoning,
+paths, provider markup, or image bytes."""
 
 
-RESEARCH_DECISION_PROMPT = """Research the selected documents to answer the question.
-Navigation results help choose what to read but are not evidence. Use tools while
-required aspects lack evidence. Answer only from registered observations and cite
-their observation IDs in each answer block. Report insufficient evidence instead
-of filling gaps. Never expose hidden reasoning or provider-specific citation
-markup; return only a native tool call or the required structured final answer."""
+FINALIZE_PROMPT = """The research budget or no-progress boundary requires convergence.
+Do not call tools. Return an answer only if every document claim has current-turn
+observations or the block is an explicitly supported history_recall; otherwise
+return insufficient_evidence with missing aspects and limitations."""
 
 
-FINALIZE_PROMPT = """Finalization is required. Do not call tools. Answer only when
-registered observations cover every required aspect; otherwise report insufficient
-evidence with explicit missing aspects and limitations."""
+def decision_prompt(request: TurnRequest, context: dict[str, Any], *, must_finalize: bool) -> str:
+    """Project only the semantic sections the model needs for its next action."""
 
-
-def planning_prompt(request: TurnRequest) -> str:
-    recent = "\n".join(
-        f"User: {turn.user_content}\nAssistant: {turn.assistant_content}"
-        for turn in request.recent_turns
-    )
-    documents = "\n".join(
-        "- "
-        f"{document.doc_name} (doc_id={document.doc_id}, "
-        f"type={document.document_type}, "
-        f"pages={document.page_count if document.page_count is not None else 'unknown'}, "
-        f"lines={document.line_count if document.line_count is not None else 'unknown'})"
-        for document in request.documents
-    )
-    return (
-        f"Question: {request.question}\n"
-        "Selected documents (already available through PageIndex):\n"
-        f"{documents or '(metadata unavailable; use the selected scope and research tools)'}\n"
-        f"Recent completed turns (context only, not evidence):\n{recent or '(none)'}\n"
-        "Return the QueryPlan or clarification object only."
-    )
-
-
-def _visual_capability(context: Mapping[str, object]) -> str:
-    capabilities = context.get("capabilities")
-    enabled = isinstance(capabilities, Mapping) and capabilities.get(
-        "vision_enabled"
-    ) is True
-    if enabled:
-        return (
-            "vision=true. Visual tools are available; only viewed pages or assets "
-            "become visual observations."
-        )
-    return (
-        "vision=false. Visual tools are unavailable; report insufficient evidence "
-        "when text cannot support a required visual claim."
-    )
-
-
-def decision_prompt(
-    request: TurnRequest,
-    context: dict[str, object],
-    *,
-    must_finalize: bool,
-) -> str:
-    visual_state = _visual_capability(context)
-    context_json = json.dumps(context, ensure_ascii=True, sort_keys=True)
-    return (
-        f"Question: {request.question}\n"
-        f"must_finalize={str(must_finalize).lower()}; {visual_state}\n"
-        f"Research state: {context_json}"
-    )
+    projection = {
+        "question": request.question,
+        "recent_context": context.get("recent_context", {}),
+        "scope": context.get("scope", {}),
+        "research_state": context.get("research_state", {}),
+        "capabilities": context.get("capabilities", {}),
+        "budget": context.get("budget", {}),
+        "must_finalize": must_finalize,
+    }
+    return json.dumps(projection, ensure_ascii=True, sort_keys=True)
 
 
 def repair_prompt(operation: str, raw_output: object) -> str:
+    value = repr(raw_output)
     return (
-        f"Repair invalid structured output for {operation}. Return only the required "
-        f"JSON object; do not explain the repair or reveal hidden reasoning. "
-        f"Raw value: {raw_output!r}"
+        f"Repair the invalid {operation} structured output. Return only the required "
+        f"JSON object and preserve the action contract. Invalid output: {value[:4000]}"
     )
 
 
-__all__ = [
-    "FINALIZE_PROMPT",
-    "QUERY_PLANNER_PROMPT",
-    "RESEARCH_DECISION_PROMPT",
-    "decision_prompt",
-    "planning_prompt",
-    "repair_prompt",
-]
+__all__ = ["FINALIZE_PROMPT", "RESEARCH_DECISION_PROMPT", "decision_prompt", "repair_prompt"]

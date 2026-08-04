@@ -41,9 +41,24 @@ class RuntimeConfig(StrictConfig):
     max_recent_chars: int = Field(default=12000, ge=1)
     max_actions: int = Field(default=12, ge=1)
     max_no_progress_actions: int = Field(default=3, ge=1)
+    max_visual_actions: int = Field(default=3, ge=0)
+    max_tool_calls: int | None = Field(default=None, ge=1)
+    max_vision_calls: int | None = Field(default=None, ge=0)
+    max_batch_items: int = Field(default=3, ge=1, le=20)
+    max_description_chars: int = Field(default=4000, ge=100)
+    max_attachment_bytes: int = Field(default=8_000_000, ge=1024)
+    max_attachments: int = Field(default=4, ge=1)
     model_timeout_seconds: float = Field(default=120, gt=0)
     model_retry_attempts: int = Field(default=3, ge=1)
     model_retry_backoff_seconds: float = Field(default=1.0, ge=0)
+
+    @model_validator(mode="after")
+    def apply_explicit_budget_names(self) -> RuntimeConfig:
+        if self.max_tool_calls is not None:
+            self.max_actions = self.max_tool_calls
+        if self.max_vision_calls is not None:
+            self.max_visual_actions = self.max_vision_calls
+        return self
 
 
 class ModelProfile(StrictConfig):

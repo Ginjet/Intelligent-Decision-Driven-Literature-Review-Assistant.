@@ -42,7 +42,13 @@ def build_application(
         retry_attempts=active_config.runtime.model_retry_attempts,
         retry_backoff_seconds=active_config.runtime.model_retry_backoff_seconds,
     )
-    runner = ResearchTurnRunner(research, adapter.new_session, max_actions=active_config.runtime.max_actions, max_no_progress_actions=active_config.runtime.max_no_progress_actions)
+    runner = ResearchTurnRunner(
+        research,
+        adapter.new_session,
+        max_actions=active_config.runtime.max_actions,
+        max_no_progress_actions=active_config.runtime.max_no_progress_actions,
+        max_visual_actions=active_config.runtime.max_visual_actions,
+    )
     application = AgentApplicationService(repository, management, runner, active_config.runtime)
     application.startup()
     return application

@@ -130,8 +130,6 @@ class ModelTurnSession(Protocol):
 
     def set_retry_callback(self, callback: RetryCallback | None) -> None: ...
 
-    def plan_or_clarify(self, request: TurnRequest) -> Any: ...
-
     def decide(
         self,
         request: TurnRequest,

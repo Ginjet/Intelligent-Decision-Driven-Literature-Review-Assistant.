@@ -33,12 +33,12 @@ def test_submit_turn_persists_text_answer_and_evidence_citation(tmp_path):
     assert result.citations[0].start_line == 2
     assert "[cite_001]" in result.assistant_content
     assert research.search_scopes == [["doc_1"]]
-    assert progress[0].message == "正在理解问题并制定研究计划"
-    assert any(event.message.startswith("正在查询：") for event in progress)
+    assert progress[0].message == "正在判断下一项研究动作"
+    assert any(event.message == "正在发现相关文档位置" for event in progress)
     assert any(event.kind == "evidence" for event in progress)
     turns, messages = application.history(conversation.conversation_id)
     assert [turn.status for turn in turns] == ["completed"]
-    assert turns[0].progress_events[0].message == "正在理解问题并制定研究计划"
+    assert turns[0].progress_events[0].message == "正在判断下一项研究动作"
     assert [message.role for message in messages] == ["user", "assistant"]
     assert messages[1].citations[0].availability == "current"
     assert sessions[0].closed

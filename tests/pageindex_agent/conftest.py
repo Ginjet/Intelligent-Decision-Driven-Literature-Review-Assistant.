@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from pageindex_agent.config import RuntimeConfig
 from pageindex_agent.domain import DocumentSummary
 from pageindex_agent.infrastructure.sqlite_repository import SQLiteConversationRepository
+from pageindex_agent.research.contracts import AnswerBlock, Decision, FinalAnswer, ToolCall
 
 
 REVISION = "sha256:" + "a" * 64
@@ -12,7 +13,15 @@ REVISION = "sha256:" + "a" * 64
 
 class FakeManagement:
     def __init__(self):
-        self.documents = [DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="md", doc_name="notes.md", line_count=12)]
+        self.documents = [
+            DocumentSummary(
+                doc_id="doc_1",
+                document_revision=REVISION,
+                document_type="md",
+                doc_name="notes.md",
+                line_count=12,
+            )
+        ]
         self.deleted: list[str] = []
 
     def list_documents(self) -> list[DocumentSummary]:
@@ -26,7 +35,13 @@ class FakeManagement:
         return [by_id[ref["doc_id"]] for ref in refs]
 
     def upload_document(self, filename: str, content: bytes, mode: str = "auto") -> DocumentSummary:
-        document = DocumentSummary(doc_id=f"doc_{len(self.documents) + 1}", document_revision=REVISION, document_type="md", doc_name=filename, line_count=1)
+        document = DocumentSummary(
+            doc_id=f"doc_{len(self.documents) + 1}",
+            document_revision=REVISION,
+            document_type="md",
+            doc_name=filename,
+            line_count=1,
+        )
         self.documents.append(document)
         return document
 
@@ -42,15 +57,22 @@ class FakeManagement:
 class FakeResearch:
     def __init__(self):
         self.search_scopes: list[list[str]] = []
+        self.calls: list[str] = []
+
+    def list_hit(self, node_id: str = "0001") -> dict[str, str]:
+        return {"doc_id": "doc_1", "node_id": node_id, "document_revision": REVISION, "match_level": "node", "rank": 1}
 
     def search(self, query: str, doc_ids: Sequence[str], *, levels=None, top_k: int = 20):
+        self.calls.append("search")
         self.search_scopes.append(list(doc_ids))
-        return {"node_hits": [{"doc_id": "doc_1", "node_id": "0001", "document_revision": REVISION, "match_level": "node", "rank": 1}], "document_hits": [], "warnings": [], "visible_top_k": 1}
+        return {"node_hits": [self.list_hit()], "document_hits": [], "warnings": [], "visible_top_k": 1}
 
     def document_descriptors(self, refs):
+        self.calls.append("document_descriptors")
         return []
 
     def node_descriptors(self, refs):
+        self.calls.append("node_descriptors")
         return [{"doc_id": "doc_1", "node_id": "0001", "document_revision": REVISION, "summary": "Relevant notes"} for _ in refs]
 
     def tree_roots(self, document_ref, *, cursor=None, limit=50):
@@ -60,22 +82,41 @@ class FakeResearch:
         return {}
 
     def document_tree(self, document_ref, token_budget):
-        return {}
+        self.calls.append("document_tree")
+        return {"requires_navigation": False, "tree": {"title": "Notes"}}
 
     def evidence_refs(self, node_refs):
-        return [{"doc_id": "doc_1", "node_id": "0001", "document_revision": REVISION, "line_range": {"doc_id": "doc_1", "document_revision": REVISION, "start_line": 2, "end_line": 4}} for _ in node_refs]
+        self.calls.append("evidence_refs")
+        return [
+            {
+                "doc_id": "doc_1",
+                "node_id": ref["node_id"],
+                "document_revision": REVISION,
+                "line_range": {
+                    "doc_id": "doc_1",
+                    "document_revision": REVISION,
+                    "start_line": 2,
+                    "end_line": 4,
+                },
+            }
+            for ref in node_refs
+        ]
 
     def evidence_lines(self, refs):
+        self.calls.append("evidence_lines")
         return [{"line_range_ref": dict(ref), "blocks": [], "text": "The reporting deadline is 30 June."} for ref in refs]
 
     def parsed_pages(self, refs, include=("text", "blocks", "assets")):
-        return []
+        self.calls.append("parsed_pages")
+        return [{"page_ref": dict(ref), "blocks": [], "text": "A chart is on this page.", "asset_refs": []} for ref in refs]
 
     def rendered_pages(self, refs):
-        return []
+        self.calls.append("rendered_pages")
+        return [{"page_ref": dict(ref), "render_profile": "png@200dpi", "media_type": "image/png", "data_base64": "iVBORw0KGgo="} for ref in refs]
 
     def extracted_assets(self, refs):
-        return []
+        self.calls.append("extracted_assets")
+        return [{"asset_ref": dict(ref), "media_type": "image/png", "data_base64": "iVBORw0KGgo="} for ref in refs]
 
 
 class ScriptedSession:
@@ -86,19 +127,45 @@ class ScriptedSession:
         self.closed = False
         self.requests = []
 
-    def plan_or_clarify(self, request):
-        self.requests.append(request)
-        from pageindex_agent.research.contracts import QueryPlan
-
-        return QueryPlan(standalone_query=request.question, required_aspects=["deadline"])
-
     def decide(self, request, context, *, tools=(), must_finalize=False):
-        from pageindex_agent.research.contracts import AnswerBlock, Decision, FinalAnswer, ToolCall
-
+        self.requests.append((request, context))
         self.decisions += 1
         if self.decisions == 1:
-            return Decision(action="tool", tool_calls=[ToolCall(call_id="call_1", name="read_node_evidence", arguments={"candidate_ids": ["cand_001"]})])
-        return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="The deadline is 30 June.", evidence_ids=["obs_001"], claim_type="direct")]))
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id="call_1",
+                        name="search",
+                        arguments={"objective": "find the deadline", "query": request.question},
+                    )
+                ],
+            )
+        if self.decisions == 2:
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id="call_2",
+                        name="read_text",
+                        arguments={"objective": "confirm the deadline", "handles": ["h_001"]},
+                    )
+                ],
+            )
+        observation = context["research_state"]["observations"][0]
+        return Decision(
+            action="answer",
+            final_answer=FinalAnswer(
+                status="answered",
+                answer_blocks=[
+                    AnswerBlock(
+                        text="The deadline is 30 June.",
+                        evidence_ids=[observation["observation_id"]],
+                        claim_type="direct",
+                    )
+                ],
+            ),
+        )
 
     def repair_structured_output(self, operation, raw_output):
         raise AssertionError("scripted output should not need repair")
@@ -112,7 +179,16 @@ def make_repository(tmp_path):
 
 
 def make_runtime() -> RuntimeConfig:
-    return RuntimeConfig(max_recent_turns=4, max_recent_chars=4000, max_actions=6, max_no_progress_actions=2, model_timeout_seconds=30, model_retry_attempts=3, model_retry_backoff_seconds=0)
+    return RuntimeConfig(
+        max_recent_turns=4,
+        max_recent_chars=4000,
+        max_actions=6,
+        max_no_progress_actions=2,
+        max_visual_actions=2,
+        model_timeout_seconds=30,
+        model_retry_attempts=3,
+        model_retry_backoff_seconds=0,
+    )
 
 
 __all__ = ["FakeManagement", "FakeResearch", "REVISION", "ScriptedSession", "make_repository", "make_runtime"]

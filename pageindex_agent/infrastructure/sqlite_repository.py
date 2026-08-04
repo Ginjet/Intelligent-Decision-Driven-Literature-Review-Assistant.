@@ -420,7 +420,16 @@ class SQLiteConversationRepository:
             size = len(user.content) + len(assistant.content)
             if selected and total + size > max_chars:
                 break
-            selected.append(RecentTurn(turn_id=row["turn_id"], user_content=user.content, assistant_content=assistant.content))
+            selected.append(
+                RecentTurn(
+                    turn_id=row["turn_id"],
+                    user_message_id=user.message_id,
+                    assistant_message_id=assistant.message_id,
+                    user_content=user.content,
+                    assistant_content=assistant.content,
+                    citations=assistant.citations,
+                )
+            )
             total += size
         selected.reverse()
         return selected
