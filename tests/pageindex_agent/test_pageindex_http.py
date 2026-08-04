@@ -3,7 +3,11 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from pageindex_agent.infrastructure.pageindex_http import PageIndexHTTPClient, PageIndexHTTPError
+from pageindex_agent.infrastructure.pageindex_http import (
+    PageIndexHTTPClient,
+    PageIndexHTTPError,
+    bind_backend_trace,
+)
 
 from conftest import REVISION
 
@@ -38,3 +42,18 @@ def test_stale_top_level_error_is_not_retried():
     with pytest.raises(PageIndexHTTPError, match="stale"):
         client.research_view().evidence_refs([{"doc_id": "doc_1", "node_id": "0001", "document_revision": REVISION}])
     assert calls == 1
+
+
+def test_research_http_client_propagates_backend_trace():
+    observed = []
+
+    def handler(request):
+        observed.append(dict(request.headers))
+        return httpx.Response(200, json={"documents": [{"doc_id": "doc_1", "document_revision": REVISION}]})
+
+    client = PageIndexHTTPClient("http://test", client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"))
+    with bind_backend_trace("conv_1", "turn_1"):
+        client.list_document_refs()
+
+    assert observed[0]["x-pageindex-session-id"] == "conv_1"
+    assert observed[0]["x-pageindex-turn-id"] == "turn_1"

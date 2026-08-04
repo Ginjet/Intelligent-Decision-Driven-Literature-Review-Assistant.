@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..domain import DocumentSummary, PublicFailure
+from ..trace import bind_backend_trace, current_backend_trace
 
 
 class _DTO(BaseModel):
@@ -67,6 +68,12 @@ class PageIndexHTTPClient:
         return PageIndexResearchHTTPView(self)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Mapping[str, Any]:
+        trace = current_backend_trace()
+        if trace is not None:
+            headers = dict(kwargs.pop("headers", {}) or {})
+            headers.setdefault("X-PageIndex-Session-ID", trace[0])
+            headers.setdefault("X-PageIndex-Turn-ID", trace[1])
+            kwargs["headers"] = headers
         try:
             response = self._client.request(method, path, **kwargs)
         except httpx.TimeoutException as exc:
@@ -285,6 +292,7 @@ class PageIndexResearchHTTPView:
 
 
 __all__ = [
+    "bind_backend_trace",
     "PageIndexHTTPClient",
     "PageIndexHTTPError",
     "PageIndexManagementHTTPView",

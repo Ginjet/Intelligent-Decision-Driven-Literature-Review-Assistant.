@@ -160,9 +160,17 @@ Agent 启动脚本会检查 `pageindex_agent/ui/history_component_frontend/dist/
 
 - `PAGEINDEX_WORKSPACE` 指向 Backend 的文档、sidecar 和索引目录；
 - `.local/runtime/agent/agent.db` 保存 Agent 会话和研究记录；
+- `.local/runtime/sessions.sqlite3` 保存 Backend 的 HTTP 请求时间线和内部调试事件；
 - `.local/scratch/` 保存可重复生成的 Demo 输入和 UI 截图。
 
-除非需要重置状态，不要删除上述本地数据。
+上面两个 SQLite 文件都是相对于项目根目录（从项目根目录启动时）的本地运行状态，
+彼此独立：`agent.db` 保存对话、研究轮次、消息、进度、结果和引用；
+`sessions.sqlite3` 保存 Backend 收到的请求、返回的响应、耗时、错误和解析器 LLM
+调用详情，用于定位一次请求中发生了什么。Backend 调试库按原始内容保存，不做脱敏，
+可能包含用户问题、文档内容、Prompt、Token 或其他凭据；不应提交 Git，也不应通过公网
+暴露。需要调整 Backend 调试库位置时，设置 `PAGEINDEX_SESSION_DB`；需要查询它时，
+设置 `PAGEINDEX_DEBUG_SESSIONS=true` 后使用 `/debug/sessions` 接口。除非需要重置状态，
+不要删除上述本地数据。
 
 ## 配置与环境隔离
 

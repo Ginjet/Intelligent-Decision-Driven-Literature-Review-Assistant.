@@ -32,6 +32,7 @@ class BackendClient:
     def __init__(self, base_url: str, *, timeout: float = 120.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.session_id = f"example_{uuid4().hex}"
 
     def _request(
         self,
@@ -42,6 +43,7 @@ class BackendClient:
         content_type: str | None = None,
     ) -> JsonObject:
         headers = {"Accept": "application/json"}
+        headers["X-PageIndex-Session-ID"] = self.session_id
         if content_type is not None:
             headers["Content-Type"] = content_type
         request = Request(

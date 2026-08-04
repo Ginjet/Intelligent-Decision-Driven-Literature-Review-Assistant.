@@ -26,6 +26,20 @@ uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8
 authentication or TLS and should remain bound to loopback unless a suitable
 security layer is placed in front of it. See [`SECURITY.md`](../SECURITY.md).
 
+Backend request timelines, including raw request/response and backend parser
+LLM content, are stored locally at `.local/runtime/sessions.sqlite3` relative to
+the project directory used to start the server. Set `PAGEINDEX_SESSION_DB` to
+override the path. Set `PAGEINDEX_DEBUG_SESSIONS=true` to enable the read-only
+local session inspection endpoints; keep the server bound to loopback when they
+are enabled. The database is intentionally unredacted and should be deleted
+when it is no longer needed.
+
+The formal Local Research Agent stores its own conversation and research state
+separately in `.local/runtime/agent/agent.db`, configured by
+`[storage].sqlite_path` in [`config/agent.toml`](../config/agent.toml). The
+Backend database is an HTTP and internal-event trace; it is not the Agent's
+conversation database, and the Backend does not own the Agent's final answers.
+
 [`config/backend.toml`](../config/backend.toml) is the versioned backend/RAG
 configuration. The formal Agent uses [`config/agent.toml`](../config/agent.toml).
 `.env.local` is the local environment for the backend and formal Agent. Every

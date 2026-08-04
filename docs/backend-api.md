@@ -141,6 +141,40 @@ The two document-list endpoints intentionally differ: `/documents` returns
 descriptors for operators, while `/agent/documents` returns only versioned
 DocumentRefs for Agent workflows.
 
+## Local session observability
+
+The backend records a best-effort event timeline in
+`.local/runtime/sessions.sqlite3` relative to the project directory used to
+start the server. The database is local runtime state and is ignored by Git.
+By default, each HTTP request gets a generated session ID. To join several
+Agent requests into one conversation, send the same
+`X-PageIndex-Session-ID` value on each request and optionally send
+`X-PageIndex-Turn-ID` for each turn. The backend returns the generated or
+accepted session and request IDs in response headers.
+
+The timeline stores raw request bodies, response bodies, request paths, status
+codes, durations, error details, and internal events. JSON and text bodies are
+stored directly in the event JSON; binary bodies are stored as base64. Backend
+parser LLM events store the full model input messages, prompt, retry
+information, and response. This is intentionally unredacted for personal local debugging, so
+the database may grow quickly and can contain credentials or private content.
+This file is separate from the formal Agent conversation database at
+`.local/runtime/agent/agent.db`, which stores conversations, turns, messages,
+progress, outcomes, and citations. The Agent database path is configured by
+`[storage].sqlite_path` in `config/agent.toml`.
+
+For local debugging only, set `PAGEINDEX_DEBUG_SESSIONS=true` before starting
+the server. This enables read-only endpoints:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/debug/sessions` | List recent sessions |
+| `GET` | `/debug/sessions/{session_id}` | Read one session timeline |
+
+Keep the server bound to localhost when enabling these endpoints. A custom
+database path can be supplied with `PAGEINDEX_SESSION_DB`. Delete the database
+manually when its captured content is no longer needed.
+
 ## Document management
 
 Uploads use `multipart/form-data` with a required `file` field and optional

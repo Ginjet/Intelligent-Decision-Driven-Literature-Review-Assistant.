@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
+from uuid import uuid4
 
 import litellm
 from openai import AsyncOpenAI, OpenAI
 
 from ..config import load_project_environment, load_settings
 from ..domain.tree import structure_to_list
+from ..observability import record_current_event
 
 
 litellm.drop_params = True
@@ -96,6 +99,25 @@ def count_tokens(text: str | None, model: str | None = None) -> int:
     return litellm.token_counter(model=model, text=text)
 
 
+def _llm_trace_payload(
+    operation_id: str,
+    model: str | None,
+    prompt: str,
+    messages: Sequence[Mapping[str, object]],
+    max_output_tokens: int | None = None,
+) -> dict[str, object]:
+    return {
+        "operation_id": operation_id,
+        "model": model or "",
+        "prompt": prompt,
+        "messages": [dict(message) for message in messages],
+        "prompt_chars": len(prompt),
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        "message_count": len(messages),
+        "max_output_tokens": max_output_tokens,
+    }
+
+
 def llm_completion(
     model: str | None,
     prompt: str,
@@ -117,6 +139,13 @@ def llm_completion(
         else [{"role": "user", "content": prompt}]
     )
     profile = _llm_runtime_profile()
+    operation_id = f"llm_{uuid4().hex}"
+    trace_payload = _llm_trace_payload(
+        operation_id, model, prompt, messages, max_output_tokens
+    )
+    started = time.perf_counter()
+    record_current_event("llm.started", payload=trace_payload)
+    last_error_type: str | None = None
     for attempt in range(10):
         try:
             with _openai_client(profile) as client:
@@ -127,14 +156,40 @@ def llm_completion(
                         profile,
                         max_output_tokens=max_output_tokens,
                     )
-                )
+            )
             content, finish_reason = _chat_completion_content(response)
+            record_current_event(
+                "llm.completed",
+                payload={
+                    **trace_payload,
+                    "attempts": attempt + 1,
+                    "finish_reason": finish_reason,
+                    "response": content,
+                    "response_chars": len(content),
+                },
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
             return (content, finish_reason) if return_finish_reason else content
         except Exception as exc:
+            last_error_type = type(exc).__name__
             logging.error("Error: %s", exc)
+            record_current_event(
+                "llm.retry",
+                payload={**trace_payload, "attempt": attempt + 1},
+                error_type=last_error_type,
+            )
             if attempt < 9:
                 time.sleep(1)
     logging.error("Max retries reached for prompt: %s", prompt)
+    record_current_event(
+        "llm.failed",
+        payload={
+            **trace_payload,
+            "attempts": 10,
+        },
+        duration_ms=(time.perf_counter() - started) * 1000,
+        error_type=last_error_type,
+    )
     return ("", "error") if return_finish_reason else ""
 
 
@@ -143,6 +198,11 @@ async def llm_acompletion(model: str | None, prompt: str) -> str:
         model = model.removeprefix("litellm/")
     messages = [{"role": "user", "content": prompt}]
     profile = _llm_runtime_profile()
+    operation_id = f"llm_{uuid4().hex}"
+    trace_payload = _llm_trace_payload(operation_id, model, prompt, messages)
+    started = time.perf_counter()
+    record_current_event("llm.started", payload=trace_payload)
+    last_error_type: str | None = None
     for attempt in range(10):
         try:
             api_key = profile.get("api_key")
@@ -159,14 +219,36 @@ async def llm_acompletion(model: str | None, prompt: str) -> str:
             ) as client:
                 response = await client.chat.completions.create(
                     **_chat_completion_kwargs(model, messages, profile)
-                )
+            )
             content, _finish_reason = _chat_completion_content(response)
+            record_current_event(
+                "llm.completed",
+                payload={
+                    **trace_payload,
+                    "attempts": attempt + 1,
+                    "response": content,
+                    "response_chars": len(content),
+                },
+                duration_ms=(time.perf_counter() - started) * 1000,
+            )
             return content
         except Exception as exc:
+            last_error_type = type(exc).__name__
             logging.error("Error: %s", exc)
+            record_current_event(
+                "llm.retry",
+                payload={**trace_payload, "attempt": attempt + 1},
+                error_type=last_error_type,
+            )
             if attempt < 9:
                 await asyncio.sleep(1)
     logging.error("Max retries reached for prompt: %s", prompt)
+    record_current_event(
+        "llm.failed",
+        payload={**trace_payload, "attempts": 10},
+        duration_ms=(time.perf_counter() - started) * 1000,
+        error_type=last_error_type,
+    )
     return ""
 
 

@@ -7,6 +7,7 @@ from typing import Any
 
 from .domain import Conversation, DocumentSummary, Message, ProgressRecord, PublicFailure, ResearchLimits, TurnRecord, TurnRequest, TurnResult, TurnSummary
 from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, ProgressEvent, TurnRunner
+from .trace import bind_backend_trace
 
 
 class AgentApplicationService:
@@ -134,28 +135,28 @@ class AgentApplicationService:
                 progress(event)
 
         try:
-            documents = self._scope_documents(conversation.scope_doc_ids)
-            recent = self.repository.recent_completed_turns(conversation_id, self.runtime.max_recent_turns, self.runtime.max_recent_chars)
-            request = TurnRequest(
-                turn_id=turn.turn_id,
-                conversation_id=conversation_id,
-                question=question,
-                scope_doc_ids=list(turn.scope_doc_ids),
-                recent_turns=recent,
-                documents=documents,
-                limits=ResearchLimits(
-                    max_recent_chars=int(getattr(self.runtime, "max_recent_chars", 12000)),
-                    max_actions=int(getattr(self.runtime, "max_actions", 12)),
-                    max_no_progress_actions=int(getattr(self.runtime, "max_no_progress_actions", 3)),
-                    max_visual_actions=int(getattr(self.runtime, "max_visual_actions", 3)),
-                    max_batch_items=int(getattr(self.runtime, "max_batch_items", 3)),
-                    max_description_chars=int(getattr(self.runtime, "max_description_chars", 4000)),
-                    max_attachment_bytes=int(getattr(self.runtime, "max_attachment_bytes", 8_000_000)),
-                    max_attachments=int(getattr(self.runtime, "max_attachments", 4)),
-                    model_timeout_seconds=float(getattr(self.runtime, "model_timeout_seconds", 120)),
-                ),
-            )
-            result = self.runner.run(request, capture_progress)
+            with bind_backend_trace(conversation_id, turn.turn_id):
+                documents = self._scope_documents(conversation.scope_doc_ids)
+                recent = self.repository.recent_completed_turns(conversation_id, self.runtime.max_recent_turns, self.runtime.max_recent_chars)
+                request = TurnRequest(
+                    turn_id=turn.turn_id,
+                    conversation_id=conversation_id,
+                    question=question,
+                    scope_doc_ids=list(turn.scope_doc_ids),
+                    recent_turns=recent,
+                    documents=documents,
+                    limits=ResearchLimits(
+                        max_recent_chars=int(getattr(self.runtime, "max_recent_chars", 12000)),
+                        max_actions=int(getattr(self.runtime, "max_actions", 12)),
+                        max_no_progress_actions=int(getattr(self.runtime, "max_no_progress_actions", 3)),
+                        max_visual_actions=int(getattr(self.runtime, "max_visual_actions", 3)),
+                        max_batch_items=int(getattr(self.runtime, "max_batch_items", 3)),
+                        max_attachment_bytes=int(getattr(self.runtime, "max_attachment_bytes", 8_000_000)),
+                        max_attachments=int(getattr(self.runtime, "max_attachments", 4)),
+                        model_timeout_seconds=float(getattr(self.runtime, "model_timeout_seconds", 120)),
+                    ),
+                )
+                result = self.runner.run(request, capture_progress)
         except Exception as exc:
             failure = self._failure(exc)
             self.repository.fail_turn(turn.turn_id, failure, progress_events)
