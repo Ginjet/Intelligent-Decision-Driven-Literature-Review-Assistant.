@@ -52,10 +52,18 @@ def _summary(value: Mapping[str, Any]) -> DocumentSummary:
 
 
 class PageIndexHTTPClient:
-    def __init__(self, base_url: str, timeout_seconds: float = 30, client: httpx.Client | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        timeout_seconds: float = 30,
+        client: httpx.Client | None = None,
+        *,
+        allow_degraded_search: bool = False,
+    ):
         self.base_url = base_url.rstrip("/")
         self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout_seconds)
         self._owns_client = client is None
+        self.allow_degraded_search = allow_degraded_search
 
     def close(self) -> None:
         if self._owns_client:
@@ -97,7 +105,7 @@ class PageIndexHTTPClient:
             raise PageIndexHTTPError("internal_error", "PageIndex returned an invalid response.", status_code=response.status_code, retryable=False)
         return payload
 
-    def _batch(self, path: str, body: Mapping[str, Any], *, identity_key: str | None = None) -> list[Mapping[str, Any] | PublicFailure]:
+    def _batch(self, path: str, body: Mapping[str, Any], *, identity_key: str | None = None) -> list[Mapping[str, Any]]:
         payload = self._request("POST", path, json=dict(body))
         raw_results = payload.get("results")
         if not isinstance(raw_results, list):
@@ -105,12 +113,13 @@ class PageIndexHTTPClient:
         expected = next((value for value in body.values() if isinstance(value, list)), None)
         if expected is None or len(raw_results) != len(expected):
             raise PageIndexHTTPError("internal_error", "PageIndex returned an incomplete batch response.", retryable=False)
-        values: list[Mapping[str, Any] | PublicFailure] = []
-        for expected_index, item in enumerate(raw_results):
+        values: dict[int, Mapping[str, Any]] = {}
+        for item in raw_results:
             if not isinstance(item, Mapping):
                 raise PageIndexHTTPError("internal_error", "PageIndex returned an invalid batch item.", retryable=False)
-            if item.get("input_index") != expected_index:
-                raise PageIndexHTTPError("internal_error", "PageIndex returned an out-of-order batch item.", retryable=False)
+            input_index = item.get("input_index")
+            if not isinstance(input_index, int) or input_index < 0 or input_index >= len(expected) or input_index in values:
+                raise PageIndexHTTPError("internal_error", "PageIndex returned an invalid batch index.", retryable=False)
             error = item.get("error")
             if error is not None:
                 if not isinstance(error, Mapping):
@@ -119,15 +128,25 @@ class PageIndexHTTPClient:
                 message = error.get("message", "PageIndex could not resolve the reference.")
                 if code == "stale_revision":
                     raise PageIndexHTTPError("stale_revision", str(message), retryable=False)
-                values.append(PublicFailure(failure_code="pageindex_unavailable", retryable=True, public_message=str(message)))
+                values[input_index] = {
+                    "input_index": input_index,
+                    "error": {
+                        "code": str(code)[:80],
+                        "message": str(message)[:500],
+                        "retryable": bool(error.get("retryable", True)),
+                        "details": dict(error.get("details", {})) if isinstance(error.get("details"), Mapping) else {},
+                    },
+                }
                 continue
             value = item.get("value")
             if not isinstance(value, Mapping):
                 raise PageIndexHTTPError("internal_error", "PageIndex returned an invalid batch value.", retryable=False)
             if identity_key is not None and not isinstance(value.get(identity_key), Mapping):
                 raise PageIndexHTTPError("internal_error", "PageIndex returned an invalid reference value.", retryable=False)
-            values.append(dict(value))
-        return values
+            values[input_index] = {"input_index": input_index, "value": dict(value)}
+        if len(values) != len(expected):
+            raise PageIndexHTTPError("internal_error", "PageIndex returned an incomplete batch response.", retryable=False)
+        return [values[index] for index in range(len(expected))]
 
     def list_documents(self) -> list[DocumentSummary]:
         payload = self._request("GET", "/documents", params={"limit": 1000})
@@ -151,9 +170,13 @@ class PageIndexHTTPClient:
     def descriptors(self, refs: Sequence[Mapping[str, str]]) -> list[DocumentSummary]:
         values = self._batch("/agent/documents/descriptors", {"document_refs": list(refs)})
         summaries: list[DocumentSummary] = []
-        for value in values:
-            if isinstance(value, PublicFailure):
-                raise PageIndexHTTPError(value.failure_code, value.public_message, retryable=value.retryable)
+        for item in values:
+            error = item.get("error")
+            if isinstance(error, Mapping):
+                raise PageIndexHTTPError(str(error.get("code", "pageindex_unavailable")), str(error.get("message", "PageIndex could not resolve the reference.")), retryable=bool(error.get("retryable", True)))
+            value = item.get("value")
+            if not isinstance(value, Mapping):
+                raise PageIndexHTTPError("internal_error", "PageIndex returned an invalid document descriptor.", retryable=False)
             summaries.append(_summary(value))
         return summaries
 
@@ -189,7 +212,7 @@ class PageIndexHTTPClient:
                 "levels": list(levels or ("document", "section", "node")),
                 "doc_ids": list(doc_ids),
                 "mode": "auto",
-                "allow_degraded": False,
+                "allow_degraded": self.allow_degraded_search,
             },
         )
         if not isinstance(payload.get("node_hits"), list) or not isinstance(payload.get("document_hits"), list):

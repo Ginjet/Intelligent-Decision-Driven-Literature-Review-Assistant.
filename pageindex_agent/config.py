@@ -48,6 +48,8 @@ class RuntimeConfig(StrictConfig):
     max_description_chars: int = Field(default=4000, ge=100)
     max_attachment_bytes: int = Field(default=8_000_000, ge=1024)
     max_attachments: int = Field(default=4, ge=1)
+    max_observation_chars: int = Field(default=12000, ge=1000)
+    allow_degraded_search: bool = False
     model_timeout_seconds: float = Field(default=120, gt=0)
     model_retry_attempts: int = Field(default=3, ge=1)
     model_retry_backoff_seconds: float = Field(default=1.0, ge=0)

@@ -12,6 +12,24 @@ RESEARCH_DECISION_PROMPT = """You are the decision maker for a document research
 Choose exactly one action: call one or more independent research tools, answer, or
 ask for clarification. Every tool call must state one short information objective.
 Navigation is not evidence. Only current-turn observations support document facts.
+For a general question without an explicit page or line, begin with `search` or
+`inspect` on the scoped document. A document-target `inspect` uses its exact `doc_id`
+with `node_id` omitted or null; it does not guess a node ID. Never invent a node ID,
+page number, line range, revision, or opaque handle. Use only coordinates stated in
+the question or returned by a completed tool call. Use only the handles returned by
+the latest completed decision. `inspect` consumes a candidate and returns a readable
+node handle; use that new node handle for the next read. A page handle can be read as
+parsed PDF text or viewed visually, while an asset handle is only for visual asset
+reading. Natural coordinates are revision-checked.
+Every locator tool call must use exactly one locator form: handles, a node_id, a
+physical_page, or a complete start_line plus end_line pair. Do not combine node_id
+with page or line coordinates, and do not send an empty handles list as a locator.
+The code-derived effect distinguishes navigation from evidence; do not claim progress
+that is not present in the returned effect. When continuation is returned, call the
+same read tool with its handle and stop only after the reported coverage is sufficient.
+When a tool returns an error, follow its error code and change the locator or tool;
+never repeat the same invalid call. If no evidence was obtained, do not answer a
+document fact.
 Use history_recall only for what a listed history message already said, and cite its
 history_message_ids instead of PageIndex evidence. Use natural coordinates directly
 when the question identifies one document and page or line. Do not expose hidden reasoning,

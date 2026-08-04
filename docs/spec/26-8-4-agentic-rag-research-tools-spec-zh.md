@@ -256,19 +256,38 @@ handle 可以保留到本轮结束，但仍受数量和预算限制。handle 不
 {
   "objective": "确认框架图所在页",
   "status": "progress",
+  "effect": {
+    "kind": "navigation",
+    "new_navigation": 1,
+    "new_actionable_handles": 1,
+    "new_observations": 0
+  },
   "handles": [],
   "observations": [],
   "navigation": [],
+  "continuation": null,
   "warnings": [],
   "error": null
 }
 ```
 
+- `effect` 由 Agent 代码从 turn-local registry 计算，`kind` 为 `navigation`、`evidence`、`mixed` 或
+  `none`；`progress` 必须有正的 navigation、actionable handle 或 observation 增量。重复
+  descriptor、重复 observation 和只改变 objective 的同一语义动作不会伪造 progress；budget 的
+  no-progress streak 根据该增量更新。
 - `handles`：仍可继续操作的单轮 opaque handles；
 - `observations`：本次成功登记的可引用 evidence；
 - `navigation`：不可引用的候选、descriptor、tree 或 locator；
+- `continuation`：长行范围或多页证据的下一次 `read_text` 输入，至少包含 `kind`、`remaining` 和
+  一个可执行 handle；
 - `warnings`：PageIndex 公开 warning；
 - `error`：稳定的公开错误对象。
+
+工具 selector 保持扁平 nullable schema 以兼容不同模型 provider，但执行器验证恰好一种定位方式：
+`inspect` 接受 document/node handle 或自然 document/node 坐标，`read_text` 接受
+document/node/page/line-range handle 或一种自然坐标，页面和资产视觉工具分别只接受 page 或
+asset handle/自然坐标。所有 handle 先无副作用解析，PageIndex batch 按原始 `input_index` 归一化，
+只有成功或确定性终止的 item 才提交消费；retryable item 保留原 handle 和重试资格。
 
 结束研究不是信息获取工具。模型继续使用结构化 `Decision(action="answer")`，不增加 `finish`
 工具，也不为结束动作消耗工具预算。

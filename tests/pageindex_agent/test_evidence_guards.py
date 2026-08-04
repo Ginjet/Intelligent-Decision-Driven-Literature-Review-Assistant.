@@ -4,7 +4,7 @@ import pytest
 
 from pageindex_agent.domain import DocumentSummary, TurnRequest
 from pageindex_agent.research.contracts import AnswerBlock
-from pageindex_agent.research.state import CitationRegistry, ObservationRegistry, RefRegistry, ResearchContext, ResearchContractError
+from pageindex_agent.research.state import BudgetState, CitationRegistry, HandleRegistry, ObservationRegistry, RefRegistry, ResearchContext, ResearchContractError
 from pageindex_agent.research.tools import ResearchTools
 
 from conftest import FakeResearch, REVISION
@@ -41,6 +41,39 @@ def test_only_registered_observations_can_be_cited():
         document_name="notes.md",
     )
     assert registry.citations_for([observation.observation_id])[0].source_kind == "markdown_lines"
+
+
+def test_observation_registry_reports_reused_source_without_new_observation():
+    observations = ObservationRegistry()
+    kwargs = {
+        "source_kind": "markdown_lines",
+        "source_ref": {"doc_id": "doc_1", "document_revision": REVISION, "start_line": 1, "end_line": 2},
+        "text": "evidence",
+        "document_name": "notes.md",
+    }
+    first, created = observations.add(**kwargs)
+    second, reused = observations.add(**kwargs)
+    assert created is True
+    assert reused is False
+    assert first.observation_id == second.observation_id
+
+
+def test_handle_registry_reclaims_inactive_capacity_and_keeps_monotonic_ids():
+    refs = RefRegistry(["doc_1"])
+    registry = HandleRegistry(refs, max_handles=1)
+    first = registry.create(kind="candidate", ref={"doc_id": "doc_1", "document_revision": REVISION, "node_id": "0001"}, objective="q", created_action=1, remaining_uses=1)
+    registry.commit(first.handle_id, operation="inspect")
+    second = registry.create(kind="candidate", ref={"doc_id": "doc_1", "document_revision": REVISION, "node_id": "0002"}, objective="q", created_action=2, remaining_uses=1)
+    assert first.handle_id == "h_001"
+    assert second.handle_id == "h_002"
+
+
+def test_budget_uses_effect_delta_instead_of_progress_status_string():
+    budget = BudgetState(max_tool_calls=5, max_vision_calls=1, max_no_progress=3)
+    budget.record("progress", {"kind": "none", "new_navigation": 0, "new_actionable_handles": 0, "new_observations": 0})
+    assert budget.no_progress_streak == 1
+    budget.record("progress", {"kind": "evidence", "new_navigation": 0, "new_actionable_handles": 0, "new_observations": 1})
+    assert budget.no_progress_streak == 0
 
 
 def test_answer_blocks_separate_history_recall_from_current_evidence():

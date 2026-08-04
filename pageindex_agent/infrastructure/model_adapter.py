@@ -116,8 +116,11 @@ def _normalize_tool_name(value: object) -> object:
     return value
 
 
-def _normalize_tool_call(value: Mapping[str, Any]) -> dict[str, Any]:
+def _normalize_tool_call(value: Mapping[str, Any], *, fallback_call_id: str = "call_1") -> dict[str, Any]:
     normalized = dict(value)
+    call_id = normalized.get("call_id")
+    if not isinstance(call_id, str) or not call_id.strip():
+        normalized["call_id"] = fallback_call_id
     normalized["name"] = _normalize_tool_name(normalized.get("name"))
     arguments = normalized.get("arguments")
     if isinstance(arguments, Mapping):
@@ -135,7 +138,7 @@ def _normalize_decision_payload(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(calls, list):
         return normalized
     normalized_calls: list[dict[str, Any]] = []
-    for call in calls:
+    for index, call in enumerate(calls, start=1):
         if not isinstance(call, Mapping):
             normalized_calls.append(dict(call) if isinstance(call, dict) else {})
             continue
@@ -149,7 +152,7 @@ def _normalize_decision_payload(value: Mapping[str, Any]) -> dict[str, Any]:
             if not isinstance(parsed, dict):
                 raise InvalidModelOutput(raw_output=value)
             item["arguments"] = parsed
-        normalized_calls.append(_normalize_tool_call(item))
+        normalized_calls.append(_normalize_tool_call(item, fallback_call_id=f"call_{index}"))
     normalized["tool_calls"] = normalized_calls
     return normalized
 
@@ -211,7 +214,12 @@ class ModelTurnSession:
         )
         if reply.tool_calls:
             try:
-                calls = [ToolCall.model_validate(_normalize_tool_call(item)) for item in reply.tool_calls]
+                calls = [
+                    ToolCall.model_validate(
+                        _normalize_tool_call(item, fallback_call_id=f"call_{index}")
+                    )
+                    for index, item in enumerate(reply.tool_calls, start=1)
+                ]
             except ValidationError as exc:
                 raise InvalidModelOutput(raw_output=reply.tool_calls) from exc
             try:
@@ -237,7 +245,7 @@ class ModelTurnSession:
         if not isinstance(reply.parsed, Mapping):
             raise InvalidModelOutput()
         try:
-            return Decision.model_validate(reply.parsed)
+            return Decision.model_validate(_normalize_decision_payload(reply.parsed))
         except ValidationError as exc:
             raise InvalidModelOutput() from exc
 

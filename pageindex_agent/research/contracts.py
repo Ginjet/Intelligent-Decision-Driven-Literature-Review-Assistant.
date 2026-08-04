@@ -24,6 +24,33 @@ class Handle(StrictModel):
     remaining_uses: int = Field(default=1, ge=1)
 
 
+class ToolEffect(StrictModel):
+    """Code-derived state delta for one research action."""
+
+    kind: Literal["navigation", "evidence", "mixed", "none"]
+    new_navigation: int = Field(default=0, ge=0)
+    new_actionable_handles: int = Field(default=0, ge=0)
+    new_observations: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def validate_kind(self) -> ToolEffect:
+        has_navigation = self.new_navigation > 0 or self.new_actionable_handles > 0
+        has_evidence = self.new_observations > 0
+        expected = "mixed" if has_navigation and has_evidence else "evidence" if has_evidence else "navigation" if has_navigation else "none"
+        if self.kind != expected:
+            raise ValueError("tool effect kind does not match its delta")
+        return self
+
+
+class Continuation(StrictModel):
+    """A bounded next read represented by an existing opaque handle."""
+
+    kind: str = Field(min_length=1, max_length=40)
+    remaining: int = Field(ge=1)
+    handle: str = Field(min_length=1, max_length=80)
+    cursor: str | None = None
+
+
 class Budget(StrictModel):
     tool_calls_remaining: int = Field(ge=0)
     vision_calls_remaining: int = Field(ge=0)
@@ -108,9 +135,11 @@ class ToolResult(StrictModel):
 
     objective: str = Field(min_length=1, max_length=240)
     status: Literal["progress", "no_match", "blocked", "error"]
+    effect: ToolEffect = Field(default_factory=lambda: ToolEffect(kind="none"))
     handles: list[dict[str, Any]] = Field(default_factory=list)
     observations: list[dict[str, Any]] = Field(default_factory=list)
     navigation: list[dict[str, Any]] = Field(default_factory=list)
+    continuation: Continuation | None = None
     warnings: list[dict[str, Any]] = Field(default_factory=list)
     error: dict[str, Any] | None = None
 
@@ -126,19 +155,26 @@ class ToolResult(StrictModel):
 def as_tool_result(value: Mapping[str, Any]) -> ToolResult:
     """Validate an adapter-produced result before it reaches the model."""
 
-    return ToolResult.model_validate(dict(value))
+    result = ToolResult.model_validate(dict(value))
+    if result.status == "progress" and result.effect.kind == "none":
+        raise ValueError("progress results require a positive state delta")
+    if result.status != "progress" and result.effect.kind != "none":
+        raise ValueError("non-progress results cannot report a state delta")
+    return result
 
 
 __all__ = [
     "AnswerBlock",
     "Budget",
     "Clarification",
+    "Continuation",
     "Decision",
     "FinalAnswer",
     "Handle",
     "Objective",
     "StrictModel",
     "ToolCall",
+    "ToolEffect",
     "ToolResult",
     "as_tool_result",
 ]

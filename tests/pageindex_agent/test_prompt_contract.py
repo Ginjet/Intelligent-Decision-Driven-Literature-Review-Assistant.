@@ -8,6 +8,9 @@ from pageindex_agent.research.state import ResearchContext
 def test_prompt_has_one_autonomous_research_path():
     assert "exactly one action" in RESEARCH_DECISION_PROMPT
     assert "Navigation is not evidence" in RESEARCH_DECISION_PROMPT
+    assert "Never invent a node ID" in RESEARCH_DECISION_PROMPT
+    assert "exactly one locator form" in RESEARCH_DECISION_PROMPT
+    assert "never repeat the same invalid call" in RESEARCH_DECISION_PROMPT
     assert "history_recall" in RESEARCH_DECISION_PROMPT
     assert "Do not call tools" in FINALIZE_PROMPT
     assert "QueryPlan" not in RESEARCH_DECISION_PROMPT

@@ -97,3 +97,34 @@ def test_visual_budget_is_independent_from_total_budget():
     # uniform capability result and does not make a PageIndex call in Graph.
     result = tools.execute("view_page", {"objective": "view page two", "physical_page": 2})
     assert result["status"] == "progress"
+
+
+def test_descriptor_page_field_creates_page_and_asset_handles():
+    class VisualResearch(FakeResearch):
+        def node_descriptors(self, refs):
+            return [
+                {
+                    "doc_id": "doc_1",
+                    "node_id": ref["node_id"],
+                    "document_revision": REVISION,
+                    "summary": "Figure",
+                    "visual_items": [{"visual_id": "v1", "page": 2, "asset_id": "asset-1"}],
+                }
+                for ref in refs
+            ]
+
+    request = TurnRequest(
+        turn_id="turn_1",
+        conversation_id="conv_1",
+        question="figure",
+        scope_doc_ids=["doc_1"],
+        documents=[DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="pdf", doc_name="a.pdf", page_count=3)],
+    )
+    context = ResearchContext.create(request)
+    tools = ResearchTools(VisualResearch(), context, vision=True)
+    inspected = tools.execute("inspect", {"objective": "inspect figure", "doc_id": "doc_1", "node_id": "0001"})
+
+    assert {item["kind"] for item in inspected["handles"]} >= {"node", "page", "asset"}
+    page = next(item for item in inspected["handles"] if item["kind"] == "page")
+    viewed = tools.execute("view_page", {"objective": "view figure page", "handles": [page["handle"]]})
+    assert viewed["observations"][0]["source_kind"] == "rendered_page"

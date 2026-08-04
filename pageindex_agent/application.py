@@ -153,6 +153,8 @@ class AgentApplicationService:
                         max_batch_items=int(getattr(self.runtime, "max_batch_items", 3)),
                         max_attachment_bytes=int(getattr(self.runtime, "max_attachment_bytes", 8_000_000)),
                         max_attachments=int(getattr(self.runtime, "max_attachments", 4)),
+                        max_observation_chars=int(getattr(self.runtime, "max_observation_chars", 12000)),
+                        allow_degraded_search=bool(getattr(self.runtime, "allow_degraded_search", False)),
                         model_timeout_seconds=float(getattr(self.runtime, "model_timeout_seconds", 120)),
                     ),
                 )

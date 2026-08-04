@@ -71,6 +71,8 @@ class HandleRecord:
     created_action: int
     remaining_uses: int = 2
     active: bool = True
+    completed_operations: set[str] = field(default_factory=set)
+    continuation_refs: list[dict[str, Any]] = field(default_factory=list)
 
 
 class HandleRegistry:
@@ -80,6 +82,24 @@ class HandleRegistry:
         self.refs = refs
         self.max_handles = max_handles
         self.items: dict[str, HandleRecord] = {}
+        self._next_id = 1
+
+    @staticmethod
+    def _identity(kind: str, ref: Mapping[str, Any]) -> tuple[object, ...]:
+        return (
+            kind,
+            ref.get("doc_id"),
+            ref.get("document_revision"),
+            ref.get("node_id"),
+            ref.get("physical_page"),
+            ref.get("start_line"),
+            ref.get("end_line"),
+            ref.get("asset_id"),
+        )
+
+    def _reclaim_inactive(self) -> None:
+        for handle_id in [key for key, item in self.items.items() if not item.active or item.remaining_uses <= 0]:
+            del self.items[handle_id]
 
     def create(
         self,
@@ -89,7 +109,9 @@ class HandleRegistry:
         objective: str,
         created_action: int,
         remaining_uses: int = 2,
+        continuation_refs: Sequence[Mapping[str, Any]] = (),
     ) -> HandleRecord:
+        self._reclaim_inactive()
         if len(self.items) >= self.max_handles:
             raise ResearchContractError(
                 "budget_exhausted",
@@ -97,15 +119,48 @@ class HandleRegistry:
             )
         checked = self.refs.accept(ref)
         handle = HandleRecord(
-            handle_id=f"h_{len(self.items) + 1:03d}",
+            handle_id=f"h_{self._next_id:03d}",
             kind=kind,
             ref=checked,
             objective=objective,
             created_action=created_action,
             remaining_uses=max(1, remaining_uses),
+            continuation_refs=[dict(item) for item in continuation_refs],
         )
+        self._next_id += 1
         self.items[handle.handle_id] = handle
         return handle
+
+    def create_or_reuse(
+        self,
+        *,
+        kind: str,
+        ref: Mapping[str, Any],
+        objective: str,
+        created_action: int,
+        operation: str | None = None,
+        remaining_uses: int = 2,
+        continuation_refs: Sequence[Mapping[str, Any]] = (),
+    ) -> tuple[HandleRecord, bool]:
+        checked = self.refs.accept(ref)
+        identity = self._identity(kind, checked)
+        for item in self.items.values():
+            if not item.active or item.remaining_uses <= 0 or self._identity(item.kind, item.ref) != identity:
+                continue
+            if continuation_refs and not item.continuation_refs:
+                item.continuation_refs = [dict(value) for value in continuation_refs]
+            return item, False
+        return (
+            self.create(
+                kind=kind,
+                ref=checked,
+                objective=objective,
+                created_action=created_action,
+                remaining_uses=remaining_uses,
+                continuation_refs=continuation_refs,
+            ),
+            True,
+        )
 
     def resolve(
         self,
@@ -113,6 +168,7 @@ class HandleRegistry:
         *,
         expected_kinds: set[str] | None = None,
         consume: bool = False,
+        operation: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(value, str) or not value.strip():
             raise ResearchContractError("handle_invalid", "A research handle is required.")
@@ -125,10 +181,36 @@ class HandleRegistry:
             raise ResearchContractError("handle_invalid", "The handle type cannot be used here.")
         checked = self.refs.accept(record.ref)
         if consume:
-            record.remaining_uses -= 1
-            if record.remaining_uses <= 0 or record.kind in {"candidate", "node"}:
-                record.active = False
+            self.commit(value, operation=operation or "consume")
         return checked
+
+    def resolve_record(self, value: object, *, expected_kinds: set[str] | None = None) -> HandleRecord:
+        if not isinstance(value, str) or not value.strip():
+            raise ResearchContractError("handle_invalid", "A research handle is required.")
+        record = self.items.get(value)
+        if record is None:
+            raise ResearchContractError("handle_invalid", "The research handle is unknown.")
+        if not record.active or record.remaining_uses <= 0:
+            raise ResearchContractError("handle_expired", "The research handle has expired.")
+        if expected_kinds is not None and record.kind not in expected_kinds:
+            raise ResearchContractError("handle_invalid", "The handle type cannot be used here.")
+        self.refs.accept(record.ref)
+        return record
+
+    def resolve_many(self, values: Sequence[object], *, expected_kinds: set[str] | None = None) -> list[HandleRecord]:
+        records: list[HandleRecord] = []
+        for value in values:
+            records.append(self.resolve_record(value, expected_kinds=expected_kinds))
+        return records
+
+    def commit(self, value: object, *, operation: str, terminal: bool = False) -> HandleRecord:
+        record = self.resolve_record(value)
+        record.completed_operations.add(operation)
+        record.remaining_uses -= 1
+        if terminal or record.remaining_uses <= 0 or record.kind == "candidate":
+            record.active = False
+            record.remaining_uses = 0
+        return record
 
     def invalidate(self, handle_id: str) -> None:
         record = self.items.get(handle_id)
@@ -152,6 +234,7 @@ class HandleRegistry:
                 "kind": item.kind,
                 "objective": item.objective,
                 "remaining_uses": item.remaining_uses,
+                "operations": sorted(item.completed_operations),
                 "ref": _model_ref(item.ref),
             }
             for item in self.items.values()
@@ -246,8 +329,13 @@ class BudgetState:
             self.vision_calls += 1
         return True
 
-    def record(self, status: str) -> None:
-        if status == "progress":
+    def record(self, status: str, effect: Mapping[str, Any] | None = None) -> None:
+        delta = effect or {}
+        has_delta = any(
+            isinstance(delta.get(key), int) and delta.get(key, 0) > 0
+            for key in ("new_navigation", "new_actionable_handles", "new_observations")
+        )
+        if status == "progress" and has_delta:
             self.no_progress_streak = 0
         else:
             self.no_progress_streak += 1
@@ -281,6 +369,19 @@ class Observation:
     attachment_refs: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class ObservationAdd:
+    observation: Observation
+    created: bool
+
+    def __iter__(self):
+        yield self.observation
+        yield self.created
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.observation, name)
+
+
 class ObservationRegistry:
     def __init__(self):
         self.items: dict[str, Observation] = {}
@@ -311,11 +412,11 @@ class ObservationRegistry:
         document_name: str,
         metadata: Mapping[str, Any] | None = None,
         attachment_refs: Sequence[str] | None = None,
-    ) -> Observation:
+    ) -> ObservationAdd:
         identity = self._identity(source_kind, source_ref)
         current = self._by_identity.get(identity)
         if current is not None:
-            return current
+            return ObservationAdd(current, False)
         observation = Observation(
             observation_id=f"obs_{len(self.items) + 1:03d}",
             source_kind=source_kind,
@@ -327,7 +428,7 @@ class ObservationRegistry:
         )
         self.items[observation.observation_id] = observation
         self._by_identity[identity] = observation
-        return observation
+        return ObservationAdd(observation, True)
 
     def context(self, *, max_text: int = 12000) -> list[dict[str, Any]]:
         values: list[dict[str, Any]] = []
@@ -486,7 +587,9 @@ class ResearchContext:
     pageindex_warnings: list[dict[str, Any]] = field(default_factory=list)
     tool_errors: list[dict[str, Any]] = field(default_factory=list)
     latest_navigation: list[dict[str, Any]] = field(default_factory=list)
-    executed_tool_calls: set[tuple[str, str]] = field(default_factory=set)
+    latest_effect: dict[str, Any] = field(default_factory=dict)
+    executed_tool_calls: set[tuple[object, ...]] = field(default_factory=set)
+    navigation_identities: set[str] = field(default_factory=set)
     objectives: list[str] = field(default_factory=list)
     vision_enabled: bool = False
 
@@ -529,10 +632,8 @@ class ResearchContext:
         if isinstance(objective, str) and objective not in self.objectives:
             self.objectives.append(objective)
         warnings = result.get("warnings")
-        if isinstance(warnings, list):
-            self.pageindex_warnings = [
-                dict(item) for item in warnings if isinstance(item, Mapping)
-            ][-3:]
+        if isinstance(warnings, list) and warnings:
+            self.pageindex_warnings = [dict(item) for item in warnings if isinstance(item, Mapping)][-3:]
         error = result.get("error")
         if isinstance(error, Mapping):
             self.tool_errors.append(
@@ -543,9 +644,26 @@ class ResearchContext:
             )
             self.tool_errors = self.tool_errors[-3:]
         navigation = result.get("navigation")
-        self.latest_navigation = [
-            dict(item) for item in navigation if isinstance(item, Mapping)
-        ][-8:] if isinstance(navigation, list) else []
+        if isinstance(navigation, list) and navigation:
+            self.latest_navigation = [dict(item) for item in navigation if isinstance(item, Mapping)][-8:]
+        effect = result.get("effect")
+        if isinstance(effect, Mapping):
+            self.latest_effect = {
+                str(key): int(value) if isinstance(value, int) else value
+                for key, value in effect.items()
+                if isinstance(key, str)
+            }
+
+    def register_navigation(self, values: Sequence[Mapping[str, Any]]) -> int:
+        import json
+
+        created = 0
+        for value in values:
+            identity = json.dumps(dict(value), ensure_ascii=True, sort_keys=True, default=str)
+            if identity not in self.navigation_identities:
+                self.navigation_identities.add(identity)
+                created += 1
+        return created
 
     def model_context(self) -> dict[str, Any]:
         return {
@@ -569,6 +687,7 @@ class ResearchContext:
                 "observations": self.observations.context(),
                 "handles": self.handles.context(),
                 "navigation": self.latest_navigation,
+                "effect": self.latest_effect,
                 "warnings": self.pageindex_warnings,
                 "tool_errors": self.tool_errors,
                 "attachments": self.attachments.context(),
@@ -595,6 +714,7 @@ __all__ = [
     "HandleRecord",
     "HandleRegistry",
     "Observation",
+    "ObservationAdd",
     "ObservationRegistry",
     "RefRegistry",
     "ResearchContext",

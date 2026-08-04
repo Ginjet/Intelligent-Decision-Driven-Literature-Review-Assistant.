@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -57,3 +59,47 @@ def test_research_http_client_propagates_backend_trace():
 
     assert observed[0]["x-pageindex-session-id"] == "conv_1"
     assert observed[0]["x-pageindex-turn-id"] == "turn_1"
+
+
+def test_batch_adapter_preserves_input_index_and_public_retryable_error():
+    def handler(request):
+        assert request.url.path == "/agent/nodes/descriptors"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"input_index": 1, "value": {"doc_id": "doc_1", "node_id": "0002", "document_revision": REVISION, "summary": "second"}},
+                    {"input_index": 0, "error": {"code": "temporary_node_failure", "message": "try again", "retryable": True, "details": {"source": "test"}}},
+                ]
+            },
+        )
+
+    client = PageIndexHTTPClient("http://test", client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"))
+    result = client.research_view().node_descriptors(
+        [
+            {"doc_id": "doc_1", "node_id": "0001", "document_revision": REVISION},
+            {"doc_id": "doc_1", "node_id": "0002", "document_revision": REVISION},
+        ]
+    )
+
+    assert result[0]["input_index"] == 0
+    assert result[0]["error"]["code"] == "temporary_node_failure"
+    assert result[0]["error"]["retryable"] is True
+    assert result[1]["value"]["node_id"] == "0002"
+
+
+def test_search_degradation_is_adapter_configuration_not_tool_input():
+    observed = []
+
+    def handler(request):
+        observed.append(json.loads(request.content))
+        return httpx.Response(200, json={"node_hits": [], "document_hits": [], "warnings": [], "visible_top_k": 0})
+
+    client = PageIndexHTTPClient(
+        "http://test",
+        allow_degraded_search=True,
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"),
+    )
+    client.research_view().search("q", ["doc_1"])
+
+    assert observed[0]["allow_degraded"] is True

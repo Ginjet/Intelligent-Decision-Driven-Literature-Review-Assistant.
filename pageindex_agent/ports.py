@@ -25,6 +25,13 @@ from .domain import (
 class ProgressEvent:
     kind: Literal["phase", "action", "evidence", "checkpoint", "output", "complete", "error"]
     message: str
+    tool_name: str | None = None
+    effect: Mapping[str, Any] | None = None
+    handle_kinds: tuple[str, ...] = ()
+    observation_count: int = 0
+    budget: Mapping[str, Any] | None = None
+    error_code: str | None = None
+    retryable: bool | None = None
 
 
 ProgressCallback = Callable[[ProgressEvent], None]

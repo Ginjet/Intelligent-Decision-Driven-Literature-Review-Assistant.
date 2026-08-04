@@ -31,7 +31,11 @@ def build_application(
     else:
         key = active_config.api_key()
     repository = SQLiteConversationRepository(active_config.storage.sqlite_path)
-    pageindex = PageIndexHTTPClient(active_config.pageindex.base_url, active_config.pageindex.timeout_seconds)
+    pageindex = PageIndexHTTPClient(
+        active_config.pageindex.base_url,
+        active_config.pageindex.timeout_seconds,
+        allow_degraded_search=active_config.runtime.allow_degraded_search,
+    )
     management = pageindex.management_view()
     research = pageindex.research_view()
     adapter = ModelAdapter(

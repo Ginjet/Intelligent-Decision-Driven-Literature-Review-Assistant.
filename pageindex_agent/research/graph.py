@@ -14,8 +14,32 @@ from .state import CitationRegistry, ResearchContext, ResearchContractError, nor
 from .tools import ResearchTools
 
 
-def _emit(progress: ProgressCallback, kind: str, message: str) -> None:
-    progress(ProgressEvent(kind=kind, message=message))
+def _emit(
+    progress: ProgressCallback,
+    kind: str,
+    message: str,
+    *,
+    tool_name: str | None = None,
+    effect: Mapping[str, Any] | None = None,
+    handle_kinds: tuple[str, ...] = (),
+    observation_count: int = 0,
+    budget: Mapping[str, Any] | None = None,
+    error_code: str | None = None,
+    retryable: bool | None = None,
+) -> None:
+    progress(
+        ProgressEvent(
+            kind=kind,
+            message=message,
+            tool_name=tool_name,
+            effect=effect,
+            handle_kinds=handle_kinds,
+            observation_count=observation_count,
+            budget=budget,
+            error_code=error_code,
+            retryable=retryable,
+        )
+    )
 
 
 def _tool_start_message(name: str) -> str:
@@ -147,7 +171,7 @@ class ResearchTurnRunner:
                         "A handle created by another call must be used in the next decision.",
                     )
                     context.record_tool_result(result)
-                    context.budget.record(result["status"])
+                    context.budget.record(result["status"], result.get("effect"))
                     _emit(progress, "error", "这一步依赖刚获得的定位信息，将在下一轮决策")
                     continue
                 if not context.budget.consume(call.name):
@@ -167,12 +191,38 @@ class ResearchTurnRunner:
                         raise
                     result = _budget_result(objective, exc.code, exc.public_message)
                 context.record_tool_result(result)
-                context.budget.record(str(result.get("status", "error")))
+                context.budget.record(str(result.get("status", "error")), result.get("effect"))
                 self._sync_attachments(context, session)
-                if result.get("status") == "progress":
-                    _emit(progress, "evidence" if result.get("observations") else "checkpoint", "已获得新的研究信息")
+                effect = result.get("effect") if isinstance(result.get("effect"), Mapping) else {}
+                if effect.get("new_observations", 0):
+                    event_kind = "evidence"
+                    event_message = "已获得新的可引用证据"
+                elif effect.get("new_navigation", 0) or effect.get("new_actionable_handles", 0):
+                    event_kind = "checkpoint"
+                    event_message = "已获得新的文档导航信息"
                 else:
-                    _emit(progress, "error", "这一步没有获得新进展，模型将重新判断")
+                    event_kind = "error"
+                    event_message = "这一步没有获得新进展，模型将重新判断"
+                _emit(
+                    progress,
+                    event_kind,
+                    event_message,
+                    tool_name=call.name,
+                    effect={
+                        key: value
+                        for key, value in effect.items()
+                        if key == "kind" or (key.startswith("new_") and isinstance(value, int))
+                    },
+                    handle_kinds=tuple(
+                        str(item.get("kind"))
+                        for item in result.get("handles", [])
+                        if isinstance(item, Mapping) and isinstance(item.get("kind"), str)
+                    ),
+                    observation_count=int(effect.get("new_observations", 0) or 0),
+                    budget=context.budget.context(),
+                    error_code=str(result["error"].get("code")) if isinstance(result.get("error"), Mapping) else None,
+                    retryable=bool(result["error"].get("retryable")) if isinstance(result.get("error"), Mapping) else None,
+                )
                 if context.budget.requires_finalization:
                     break
             return {}

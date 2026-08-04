@@ -11,6 +11,7 @@ import sys
 from pageindex_agent.bootstrap import build_application
 from pageindex_agent.config import load_agent_config
 from pageindex_agent.domain import PublicFailure, TurnResult
+from pageindex_agent.ports import ProgressEvent
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": "unknown",
     }
     application = None
+    trace: list[dict[str, object]] = []
     try:
         config = load_agent_config(args.config)
         matching_profiles = [
@@ -78,13 +80,32 @@ def main(argv: list[str] | None = None) -> int:
         selected_name = config.active_profile if config.active_profile in matching_profiles else sorted(matching_profiles)[0]
         config = config.model_copy(update={"active_profile": selected_name})
         record["model_profile"] = selected_name
+        record["vision_capability"] = config.profile(selected_name).vision
+        record["pageindex_base_url"] = config.pageindex.base_url
         application = build_application(config)
         content = args.document.read_bytes()
         document = application.upload_document(args.document.name, content)
         conversation = application.create_conversation("Agentic RAG smoke")
         application.set_scope(conversation.conversation_id, [document.doc_id])
-        result = application.submit_turn(conversation.conversation_id, args.question)
+        def capture(event: ProgressEvent) -> None:
+            if event.tool_name is None and event.kind not in {"complete", "error"}:
+                return
+            trace.append(
+                {
+                    "kind": event.kind,
+                    "tool_name": event.tool_name,
+                    "effect": dict(event.effect or {}),
+                    "handle_kinds": list(event.handle_kinds),
+                    "observation_count": event.observation_count,
+                    "budget": dict(event.budget or {}),
+                    "error_code": event.error_code,
+                    "retryable": event.retryable,
+                }
+            )
+
+        result = application.submit_turn(conversation.conversation_id, args.question, capture)
         record["result"] = _safe_result(result)
+        record["trace"] = trace
         if isinstance(result, TurnResult):
             record["status"] = "partial"
             record["status_note"] = "The live turn completed; answer quality still requires human review against the source."

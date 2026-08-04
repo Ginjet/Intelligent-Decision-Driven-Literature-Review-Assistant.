@@ -130,6 +130,30 @@ def test_model_session_normalizes_serialized_tool_arguments():
     assert decision.tool_calls[0].arguments == {"objective": "find deadline", "query": "deadline"}
 
 
+def test_model_session_assigns_call_id_when_structured_provider_omits_it():
+    class CompatibilityTransport:
+        def complete(self, **kwargs):
+            return ProviderReply(
+                text="structured",
+                parsed={
+                    "action": "tool",
+                    "tool_calls": [
+                        {
+                            "name": "search",
+                            "arguments": json.dumps({"objective": "find deadline", "query": "deadline"}),
+                        }
+                    ],
+                    "final_answer": None,
+                    "clarification": None,
+                },
+                tool_calls=[],
+                usage={},
+            )
+
+    decision = ModelTurnSession(CompatibilityTransport(), ModelProfile(model="gpt-test")).decide(_request(), {})
+    assert decision.tool_calls[0].call_id == "call_1"
+
+
 def test_invalid_decision_can_be_reported_for_bounded_repair():
     class InvalidTransport:
         def complete(self, **kwargs):
@@ -139,6 +163,34 @@ def test_invalid_decision_can_be_reported_for_bounded_repair():
     with pytest.raises(InvalidModelOutput) as raised:
         session.decide(_request(), {})
     assert raised.value.raw_output == {"action": "unsupported"}
+
+
+def test_repair_normalizes_serialized_tool_arguments():
+    class RepairTransport:
+        def complete(self, **kwargs):
+            return ProviderReply(
+                text="repaired",
+                parsed={
+                    "action": "tool",
+                    "tool_calls": [
+                        {
+                            "call_id": "call_1",
+                            "name": "search",
+                            "arguments": json.dumps({"objective": "find deadline", "query": "deadline"}),
+                        }
+                    ],
+                    "final_answer": None,
+                    "clarification": None,
+                },
+                tool_calls=[],
+                usage={},
+            )
+
+    decision = ModelTurnSession(RepairTransport(), ModelProfile(model="gpt-test")).repair_structured_output(
+        "decision", {"action": "invalid"}
+    )
+    assert decision.action == "tool"
+    assert decision.tool_calls[0].arguments["query"] == "deadline"
 
 
 def test_attachment_lifecycle_is_turn_local():
