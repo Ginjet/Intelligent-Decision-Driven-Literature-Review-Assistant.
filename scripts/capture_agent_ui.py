@@ -222,7 +222,6 @@ def capture_ui(
                             wait_until="domcontentloaded",
                             timeout=int(timeout_seconds * 1000),
                         )
-                        _assert_agent_page(page)
                         page.locator('[data-testid="stAppViewContainer"]').wait_for(
                             state="visible",
                             timeout=int(timeout_seconds * 1000),

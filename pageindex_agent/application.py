@@ -151,6 +151,15 @@ class AgentApplicationService:
             raise KeyError(turn_id)
         if turn.status not in {"failed", "interrupted"}:
             raise ValueError("Only failed or interrupted turns can be retried.")
+        if any(
+            candidate.retry_of_turn_id == turn_id
+            for candidate in self.repository.list_turns(turn.conversation_id)
+        ):
+            return PublicFailure(
+                failure_code="internal_error",
+                retryable=False,
+                public_message="A retry attempt already exists for this turn.",
+            )
         message = self.repository.get_user_message(turn_id)
         if message is None:
             raise ValueError("The original question is unavailable.")

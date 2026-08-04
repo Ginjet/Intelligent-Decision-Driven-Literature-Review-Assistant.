@@ -13,7 +13,26 @@ import type {
 } from "./types";
 import "./styles.css";
 
-const HISTORY_HEIGHT = 720;
+const DESKTOP_MIN_FRAME_HEIGHT = 600;
+const DESKTOP_MAX_FRAME_HEIGHT = 820;
+const MOBILE_MIN_FRAME_HEIGHT = 500;
+const MOBILE_MAX_FRAME_HEIGHT = 680;
+
+function viewportHeight(): number {
+  try {
+    return Math.max(window.innerHeight, window.parent.innerHeight);
+  } catch {
+    return window.innerHeight;
+  }
+}
+
+function frameHeight(): number {
+  const mobile = window.innerWidth <= 700;
+  const reservedHeight = mobile ? 210 : 280;
+  const minimum = mobile ? MOBILE_MIN_FRAME_HEIGHT : DESKTOP_MIN_FRAME_HEIGHT;
+  const maximum = mobile ? MOBILE_MAX_FRAME_HEIGHT : DESKTOP_MAX_FRAME_HEIGHT;
+  return Math.min(maximum, Math.max(minimum, viewportHeight() - reservedHeight));
+}
 
 const STATUS_LABEL: Record<Turn["status"], string> = {
   running: "进行中",
@@ -78,11 +97,13 @@ function TurnCard({
   turn,
   attempt,
   hasRetryChild,
+  retryPending,
   onRetry,
 }: {
   turn: Turn;
   attempt: number;
   hasRetryChild: boolean;
+  retryPending: boolean;
   onRetry: (turnId: string) => void;
 }) {
   return (
@@ -119,7 +140,7 @@ function TurnCard({
       {turn.status === "failed" || turn.status === "interrupted" ? (
         <button
           className="pi-retry-button"
-          disabled={hasRetryChild || !turn.failure?.retryable}
+          disabled={retryPending || hasRetryChild || !turn.failure?.retryable}
           onClick={() => onRetry(turn.turnId)}
           type="button"
         >
@@ -192,6 +213,7 @@ function HistoryApp({ payload }: { payload: HistoryPayload }) {
   const pendingActiveTurn = useRef<string | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [nearBottom, setNearBottom] = useState(true);
+  const [retryPendingTurnId, setRetryPendingTurnId] = useState<string | null>(null);
   const attempts = useMemo(() => retryAttempts(turns), [turns]);
   const retriedTurnIds = useMemo(
     () => new Set(turns.flatMap((turn) => (turn.retryOfTurnId ? [turn.retryOfTurnId] : []))),
@@ -223,9 +245,21 @@ function HistoryApp({ payload }: { payload: HistoryPayload }) {
   };
 
   const handleRetry = (turnId: string) => {
+    if (retryPendingTurnId !== null) return;
+    if (turns.some((turn) => turn.retryOfTurnId === turnId)) return;
+    setRetryPendingTurnId(turnId);
     const event: ComponentEvent = { type: "retry", turnId };
     Streamlit.setComponentValue(event);
   };
+
+  useEffect(() => {
+    if (
+      retryPendingTurnId !== null &&
+      turns.some((turn) => turn.retryOfTurnId === retryPendingTurnId)
+    ) {
+      setRetryPendingTurnId(null);
+    }
+  }, [retryPendingTurnId, turns]);
 
   useEffect(() => {
     if (turns.length === 0) {
@@ -293,7 +327,10 @@ function HistoryApp({ payload }: { payload: HistoryPayload }) {
   }, [payload.conversationId]);
 
   useEffect(() => {
-    Streamlit.setFrameHeight(HISTORY_HEIGHT);
+    const syncFrameHeight = () => Streamlit.setFrameHeight(frameHeight());
+    syncFrameHeight();
+    window.addEventListener("resize", syncFrameHeight);
+    return () => window.removeEventListener("resize", syncFrameHeight);
   }, []);
 
   const latestTurn = turns[turns.length - 1];
@@ -339,6 +376,7 @@ function HistoryApp({ payload }: { payload: HistoryPayload }) {
                       attempt={attempts.get(turn.turnId) ?? 1}
                       hasRetryChild={retriedTurnIds.has(turn.turnId)}
                       onRetry={handleRetry}
+                      retryPending={retryPendingTurnId !== null}
                       turn={turn}
                     />
                   </div>
@@ -366,4 +404,4 @@ Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, (event) => {
   renderPayload(renderEvent.detail.args.data);
 });
 Streamlit.setComponentReady();
-Streamlit.setFrameHeight(HISTORY_HEIGHT);
+Streamlit.setFrameHeight(frameHeight());

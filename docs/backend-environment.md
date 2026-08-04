@@ -66,6 +66,20 @@ The launcher preserves system variables such as `PATH` and removes inherited
 project conflicts (`PAGEINDEX_*`, provider credentials, `MINERU_*`, and legacy
 OpenAI base URL variables) before overlaying `.env.local`.
 
+When the `backend` target starts, it checks the configured local Ollama endpoint
+before launching Uvicorn. If the endpoint is unavailable and the target is a
+local HTTP address, the launcher starts `ollama serve` as a hidden child process
+and waits for `/api/tags` to become healthy. An already-running Ollama instance
+is reused, remote endpoints are never started locally, and the Ollama process is
+left running when Backend exits. Startup logs are written to
+`.local/runtime/ollama/serve.log`.
+
+To disable this behavior for one launch:
+
+```powershell
+pwsh -File scripts/start_pageindex_backend.ps1 -NoAutoStartOllama
+```
+
 ## Runtime capabilities
 
 The required runtime depends on the capabilities enabled for a deployment.

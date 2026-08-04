@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from contextlib import nullcontext
 from html import escape
 import json
@@ -103,9 +103,8 @@ def _inject_styles() -> None:
         }
 
         .block-container {
-            max-width: 1160px;
-            padding-top: 2.2rem;
-            padding-bottom: 7rem;
+            max-width: none;
+            padding: 1.5rem clamp(1rem, 2vw, 2rem) 5rem;
         }
 
         .pi-brand {
@@ -298,6 +297,25 @@ def _history_scroll_key(conversation_id: str) -> str:
 
 def _history_session_state() -> object:
     return getattr(st, "session_state", {})
+
+
+def _claim_retry_event(
+    conversation_id: str,
+    turn_id: str,
+    state: MutableMapping[str, object] | None = None,
+) -> bool:
+    """Consume one component retry event per parent turn and session."""
+
+    target = state if state is not None else _history_session_state()
+    key = f"history-retry-event:{conversation_id}:{turn_id}"
+    getter = getattr(target, "get", None)
+    if callable(getter) and getter(key) is True:
+        return False
+    try:
+        target[key] = True  # type: ignore[index]
+    except (AttributeError, TypeError):
+        return True
+    return True
 
 
 def _history_window_state(
@@ -967,6 +985,8 @@ def _render_history_component(
     turn_ids = {turn.turn_id for turn in turns}
     if not isinstance(turn_id, str) or turn_id not in turn_ids:
         st.warning("无法识别要重试的研究轮次。")
+        return True
+    if not _claim_retry_event(conversation_id, turn_id):
         return True
 
     result = _run_live_turn(

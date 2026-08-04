@@ -118,7 +118,7 @@ def test_default_openai_client_disables_implicit_retries(monkeypatch: pytest.Mon
 
     assert captured["timeout"] == 45
     assert captured["max_retries"] == 0
-    assert captured["default_headers"] == {"User-Agent": "PageIndexAgent/0.1"}
+    assert captured["default_headers"] == {"User-Agent": ""}
 
 
 def test_model_adapter_forwards_retry_policy_to_transport():

@@ -120,6 +120,17 @@ pwsh -File .\scripts\start_pageindex_backend.ps1
 - OpenAPI：`http://127.0.0.1:8000/openapi.json`
 - Swagger UI：`http://127.0.0.1:8000/docs`
 
+Backend 启动脚本会先检查 `.env.local` 配置的本机 Ollama。若 Ollama 尚未运行，
+脚本会在后台启动 `ollama serve` 并等待健康检查通过；已经运行的实例会直接复用。
+远程 Ollama 地址不会尝试启动本机进程。若需要禁用自动启动，可执行：
+
+```powershell
+pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
+```
+
+本次自动启动的 Ollama 日志写入 `.local/runtime/ollama/serve.log`，Ollama 默认不会
+随着 Backend 退出而关闭。
+
 ### 2. 启动 Local Research Agent
 
 在第二个终端执行：

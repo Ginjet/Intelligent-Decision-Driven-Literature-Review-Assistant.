@@ -33,7 +33,7 @@ button {
 }
 
 .pi-history-shell {
-  min-height: 720px;
+  min-height: 0;
   max-width: 100%;
   overflow-x: hidden;
   padding: 0.35rem 0.25rem 0.5rem;
@@ -72,8 +72,8 @@ button {
 
 .pi-history-layout {
   display: grid;
-  gap: 1rem;
-  grid-template-columns: minmax(0, 6.2fr) minmax(5.25rem, 1.1fr);
+  gap: 0.75rem;
+  grid-template-columns: minmax(0, 1fr) 4.5rem;
   min-width: 0;
   width: 100%;
 }
@@ -82,7 +82,7 @@ button {
   background: var(--pi-panel);
   border: 1px solid var(--pi-line);
   border-radius: 8px;
-  height: 665px;
+  height: calc(100vh - 3.75rem);
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -290,7 +290,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 0.18rem;
-  max-height: 650px;
+  max-height: calc(100vh - 5.25rem);
   overflow-y: auto;
   padding: 0.25rem 0.1rem;
 }
@@ -329,7 +329,7 @@ button {
 
 @media (max-width: 700px) {
   .pi-history-shell {
-    min-height: 620px;
+    min-height: 0;
   }
 
   .pi-history-layout {
@@ -361,6 +361,7 @@ button {
   }
 
   .pi-history-scroll {
-    height: 560px;
+    height: calc(100vh - 5.5rem);
+    min-height: 480px;
   }
 }

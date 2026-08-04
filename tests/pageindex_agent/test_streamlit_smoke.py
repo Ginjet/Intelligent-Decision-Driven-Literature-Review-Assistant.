@@ -3,6 +3,16 @@ from __future__ import annotations
 from streamlit.testing.v1 import AppTest
 
 
+def test_retry_component_event_is_consumed_once():
+    import pageindex_agent.streamlit_app as streamlit_app
+
+    state = {}
+
+    assert streamlit_app._claim_retry_event("conv_1", "turn_1", state)
+    assert not streamlit_app._claim_retry_event("conv_1", "turn_1", state)
+    assert streamlit_app._claim_retry_event("conv_1", "turn_2", state)
+
+
 def test_streamlit_first_screen_is_operational():
     def app_fn():
         import pageindex_agent.streamlit_app as streamlit_app

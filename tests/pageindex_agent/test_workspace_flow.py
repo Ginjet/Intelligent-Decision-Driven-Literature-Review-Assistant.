@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pageindex_agent.application import AgentApplicationService
-from pageindex_agent.domain import TurnResult
+from pageindex_agent.domain import PublicFailure, TurnResult
 
 from conftest import FakeManagement, make_repository, make_runtime
 
@@ -32,6 +32,27 @@ def test_interrupted_turn_retries_as_new_turn(tmp_path):
     assert [item.status for item in turns] == ["interrupted", "completed"]
     assert turns[1].retry_of_turn_id == old.turn_id
     assert [item.role for item in messages] == ["user", "user", "assistant"]
+    repository.close()
+
+
+def test_retry_turn_is_idempotent_for_the_same_parent(tmp_path):
+    repository = make_repository(tmp_path)
+    management = FakeManagement()
+    application = AgentApplicationService(
+        repository, management, AnswerRunner(), make_runtime()
+    )
+    conversation = application.create_conversation()
+    application.set_scope(conversation.conversation_id, ["doc_1"])
+    old = repository.begin_turn(conversation.conversation_id, "old question", ["doc_1"])
+    application.startup()
+
+    first = application.retry_turn(old.turn_id)
+    duplicate = application.retry_turn(old.turn_id)
+
+    assert isinstance(first, TurnResult)
+    assert isinstance(duplicate, PublicFailure)
+    assert duplicate.retryable is False
+    assert len(repository.list_turns(conversation.conversation_id)) == 2
     repository.close()
 
 

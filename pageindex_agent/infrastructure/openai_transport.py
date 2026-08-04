@@ -17,7 +17,10 @@ from ..ports import RetryCallback
 
 logger = logging.getLogger(__name__)
 
-_APPLICATION_USER_AGENT = "PageIndexAgent/0.1"
+# The configured tkapi Responses gateway currently rejects non-empty client
+# User-Agent values with a 502. Keep the SDK header override explicit while
+# sending an empty value for provider compatibility.
+_APPLICATION_USER_AGENT = ""
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
 
 

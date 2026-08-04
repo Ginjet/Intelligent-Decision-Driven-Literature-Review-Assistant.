@@ -102,6 +102,49 @@ def test_launcher_terminates_process_tree_on_keyboard_interrupt(
     assert terminated == [process]
 
 
+def test_backend_launcher_reuses_healthy_ollama(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env.pageindex"
+    env_file.write_text("PAGEINDEX_OLLAMA_BASE_URL=http://127.0.0.1:11434\n", encoding="utf-8")
+
+    class CompletedProcess:
+        pid = 1234
+
+        def poll(self) -> int:
+            return 17
+
+        def wait(self) -> int:
+            return 17
+
+    process = CompletedProcess()
+    commands: list[list[str]] = []
+    monkeypatch.setattr(launcher, "_ollama_ready", lambda _endpoint: True)
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "Popen",
+        lambda command, **_kwargs: commands.append(command) or process,
+    )
+
+    assert launcher._run(
+        ["service"],
+        env_file=str(env_file),
+        repo_root=tmp_path,
+        auto_start_ollama=True,
+    ) == 17
+    assert commands == [["service"]]
+
+
+def test_ollama_auto_start_skips_remote_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = {"PAGEINDEX_OLLAMA_BASE_URL": "https://ollama.example.test"}
+    monkeypatch.setattr(launcher, "_ollama_ready", lambda _endpoint: False)
+    monkeypatch.setattr(launcher.shutil, "which", lambda _name: pytest.fail("must not spawn"))
+
+    assert launcher._ensure_ollama(environment, repo_root=tmp_path) is None
+
+
 def test_subprocess_reads_only_selected_environment(tmp_path: Path) -> None:
     env_file = tmp_path / ".env.pageindex"
     env_file.write_text(
