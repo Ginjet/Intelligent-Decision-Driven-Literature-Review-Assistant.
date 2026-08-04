@@ -2,6 +2,13 @@ from index_tree.domain.models import UploadedDocument
 from index_tree.infrastructure import document_parser
 
 
+def test_flash_stats_reexports_info_weight() -> None:
+    from index_tree.flash.model import info_weight as model_info_weight
+    from index_tree.flash.stats import info_weight as stats_info_weight
+
+    assert stats_info_weight is model_info_weight
+
+
 def test_empty_enrichment_model_disables_markdown_llm_steps(monkeypatch, tmp_path):
     captured = {}
 

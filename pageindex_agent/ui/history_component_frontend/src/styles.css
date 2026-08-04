@@ -7,10 +7,12 @@
   --pi-panel: #ffffff;
   --pi-line: #d8e1dd;
   --pi-ink: #17231f;
-  --pi-muted: #64736d;
+  --pi-muted: #4b5b54;
   --pi-accent: #0f766e;
   --pi-accent-soft: #e3f1ed;
-  --pi-warn: #9a5b13;
+  --pi-warn: #7a4508;
+  --pi-danger-bg: #fff1ef;
+  --pi-danger-ink: #8f342d;
 }
 
 * {
@@ -20,12 +22,14 @@
 body {
   margin: 0;
   min-width: 0;
-  background: var(--pi-canvas);
+  background: var(--pi-canvas) !important;
+  color: var(--pi-ink) !important;
 }
 
 button,
 summary {
   font: inherit;
+  color: var(--pi-ink);
 }
 
 button {
@@ -33,6 +37,7 @@ button {
 }
 
 .pi-history-shell {
+  color: var(--pi-ink);
   min-height: 0;
   max-width: 100%;
   overflow-x: hidden;
@@ -107,6 +112,7 @@ button {
   background: var(--pi-panel);
   border: 1px solid var(--pi-line);
   border-radius: 8px;
+  color: var(--pi-ink);
   padding: 0.75rem 0.85rem;
 }
 
@@ -141,8 +147,8 @@ button {
 
 .pi-status-failed,
 .pi-status-interrupted {
-  background: #fbe9e7;
-  color: #a13d35;
+  background: var(--pi-danger-bg);
+  color: var(--pi-danger-ink);
 }
 
 .pi-attempt {
@@ -153,6 +159,7 @@ button {
 .pi-message {
   border: 1px solid var(--pi-line);
   border-radius: 8px;
+  color: var(--pi-ink);
   margin: 0.55rem 0;
   padding: 0.7rem 0.8rem;
 }
@@ -177,6 +184,10 @@ button {
   font-size: 0.9rem;
   line-height: 1.65;
   overflow-wrap: anywhere;
+}
+
+.pi-markdown :is(h1, h2, h3, h4, h5, h6, p, li, blockquote, th, td) {
+  color: var(--pi-ink);
 }
 
 .pi-markdown > :first-child {
@@ -227,6 +238,7 @@ button {
 
 .pi-details summary {
   cursor: pointer;
+  color: var(--pi-muted);
   font-weight: 650;
 }
 
@@ -251,9 +263,9 @@ button {
 }
 
 .pi-failure {
-  background: #fff4f2;
+  background: var(--pi-danger-bg);
   border-left: 3px solid #c85247;
-  color: #8f342d;
+  color: var(--pi-danger-ink);
   font-size: 0.82rem;
   line-height: 1.5;
   margin: 0.6rem 0;
@@ -261,7 +273,7 @@ button {
 }
 
 .pi-retry-button {
-  color: #8f342d;
+  color: var(--pi-danger-ink);
   margin-top: 0.55rem;
 }
 

@@ -46,13 +46,39 @@ def _inject_styles() -> None:
             --pi-sidebar: #edf2f0;
             --pi-line: #d8e1dd;
             --pi-ink: #17231f;
-            --pi-muted: #64736d;
+            --pi-muted: #4b5b54;
             --pi-accent: #0f766e;
             --pi-accent-soft: #e3f1ed;
-            --pi-warn: #9a5b13;
+            --pi-warn: #7a4508;
+            --pi-info-bg: #eaf3fb;
+            --pi-info-line: #b9d4eb;
+            --pi-info-ink: #17436b;
+            --pi-danger-bg: #fff1ef;
+            --pi-danger-ink: #8f342d;
+
+            /* Keep Streamlit's own semantic variables on the same light theme. */
+            --background-color: var(--pi-canvas);
+            --secondary-background-color: var(--pi-sidebar);
+            --text-color: var(--pi-ink);
+            --primary-color: var(--pi-accent);
+        }
+
+        html,
+        body {
+            background: var(--pi-canvas);
+            color: var(--pi-ink);
         }
 
         [data-testid="stAppViewContainer"] {
+            --background-color: var(--pi-canvas);
+            --secondary-background-color: var(--pi-panel);
+            --text-color: var(--pi-ink);
+            --primary-color: var(--pi-accent);
+            background: var(--pi-canvas);
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stAppViewContainer"] > section {
             background: var(--pi-canvas);
             color: var(--pi-ink);
         }
@@ -72,12 +98,59 @@ def _inject_styles() -> None:
             color: var(--pi-ink);
         }
 
+        [data-testid="stAppViewContainer"] :is(h1, h2, h3, h4, h5, h6, li, dt, dd, legend, summary),
+        [data-testid="stSidebar"] :is(h1, h2, h3, h4, h5, h6, li, dt, dd, legend, summary) {
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stAppViewContainer"] [data-testid="stMarkdownContainer"]
+            :is(h1, h2, h3, h4, h5, h6, p, li, blockquote, th, td),
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"]
+            :is(h1, h2, h3, h4, h5, h6, p, li, blockquote, th, td) {
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stCaptionContainer"],
+        [data-testid="stCaptionContainer"] *,
+        .stCaption,
+        .stCaption * {
+            color: var(--pi-muted);
+        }
+
         [data-testid="stAppViewContainer"] input,
         [data-testid="stAppViewContainer"] textarea,
         [data-testid="stSidebar"] input,
         [data-testid="stSidebar"] textarea {
+            background: var(--pi-panel);
+            border-color: var(--pi-line);
             color: var(--pi-ink);
             caret-color: var(--pi-accent);
+        }
+
+        [data-baseweb="input"] > div,
+        [data-baseweb="textarea"] > div,
+        [data-baseweb="select"] > div {
+            background: var(--pi-panel);
+            border-color: var(--pi-line);
+            color: var(--pi-ink);
+        }
+
+        [data-baseweb="select"] input,
+        [data-baseweb="select"] [role="combobox"],
+        [data-baseweb="input"] input,
+        [data-baseweb="textarea"] textarea {
+            color: var(--pi-ink);
+        }
+
+        [role="listbox"],
+        [role="option"] {
+            background: var(--pi-panel);
+            color: var(--pi-ink);
+        }
+
+        [role="option"][aria-selected="true"] {
+            background: var(--pi-accent-soft);
+            color: var(--pi-ink);
         }
 
         [data-testid="stAppViewContainer"] input::placeholder,
@@ -93,8 +166,16 @@ def _inject_styles() -> None:
         }
 
         [data-testid="stSidebar"] {
+            --background-color: var(--pi-sidebar);
+            --secondary-background-color: var(--pi-panel);
+            --text-color: var(--pi-ink);
+            --primary-color: var(--pi-accent);
             background: var(--pi-sidebar);
             border-right: 1px solid var(--pi-line);
+        }
+
+        [data-testid="stSidebar"] > div:first-child {
+            background: var(--pi-sidebar);
         }
 
         [data-testid="stSidebar"] .block-container {
@@ -225,28 +306,109 @@ def _inject_styles() -> None:
             background: var(--pi-panel);
             border: 1px solid var(--pi-line);
             border-radius: 8px;
+            color: var(--pi-ink);
             margin: 0.8rem 0;
             padding: 0.85rem 1rem;
+        }
+
+        [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"]
+            :is(h1, h2, h3, h4, h5, h6, p, li, blockquote, th, td) {
+            color: var(--pi-ink);
         }
 
         [data-testid="stChatInput"] {
             background: var(--pi-panel);
             border: 1px solid var(--pi-line);
             border-radius: 8px;
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stChatInput"] > div,
+        [data-testid="stChatInput"] [data-baseweb="textarea"] > div {
+            background: var(--pi-panel);
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stChatInput"] textarea {
+            background: transparent;
+            color: var(--pi-ink);
         }
 
         [data-testid="stExpander"] {
-            background: rgba(255, 255, 255, 0.55);
+            background: var(--pi-panel);
             border: 1px solid var(--pi-line);
             border-radius: 8px;
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stExpander"] summary,
+        [data-testid="stExpander"] summary *,
+        [data-testid="stExpander"] [data-testid="stMarkdownContainer"],
+        [data-testid="stExpander"] [data-testid="stMarkdownContainer"] * {
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stAlert"] {
+            background: var(--pi-info-bg);
+            border: 1px solid var(--pi-info-line);
+            color: var(--pi-info-ink);
+        }
+
+        [data-testid="stAlert"] [data-testid="stMarkdownContainer"],
+        [data-testid="stAlert"] [data-testid="stMarkdownContainer"] * {
+            color: var(--pi-info-ink);
         }
 
         .stButton > button {
             background: var(--pi-panel);
+            border: 1px solid var(--pi-line);
             border-radius: 6px;
             color: var(--pi-ink);
             font-weight: 600;
             min-height: 2.35rem;
+        }
+
+        .stButton > button *,
+        [data-testid="stBaseButton-secondary"] *,
+        [data-testid="stBaseButton-primary"] * {
+            color: inherit;
+        }
+
+        .stButton > button:hover,
+        .stButton > button:focus-visible,
+        [data-testid="stBaseButton-secondary"]:hover,
+        [data-testid="stBaseButton-secondary"]:focus-visible {
+            background: #f3f8f6;
+            border-color: var(--pi-accent);
+            color: var(--pi-ink);
+        }
+
+        [data-testid="stBaseButton-primary"] {
+            background: var(--pi-accent);
+            border-color: var(--pi-accent);
+            color: #ffffff;
+        }
+
+        [data-testid="stBaseButton-primary"]:hover,
+        [data-testid="stBaseButton-primary"]:focus-visible {
+            background: #0b625c;
+            border-color: #0b625c;
+            color: #ffffff;
+        }
+
+        [data-testid="stAppViewContainer"] a,
+        [data-testid="stSidebar"] a {
+            color: var(--pi-accent);
+        }
+
+        hr {
+            border-color: var(--pi-line);
+            opacity: 1;
+        }
+
+        :where(a, button, input, textarea, [role="combobox"], summary):focus-visible {
+            outline: 2px solid var(--pi-accent);
+            outline-offset: 2px;
         }
 
         h1 {
@@ -255,7 +417,15 @@ def _inject_styles() -> None:
             overflow-wrap: anywhere;
         }
 
-        [data-testid="stSidebar"] .stCaption,
+        h2,
+        h3,
+        h4,
+        h5,
+        h6 {
+            color: var(--pi-ink);
+            overflow-wrap: anywhere;
+        }
+
         [data-testid="stSidebar"] small {
             color: var(--pi-muted);
         }

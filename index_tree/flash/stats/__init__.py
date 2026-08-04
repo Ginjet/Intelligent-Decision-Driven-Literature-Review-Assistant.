@@ -20,6 +20,7 @@ from .aggregates import (
     compute_doc_stats,
     column_index_of,
 )
+from ..model import info_weight
 
 __all__ = [
     "weighted_percentile",
@@ -29,6 +30,7 @@ __all__ = [
     "DocStats",
     "compute_doc_stats",
     "column_index_of",
+    "info_weight",
     "char_script_bucket",
     "tally_scripts",
     "dominant_script_family",
