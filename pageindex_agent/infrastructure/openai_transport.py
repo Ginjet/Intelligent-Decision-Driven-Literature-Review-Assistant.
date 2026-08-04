@@ -312,7 +312,7 @@ class OpenAITransport:
         if not text.strip():
             text = "\n".join(text_parts)
         if tool_calls and not isinstance(_json_value(text), dict):
-            text = json.dumps({"action": "tool", "tool_calls": tool_calls, "final_answer": None, "clarification": None})
+            text = "{}"
         if not isinstance(text, str) or not text.strip():
             raise ProviderError("The model provider returned no usable output.")
         return ProviderReply(text=text, parsed=_json_value(text), tool_calls=tool_calls, usage=_usage(response))
@@ -329,7 +329,7 @@ class OpenAITransport:
             arguments = _function_arguments(getattr(function, "arguments", "{}"))
             tool_calls.append({"call_id": getattr(call, "id", "call_1"), "name": getattr(function, "name", ""), "arguments": arguments})
         if (not isinstance(text, str) or not text.strip()) and tool_calls:
-            text = json.dumps({"action": "tool", "tool_calls": tool_calls, "final_answer": None, "clarification": None})
+            text = "{}"
         if not isinstance(text, str) or not text.strip():
             raise ProviderError("The model provider returned no usable output.")
         return ProviderReply(text=text, parsed=_json_value(text), tool_calls=tool_calls, usage=_usage(response))

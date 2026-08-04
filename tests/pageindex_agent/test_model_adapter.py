@@ -7,11 +7,11 @@ import pytest
 from pageindex_agent.config import ModelProfile
 from pageindex_agent.domain import DocumentSummary, TurnRequest
 from pageindex_agent.infrastructure.model_adapter import (
+    InvalidModelOutput,
     ModelAdapter,
     ModelTurnSession,
-    _DECISION_SCHEMA,
+    _FINAL_ANSWER_SCHEMA,
     _PLAN_SCHEMA,
-    _normalize_decision_payload,
 )
 from pageindex_agent.infrastructure import openai_transport
 from pageindex_agent.infrastructure.openai_transport import (
@@ -62,14 +62,11 @@ class ChatAPI:
 
 def test_agent_response_schemas_are_strict_responses_schemas():
     assert set(_PLAN_SCHEMA["required"]) == set(_PLAN_SCHEMA["properties"])
-
-    arguments = _DECISION_SCHEMA["properties"]["tool_calls"]["items"]["properties"]["arguments"]
-    assert arguments == {
-        "type": "string",
-        "description": "A JSON object encoded as a string.",
-    }
-    assert _DECISION_SCHEMA["properties"]["final_answer"]["type"] == "object"
-    assert _DECISION_SCHEMA["properties"]["clarification"]["type"] == "object"
+    assert set(_FINAL_ANSWER_SCHEMA["required"]) == set(
+        _FINAL_ANSWER_SCHEMA["properties"]
+    )
+    assert "tool_calls" not in _FINAL_ANSWER_SCHEMA["properties"]
+    assert "clarification" not in _FINAL_ANSWER_SCHEMA["properties"]
 
 
 def test_responses_projection_is_stored_false_and_keeps_image_block():
@@ -328,61 +325,23 @@ def test_deepseek_responses_uses_the_common_schema_projection():
     assert kwargs["tools"][0]["parameters"] == parameters
 
 
-def test_common_decision_payload_is_normalized_for_domain_contracts():
-    normalized = _normalize_decision_payload(
-        {
-            "action": "tool",
-            "tool_calls": [
-                {
-                    "call_id": "call_1",
-                    "name": "search_documents",
-                    "arguments": '{"query":"framework"}',
-                }
-            ],
-            "final_answer": {
-                "present": False,
-                "status": "insufficient_evidence",
-                "answer_blocks": [],
-                "limitations": [],
-                "covered_aspects": [],
-                "missing_aspects": [],
-                "unresolved_conflicts": [],
-            },
-            "clarification": {"present": True, "question": "Which scope?"},
-        }
-    )
-
-    assert normalized["tool_calls"][0]["arguments"] == {"query": "framework"}
-    assert normalized["final_answer"] is None
-    assert normalized["clarification"] == {"question": "Which scope?"}
-
-
-def test_model_session_decision_accepts_common_wire_payload():
+def test_model_session_uses_native_tool_calls_without_decision_envelope():
     class DecisionTransport:
+        def __init__(self):
+            self.kwargs = None
+
         def complete(self, **kwargs):
+            self.kwargs = kwargs
             return ProviderReply(
                 text="wire payload",
-                parsed={
-                    "action": "tool",
-                    "tool_calls": [
-                        {
-                            "call_id": "call_1",
-                            "name": "search_documents",
-                            "arguments": '{"query":"framework"}',
-                        }
-                    ],
-                    "final_answer": {
-                        "present": False,
-                        "status": "insufficient_evidence",
-                        "answer_blocks": [],
-                        "limitations": [],
-                        "covered_aspects": [],
-                        "missing_aspects": [],
-                        "unresolved_conflicts": [],
-                    },
-                    "clarification": {"present": False, "question": ""},
-                },
-                tool_calls=[],
+                parsed={},
+                tool_calls=[
+                    {
+                        "call_id": "call_1",
+                        "name": "search_documents",
+                        "arguments": {"query": "framework"},
+                    }
+                ],
                 usage={},
             )
 
@@ -400,20 +359,100 @@ def test_model_session_decision_accepts_common_wire_payload():
             )
         ],
     )
+    transport = DecisionTransport()
     session = ModelTurnSession(
-        DecisionTransport(),
+        transport,
         ModelProfile(model="gpt-test", wire_api="responses"),
     )
 
     decision = session.decide(
         request,
         {"plan": {}, "observations": [], "capabilities": {"vision_enabled": False}},
+        tools=[
+            {
+                "name": "search_documents",
+                "parameters": {"type": "object"},
+            }
+        ],
     )
 
     assert decision.action == "tool"
     assert decision.tool_calls[0].arguments == {"query": "framework"}
     assert decision.final_answer is None
-    assert decision.clarification is None
+    assert transport.kwargs["tools"][0]["name"] == "search_documents"
+    assert "search_documents" not in transport.kwargs["user_prompt"]
+
+
+def test_model_session_parses_final_answer_without_empty_action_fields():
+    class FinalTransport:
+        def complete(self, **kwargs):
+            return ProviderReply(
+                text="final",
+                parsed={
+                    "status": "answered",
+                    "answer_blocks": [
+                        {
+                            "text": "The deadline is 30 June.",
+                            "evidence_ids": ["obs_001"],
+                            "claim_type": "direct",
+                        }
+                    ],
+                    "limitations": [],
+                    "missing_aspects": [],
+                },
+                tool_calls=[],
+                usage={},
+            )
+
+    request = TurnRequest(
+        turn_id="turn_1",
+        conversation_id="conversation_1",
+        question="What is the deadline?",
+        scope_doc_ids=["doc_1"],
+    )
+    session = ModelTurnSession(
+        FinalTransport(),
+        ModelProfile(model="gpt-test", wire_api="responses"),
+    )
+
+    decision = session.decide(
+        request,
+        {"observations": [], "capabilities": {"vision_enabled": False}},
+    )
+
+    assert decision.action == "answer"
+    assert decision.final_answer is not None
+    assert decision.final_answer.answer_blocks[0].evidence_ids == ["obs_001"]
+
+
+def test_invalid_final_answer_keeps_only_parsed_value_for_bounded_repair():
+    class InvalidFinalTransport:
+        def complete(self, **kwargs):
+            return ProviderReply(
+                text="invalid final",
+                parsed={"status": "unsupported"},
+                tool_calls=[],
+                usage={},
+            )
+
+    request = TurnRequest(
+        turn_id="turn_1",
+        conversation_id="conversation_1",
+        question="What is the deadline?",
+        scope_doc_ids=["doc_1"],
+    )
+    session = ModelTurnSession(
+        InvalidFinalTransport(),
+        ModelProfile(model="gpt-test", wire_api="responses"),
+    )
+
+    with pytest.raises(InvalidModelOutput) as raised:
+        session.decide(
+            request,
+            {"observations": [], "capabilities": {"vision_enabled": False}},
+        )
+
+    assert raised.value.raw_output == {"status": "unsupported"}
 
 
 def test_responses_function_call_output_is_normalized_with_usage():
@@ -439,12 +478,7 @@ def test_responses_function_call_output_is_normalized_with_usage():
             "arguments": {"query": "revenue"},
         }
     ]
-    assert reply.parsed == {
-        "action": "tool",
-        "tool_calls": reply.tool_calls,
-        "final_answer": None,
-        "clarification": None,
-    }
+    assert reply.parsed == {}
     assert reply.usage == {
         "input_tokens": 4,
         "output_tokens": 3,

@@ -53,10 +53,10 @@ def test_same_source_identity_is_deduplicated_across_observations():
         document_name="report.pdf",
     )
 
-    citations = registry.citations_for(
-        [first.observation_id, second.observation_id]
-    )
+    citations = registry.citations_for([first.observation_id, second.observation_id])
 
+    assert first.observation_id == second.observation_id
+    assert len(observations.items) == 1
     assert len(citations) == 1
     assert citations[0].citation_id == "cite_001"
 

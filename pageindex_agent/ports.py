@@ -132,7 +132,14 @@ class ModelTurnSession(Protocol):
 
     def plan_or_clarify(self, request: TurnRequest) -> Any: ...
 
-    def decide(self, request: TurnRequest, context: Mapping[str, Any], *, must_finalize: bool = False) -> Any: ...
+    def decide(
+        self,
+        request: TurnRequest,
+        context: Mapping[str, Any],
+        *,
+        tools: Sequence[Mapping[str, Any]] = (),
+        must_finalize: bool = False,
+    ) -> Any: ...
 
     def repair_structured_output(self, operation: str, raw_output: object) -> Any: ...
 

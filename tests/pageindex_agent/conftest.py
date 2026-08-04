@@ -92,7 +92,7 @@ class ScriptedSession:
 
         return QueryPlan(standalone_query=request.question, required_aspects=["deadline"])
 
-    def decide(self, request, context, *, must_finalize=False):
+    def decide(self, request, context, *, tools=(), must_finalize=False):
         from pageindex_agent.research.contracts import AnswerBlock, Decision, FinalAnswer, ToolCall
 
         self.decisions += 1

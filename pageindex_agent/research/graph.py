@@ -281,20 +281,19 @@ class ResearchTurnRunner:
                 else "正在判断还需要查询什么信息",
             )
             model_context = context.model_context(state.get("plan"))
-            model_context["tools"] = tools.schemas() if not state.get("must_finalize") else []
-            model_context["tool_results"] = state.get("tool_results", [])
             try:
-                decision = session.decide(request, model_context, must_finalize=bool(state.get("must_finalize")))
+                decision = session.decide(
+                    request,
+                    model_context,
+                    tools=tools.schemas(),
+                    must_finalize=bool(state.get("must_finalize")),
+                )
             except Exception as exc:
                 if getattr(exc, "code", None) in {"provider_unavailable", "pageindex_unavailable", "stale_revision"}:
                     raise
                 decision = self._repair(session, "decision", exc)
             if not isinstance(decision, Decision):
                 raise ResearchContractError("invalid_model_output", "The model returned an invalid decision.")
-            if decision.final_answer is not None:
-                context.covered_aspects = list(decision.final_answer.covered_aspects)
-                context.missing_aspects = list(decision.final_answer.missing_aspects)
-                context.conflicts = list(decision.final_answer.unresolved_conflicts)
             if state.get("must_finalize") and decision.action == "tool":
                 decision = Decision(
                     action="answer",
@@ -381,6 +380,10 @@ class ResearchTurnRunner:
                 content = "Evidence was not sufficient to answer this question."
                 if answer.limitations:
                     content += "\n\n" + " ".join(answer.limitations)
+                if answer.missing_aspects:
+                    content += "\n\nMissing evidence: " + "; ".join(
+                        answer.missing_aspects
+                    )
                 outcome = "insufficient_evidence"
             return {"result": TurnResult(outcome=outcome, assistant_content=content, citations=citations, limitations=answer.limitations, stop_reason="research_complete", observed_revisions=context.refs.pinned_revisions)}
 
@@ -428,7 +431,8 @@ class ResearchTurnRunner:
         if not callable(repair):
             raise ResearchContractError("invalid_model_output", "The model returned invalid structured output.") from error
         try:
-            return repair(operation, str(error))
+            raw_output = getattr(error, "raw_output", None)
+            return repair(operation, raw_output if raw_output is not None else str(error))
         except Exception as repair_error:
             raise ResearchContractError("invalid_model_output", "The model returned invalid structured output.") from repair_error
 

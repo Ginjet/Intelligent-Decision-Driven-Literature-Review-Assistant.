@@ -32,14 +32,14 @@ class VisualSession:
     def plan_or_clarify(self, request):
         return QueryPlan(standalone_query=request.question, required_aspects=["chart"], visual_intent=False)
 
-    def decide(self, request, context, *, must_finalize=False):
+    def decide(self, request, context, *, tools=(), must_finalize=False):
         self.step += 1
         if self.step == 1:
             return Decision(action="tool", tool_calls=[ToolCall(call_id="1", name="read_node_evidence", arguments={"candidate_ids": ["cand_001"]})])
         if self.step == 2:
             return Decision(action="tool", tool_calls=[ToolCall(call_id="2", name="view_pages", arguments={"page_ids": ["page_001"]})])
         self.saw_attachment = bool(self.attachments)
-        return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="The chart is visible on the page.", evidence_ids=["obs_002"])], covered_aspects=["chart"]))
+        return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="The chart is visible on the page.", evidence_ids=["obs_002"])]))
 
     def repair_structured_output(self, operation, raw_output):
         raise AssertionError("visual scripted output should not need repair")
@@ -63,14 +63,13 @@ class AutoVisualSession:
     def plan_or_clarify(self, request):
         return QueryPlan(standalone_query=request.question, required_aspects=["figure"], visual_intent=True)
 
-    def decide(self, request, context, *, must_finalize=False):
+    def decide(self, request, context, *, tools=(), must_finalize=False):
         self.must_finalize = must_finalize
         return Decision(
             action="answer",
             final_answer=FinalAnswer(
                 status="answered",
                 answer_blocks=[AnswerBlock(text="The figure is visible.", evidence_ids=["obs_001"])],
-                covered_aspects=["figure"],
             ),
         )
 
@@ -161,7 +160,7 @@ class RepeatedVisualCitationSession:
             visual_intent=False,
         )
 
-    def decide(self, request, context, *, must_finalize=False):
+    def decide(self, request, context, *, tools=(), must_finalize=False):
         self.step += 1
         if self.step == 1:
             return Decision(
@@ -193,16 +192,15 @@ class RepeatedVisualCitationSession:
                     AnswerBlock(
                         text=(
                             "The chart is on the page.\ue000cite\ue002"
-                            "obs_003\ue001"
+                            "obs_002\ue001"
                         ),
                         evidence_ids=["obs_002"],
                     ),
                     AnswerBlock(
                         text="The chart contains the reported values.",
-                        evidence_ids=["obs_003"],
+                        evidence_ids=["obs_002"],
                     ),
                 ],
-                covered_aspects=["chart"],
             ),
         )
 
@@ -239,7 +237,7 @@ def test_repeated_page_citations_are_rendered_once_in_result_list():
     assert result.citations[0].physical_page == 1
     assert result.assistant_content.count("[cite_001]") == 2
     assert "\ue000" not in result.assistant_content
-    assert "obs_003" not in result.assistant_content
+    assert "obs_002" not in result.assistant_content
 
 
 class MultiPageVisualResearch(VisualResearch):
@@ -299,7 +297,7 @@ class PageLocationSession:
             visual_intent=True,
         )
 
-    def decide(self, request, context, *, must_finalize=False):
+    def decide(self, request, context, *, tools=(), must_finalize=False):
         self.steps.append((must_finalize, context["candidate_pool"]["cursor"]))
         if len(self.steps) == 1:
             return Decision(
@@ -355,7 +353,6 @@ class PageLocationSession:
                         evidence_ids=[visual_observation_id],
                     )
                 ],
-                covered_aspects=["framework diagram page"],
             ),
         )
 

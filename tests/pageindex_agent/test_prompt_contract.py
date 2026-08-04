@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pageindex_agent.domain import DocumentSummary, TurnRequest
 from pageindex_agent.research.prompts import (
-    EVIDENCE_ASSESSMENT_PROMPT,
     FINALIZE_PROMPT,
     QUERY_PLANNER_PROMPT,
     RESEARCH_DECISION_PROMPT,
@@ -13,11 +12,11 @@ from pageindex_agent.research.state import ResearchContext
 
 
 def test_public_prompt_contract_has_one_shared_research_path() -> None:
-    assert "required_aspects" in QUERY_PLANNER_PROMPT
-    assert "visual_intent" in QUERY_PLANNER_PROMPT
-    assert "navigation" in RESEARCH_DECISION_PROMPT
-    assert "observation IDs" in FINALIZE_PROMPT
-    assert "covered" in EVIDENCE_ASSESSMENT_PROMPT
+    assert "required aspects" in QUERY_PLANNER_PROMPT
+    assert "visual intent" in QUERY_PLANNER_PROMPT
+    assert "Navigation" in RESEARCH_DECISION_PROMPT
+    assert "registered observations" in FINALIZE_PROMPT
+    assert len(RESEARCH_DECISION_PROMPT) < 600
 
 
 def test_prompts_project_capabilities_and_do_not_request_hidden_reasoning() -> None:
@@ -41,11 +40,11 @@ def test_prompts_project_capabilities_and_do_not_request_hidden_reasoning() -> N
         must_finalize=False,
     )
 
-    assert "Do not search" in plan
+    assert "What is on page 2?" in plan
     assert "vision=false" in decision
     assert "visual_capability" not in decision
-    assert "hidden reasoning" in decision
-    assert "visual tools are unavailable" in decision
+    assert "hidden reasoning" in RESEARCH_DECISION_PROMPT
+    assert "Visual tools are unavailable" in decision
 
 
 def test_planning_prompt_exposes_selected_documents_without_external_material_requests() -> None:
@@ -70,7 +69,6 @@ def test_planning_prompt_exposes_selected_documents_without_external_material_re
 
     assert "ASIL.pdf" in prompt
     assert "already available through PageIndex" in prompt
-    assert "Never ask the user for a document link" in prompt
     assert context["scope"]["documents"] == [
         {
             "doc_id": "doc_1",
@@ -80,6 +78,12 @@ def test_planning_prompt_exposes_selected_documents_without_external_material_re
             "line_count": None,
         }
     ]
+
+
+def test_planning_prompt_stays_compact_for_provider_compatibility() -> None:
+    assert len(QUERY_PLANNER_PROMPT) < 600
+    assert "required aspects" in QUERY_PLANNER_PROMPT
+    assert "visual intent" in QUERY_PLANNER_PROMPT
 
 
 def test_finalization_prompt_forbids_navigation_citations() -> None:
@@ -100,6 +104,6 @@ def test_finalization_prompt_forbids_navigation_citations() -> None:
         must_finalize=True,
     )
 
-    assert "Do not call tools" in prompt
-    assert "search hits" in prompt
-    assert "must_finalize=True" in prompt
+    assert "Do not call tools" in FINALIZE_PROMPT
+    assert "registered observations" in FINALIZE_PROMPT
+    assert "must_finalize=true" in prompt

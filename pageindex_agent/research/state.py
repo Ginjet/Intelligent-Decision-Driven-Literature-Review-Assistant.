@@ -66,6 +66,25 @@ class Observation:
 class ObservationRegistry:
     def __init__(self):
         self.items: dict[str, Observation] = {}
+        self._by_identity: dict[tuple[object, ...], Observation] = {}
+
+    @staticmethod
+    def _identity(source_kind: str, source_ref: Mapping[str, Any]) -> tuple[object, ...]:
+        return (
+            source_kind,
+            source_ref.get("doc_id"),
+            source_ref.get("document_revision"),
+            source_ref.get("node_id"),
+            source_ref.get("physical_page"),
+            source_ref.get("start_line"),
+            source_ref.get("end_line"),
+            source_ref.get("asset_id"),
+        )
+
+    def find(
+        self, source_kind: str, source_ref: Mapping[str, Any]
+    ) -> Observation | None:
+        return self._by_identity.get(self._identity(source_kind, source_ref))
 
     def add(
         self,
@@ -77,6 +96,10 @@ class ObservationRegistry:
         metadata: dict[str, Any] | None = None,
         attachment_refs: list[str] | None = None,
     ) -> Observation:
+        identity = self._identity(source_kind, source_ref)
+        current = self._by_identity.get(identity)
+        if current is not None:
+            return current
         observation = Observation(
             observation_id=f"obs_{len(self.items) + 1:03d}",
             source_kind=source_kind,
@@ -87,6 +110,7 @@ class ObservationRegistry:
             attachment_refs=list(attachment_refs or []),
         )
         self.items[observation.observation_id] = observation
+        self._by_identity[identity] = observation
         return observation
 
     def context(self) -> list[dict[str, Any]]:
@@ -95,7 +119,7 @@ class ObservationRegistry:
                 "observation_id": item.observation_id,
                 "source_kind": item.source_kind,
                 "text": item.text,
-                "source_ref": _safe_ref(item.source_ref),
+                "source_ref": _model_ref(item.source_ref),
                 "metadata": item.metadata,
                 "attachment_refs": item.attachment_refs,
             }
@@ -129,6 +153,20 @@ def _safe_ref(value: Mapping[str, Any]) -> dict[str, Any]:
     allowed = {
         "doc_id",
         "document_revision",
+        "node_id",
+        "physical_page",
+        "start_line",
+        "end_line",
+        "asset_id",
+    }
+    return {key: value[key] for key in allowed if key in value}
+
+
+def _model_ref(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Project only locators the model needs to choose tools and cite evidence."""
+
+    allowed = {
+        "doc_id",
         "node_id",
         "physical_page",
         "start_line",
@@ -214,10 +252,9 @@ class ResearchContext:
     search_query: str | None = None
     pageindex_warnings: list[dict[str, Any]] = field(default_factory=list)
     tool_errors: list[dict[str, Any]] = field(default_factory=list)
+    latest_navigation: dict[str, Any] | None = None
+    executed_tool_calls: set[tuple[str, str]] = field(default_factory=set)
     vision_enabled: bool = False
-    covered_aspects: list[str] = field(default_factory=list)
-    missing_aspects: list[str] = field(default_factory=list)
-    conflicts: list[str] = field(default_factory=list)
     action_count: int = 0
     no_progress_count: int = 0
 
@@ -251,22 +288,9 @@ class ResearchContext:
 
     def model_context(self, plan: object | None = None) -> dict[str, Any]:
         plan_data = plan.model_dump(mode="json") if hasattr(plan, "model_dump") else plan
-        required_aspects = (
-            plan_data.get("required_aspects", [])
-            if isinstance(plan_data, dict)
-            else []
-        )
         return {
             "plan": plan_data,
             "scope": {
-                "document_refs": [
-                    {
-                        "doc_id": document.doc_id,
-                        "document_revision": document.document_revision,
-                    }
-                    for document in self.documents_by_id.values()
-                    if document.doc_id in self.refs.scope_doc_ids
-                ],
                 "documents": [
                     {
                         "doc_id": document.doc_id,
@@ -278,7 +302,6 @@ class ResearchContext:
                     for document in self.documents_by_id.values()
                     if document.doc_id in self.refs.scope_doc_ids
                 ],
-                "pinned_revisions": dict(self.refs.pinned_revisions),
             },
             "candidate_pool": {
                 "pool_id": self.candidate_pool_id,
@@ -293,40 +316,26 @@ class ResearchContext:
                     "candidate_id": item.candidate_id,
                     "match_level": item.match_level,
                     "summary": item.summary,
-                    "ref": _safe_ref(item.ref),
                 }
                 for item in self.candidates[: self.candidate_cursor]
             ],
             "registered_refs": {
-                "node_refs": [
-                    {"candidate_id": item.candidate_id, "ref": _safe_ref(item.ref)}
-                    for item in self.candidates[: self.candidate_cursor]
-                ],
                 "page_refs": [
-                    {"page_id": page_id, "ref": _safe_ref(ref)}
+                    {"page_id": page_id, "ref": _model_ref(ref)}
                     for page_id, ref in self.page_refs.items()
+                    if self.observations.find("rendered_page", ref) is None
                 ],
                 "asset_refs": [
-                    {"asset_id": asset_id, "ref": _safe_ref(ref)}
+                    {"asset_id": asset_id, "ref": _model_ref(ref)}
                     for asset_id, ref in self.asset_refs.items()
+                    if self.observations.find("asset", ref) is None
                 ],
             },
             "observations": self.observations.context(),
-            "evidence_assessment": {
-                "covered_aspects": list(self.covered_aspects),
-                "missing_aspects": list(
-                    self.missing_aspects
-                    or [
-                        aspect
-                        for aspect in required_aspects
-                        if aspect not in self.covered_aspects
-                    ]
-                ),
-                "conflicts": list(self.conflicts),
-            },
+            "latest_navigation": self.latest_navigation,
             "capabilities": {"vision_enabled": self.vision_enabled},
-            "warnings": self.pageindex_warnings,
-            "tool_errors": self.tool_errors,
+            "warnings": self.pageindex_warnings[-3:],
+            "tool_errors": self.tool_errors[-3:],
             "limits": {
                 "actions": self.action_count,
                 "remaining_actions": max(
