@@ -201,7 +201,7 @@ class PageIndexHTTPClient:
     def delete_document(self, doc_id: str) -> Mapping[str, Any]:
         return self._request("DELETE", f"/documents/{doc_id}")
 
-    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None, top_k: int = 20) -> Mapping[str, Any]:
+    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None) -> Mapping[str, Any]:
         if not doc_ids:
             raise ValueError("search requires a non-empty scope")
         payload = self._request(
@@ -280,8 +280,8 @@ class PageIndexResearchHTTPView:
     def __init__(self, client: PageIndexHTTPClient):
         self._client = client
 
-    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None, top_k: int = 20) -> Mapping[str, Any]:
-        return self._client.search(query, doc_ids, levels=levels, top_k=top_k)
+    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None) -> Mapping[str, Any]:
+        return self._client.search(query, doc_ids, levels=levels)
 
     def document_descriptors(self, refs: Sequence[Mapping[str, str]]) -> list[Mapping[str, Any] | PublicFailure]:
         return self._client.document_descriptors(refs)

@@ -53,6 +53,11 @@ class RuntimeConfig(StrictConfig):
     model_timeout_seconds: float = Field(default=120, gt=0)
     model_retry_attempts: int = Field(default=3, ge=1)
     model_retry_backoff_seconds: float = Field(default=1.0, ge=0)
+    context_window_tokens: int = Field(default=1_000_000, ge=1)
+    turn_input_soft_limit: int = Field(default=900_000, ge=1)
+    turn_input_hard_limit: int = Field(default=1_000_000, ge=1)
+    protocol_margin_tokens: int = Field(default=8_192, ge=1)
+    finalization_margin_tokens: int = Field(default=32_768, ge=1)
 
     @model_validator(mode="after")
     def apply_explicit_budget_names(self) -> RuntimeConfig:
@@ -64,15 +69,49 @@ class RuntimeConfig(StrictConfig):
 
 
 class ModelProfile(StrictConfig):
-    provider: str = "openai"
+    provider: Literal["openai", "deepseek", "openai-compatible"] = "openai"
     model: str
     base_url: str = "https://api.openai.com/v1"
     wire_api: Literal["responses", "chat_completions"] = "responses"
     reasoning_effort: str | None = Field(default=None, min_length=1)
+    reasoning_mode: Literal["fast", "balanced", "deep"] = "fast"
+    context_window_tokens: int = Field(default=1_000_000, ge=1)
+    max_output_tokens: int = Field(default=8_192, ge=1)
+    visual_output_tokens: int = Field(default=8_192, ge=1)
+    finalization_output_tokens: int = Field(default=16_384, ge=1)
+    protocol_repair_output_tokens: int = Field(default=4_096, ge=1)
+    send_max_output_tokens: bool = True
+    responses_replay_mode: Literal["provider_native", "tool_compatibility"] = "provider_native"
+    cache_mode: Literal["provider_default", "openai_explicit", "disabled"] = "provider_default"
+    prompt_version: str = "research-prompt.v1"
+    tool_schema_version: str = "research-tools.v1"
     credential_env: str = "OPENAI_API_KEY"
     structured_output: bool = True
     tool_calling: bool = True
     vision: bool = False
+
+    @model_validator(mode="after")
+    def validate_capabilities(self) -> "ModelProfile":
+        if self.provider == "deepseek":
+            if self.vision:
+                raise ValueError("DeepSeek profile cannot enable vision")
+        if self.wire_api == "chat_completions" and self.provider != "openai-compatible":
+            raise ValueError("the formal OpenAI and DeepSeek paths use Responses")
+        if self.max_output_tokens > self.context_window_tokens:
+            raise ValueError("max_output_tokens cannot exceed the context window")
+        return self
+
+    @property
+    def profile_kind(self) -> Literal["official", "compatible"]:
+        return "compatible" if self.provider == "openai-compatible" else "official"
+
+    def effort_for(self, semantic_mode: Literal["fast", "balanced", "deep"] | None = None) -> str:
+        mode = semantic_mode or self.reasoning_mode
+        if self.provider == "openai":
+            return {"fast": "low", "balanced": "medium", "deep": "high"}[mode]
+        if self.provider == "deepseek":
+            return {"fast": "low", "balanced": "high", "deep": "max"}[mode]
+        return self.reasoning_effort or {"fast": "low", "balanced": "medium", "deep": "high"}[mode]
 
 
 class AgentConfig(StrictConfig):

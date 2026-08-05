@@ -19,6 +19,7 @@ from .domain import (
     TurnResult,
     TurnSummary,
 )
+from .model_contracts import ModelStep, ModelStepInput
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +94,8 @@ class ConversationRepository(Protocol):
 
     def recent_completed_turns(self, conversation_id: str, max_turns: int, max_chars: int) -> list[RecentTurn]: ...
 
+    def public_history(self, conversation_id: str) -> list[RecentTurn]: ...
+
 
 class PageIndexManagementView(Protocol):
     def list_documents(self) -> list[DocumentSummary]: ...
@@ -109,7 +112,7 @@ class PageIndexManagementView(Protocol):
 
 
 class PageIndexResearchView(Protocol):
-    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None, top_k: int = 20) -> Mapping[str, Any]: ...
+    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None) -> Mapping[str, Any]: ...
 
     def document_descriptors(self, refs: Sequence[Mapping[str, str]]) -> list[Mapping[str, Any] | PublicFailure]: ...
 
@@ -136,6 +139,8 @@ class ModelTurnSession(Protocol):
     vision: bool
 
     def set_retry_callback(self, callback: RetryCallback | None) -> None: ...
+
+    def next_step(self, step_input: ModelStepInput) -> ModelStep: ...
 
     def decide(
         self,

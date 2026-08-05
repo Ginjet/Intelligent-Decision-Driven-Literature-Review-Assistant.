@@ -65,6 +65,7 @@ class TurnRecord(StrictModel):
     status: Literal["running", "completed", "failed", "interrupted"]
     scope_doc_ids: list[str]
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
+    research_status: Literal["complete", "partial", "insufficient"] | None = None
     stop_reason: str | None = None
     observed_revisions: dict[str, str] = Field(default_factory=dict)
     progress_events: list[ProgressRecord] = Field(default_factory=list)
@@ -115,6 +116,12 @@ class ResearchLimits(StrictModel):
     max_observation_chars: int = Field(default=12000, ge=1000)
     allow_degraded_search: bool = False
     model_timeout_seconds: float = Field(default=120, gt=0)
+    context_window_tokens: int = Field(default=1_000_000, ge=1)
+    max_output_tokens: int = Field(default=8_192, ge=1)
+    turn_input_soft_limit: int = Field(default=900_000, ge=1)
+    turn_input_hard_limit: int = Field(default=1_000_000, ge=1)
+    protocol_margin_tokens: int = Field(default=8_192, ge=1)
+    finalization_margin_tokens: int = Field(default=32_768, ge=1)
 
     @model_validator(mode="after")
     def apply_explicit_budget_names(self) -> ResearchLimits:
@@ -131,17 +138,29 @@ class TurnRequest(StrictModel):
     question: str = Field(min_length=1)
     scope_doc_ids: list[str] = Field(min_length=1)
     recent_turns: list[RecentTurn] = Field(default_factory=list)
+    public_history: list[RecentTurn] = Field(default_factory=list)
     documents: list[DocumentSummary] = Field(default_factory=list)
     limits: ResearchLimits = Field(default_factory=ResearchLimits)
 
 
 class TurnResult(StrictModel):
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"]
+    research_status: Literal["complete", "partial", "insufficient"] | None = None
     assistant_content: str = Field(min_length=1)
     citations: list[CitationSnapshot] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     stop_reason: str = "completed"
     observed_revisions: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_research_status(self) -> "TurnResult":
+        if self.research_status in {"complete", "partial"} and self.outcome != "answered":
+            raise ValueError("complete and partial research statuses require answered outcome")
+        if self.research_status == "insufficient" and self.outcome != "insufficient_evidence":
+            raise ValueError("insufficient research status requires insufficient_evidence outcome")
+        if self.outcome == "clarification_required" and self.research_status is not None:
+            raise ValueError("clarification results cannot have a research status")
+        return self
 
 
 class PublicFailure(StrictModel):
@@ -150,6 +169,9 @@ class PublicFailure(StrictModel):
         "provider_unavailable",
         "stale_revision",
         "invalid_model_output",
+        "model_unavailable",
+        "context_capacity_exhausted",
+        "context_limit",
         "internal_error",
     ]
     retryable: bool
@@ -165,6 +187,7 @@ class TurnSummary(StrictModel):
     retry_of_turn_id: str | None = None
     status: Literal["running", "completed", "failed", "interrupted"]
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
+    research_status: Literal["complete", "partial", "insufficient"] | None = None
     failure: PublicFailure | None = None
     question: str = ""
     started_at: str

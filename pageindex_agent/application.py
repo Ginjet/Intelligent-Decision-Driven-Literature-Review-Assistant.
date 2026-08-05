@@ -7,15 +7,19 @@ from typing import Any
 
 from .domain import Conversation, DocumentSummary, Message, ProgressRecord, PublicFailure, ResearchLimits, TurnRecord, TurnRequest, TurnResult, TurnSummary
 from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, ProgressEvent, TurnRunner
-from .trace import bind_backend_trace
+from contextlib import nullcontext
+
+from .trace import bind_agent_trace, bind_backend_trace, record_agent_event
 
 
 class AgentApplicationService:
-    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any):
+    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any, trace_store: Any | None = None, model_profile: Any | None = None):
         self.repository = repository
         self.management = management
         self.runner = runner
         self.runtime = runtime
+        self.trace_store = trace_store
+        self.model_profile = model_profile
 
     def startup(self) -> int:
         return self.repository.mark_running_interrupted()
@@ -124,6 +128,22 @@ class AgentApplicationService:
             raise ValueError("Question cannot be empty")
         if not conversation.scope_doc_ids:
             raise ValueError("Select at least one document before asking a question.")
+        history_reader = getattr(self.repository, "public_history", None)
+        public_history = history_reader(conversation_id) if callable(history_reader) else self.repository.recent_completed_turns(conversation_id, 1_000_000, 1_000_000_000)
+        context_window = int(getattr(self.model_profile, "context_window_tokens", getattr(self.runtime, "context_window_tokens", 1_000_000)))
+        max_output_tokens = int(getattr(self.model_profile, "max_output_tokens", getattr(self.runtime, "max_output_tokens", 8_192)))
+        protocol_margin = int(getattr(self.runtime, "protocol_margin_tokens", 8_192))
+        finalization_margin = int(getattr(self.runtime, "finalization_margin_tokens", 32_768))
+        estimated_input_tokens = sum(
+            len(item.user_content) + len(item.assistant_content)
+            for item in public_history
+        ) // 4 + len(question) // 4 + len(conversation.scope_doc_ids) * 32
+        if estimated_input_tokens > context_window - max_output_tokens - protocol_margin:
+            return PublicFailure(
+                failure_code="context_capacity_exhausted",
+                retryable=False,
+                public_message="The complete public conversation history no longer fits the active model context window.",
+            )
         turn = self.repository.begin_turn(conversation_id, question, conversation.scope_doc_ids, retry_of_turn_id)
         progress_events: list[ProgressRecord] = []
 
@@ -133,17 +153,21 @@ class AgentApplicationService:
                 progress_events.append(record)
             if progress is not None:
                 progress(event)
+            record_agent_event("agent.progress", payload={"kind": event.kind, "message": event.message, "tool_name": event.tool_name, "error_code": event.error_code})
 
         try:
-            with bind_backend_trace(conversation_id, turn.turn_id):
+            trace_context = bind_agent_trace(self.trace_store, conversation_id, turn.turn_id) if self.trace_store is not None else nullcontext()
+            with bind_backend_trace(conversation_id, turn.turn_id), trace_context:
+                record_agent_event("agent.turn.started", payload={"question_chars": len(question), "scope_count": len(turn.scope_doc_ids)})
                 documents = self._scope_documents(conversation.scope_doc_ids)
-                recent = self.repository.recent_completed_turns(conversation_id, self.runtime.max_recent_turns, self.runtime.max_recent_chars)
+                recent = public_history
                 request = TurnRequest(
                     turn_id=turn.turn_id,
                     conversation_id=conversation_id,
                     question=question,
                     scope_doc_ids=list(turn.scope_doc_ids),
                     recent_turns=recent,
+                    public_history=recent,
                     documents=documents,
                     limits=ResearchLimits(
                         max_recent_chars=int(getattr(self.runtime, "max_recent_chars", 12000)),
@@ -156,14 +180,22 @@ class AgentApplicationService:
                         max_observation_chars=int(getattr(self.runtime, "max_observation_chars", 12000)),
                         allow_degraded_search=bool(getattr(self.runtime, "allow_degraded_search", False)),
                         model_timeout_seconds=float(getattr(self.runtime, "model_timeout_seconds", 120)),
+                        context_window_tokens=context_window,
+                        max_output_tokens=max_output_tokens,
+                        turn_input_soft_limit=int(getattr(self.runtime, "turn_input_soft_limit", 900_000)),
+                        turn_input_hard_limit=int(getattr(self.runtime, "turn_input_hard_limit", 1_000_000)),
+                        protocol_margin_tokens=protocol_margin,
+                        finalization_margin_tokens=finalization_margin,
                     ),
                 )
                 result = self.runner.run(request, capture_progress)
         except Exception as exc:
             failure = self._failure(exc)
             self.repository.fail_turn(turn.turn_id, failure, progress_events)
+            record_agent_event("agent.turn.failed", payload={"code": failure.failure_code, "retryable": failure.retryable})
             return failure
         self.repository.complete_turn(turn.turn_id, result, progress_events)
+        record_agent_event("agent.turn.completed", payload={"outcome": result.outcome, "research_status": result.research_status, "citation_count": len(result.citations)})
         return result
 
     def retry_turn(self, turn_id: str, progress: ProgressCallback | None = None) -> TurnResult | PublicFailure:
@@ -200,12 +232,15 @@ class AgentApplicationService:
     @staticmethod
     def _failure(error: Exception) -> PublicFailure:
         code = getattr(error, "code", "internal_error")
-        if code not in {"pageindex_unavailable", "provider_unavailable", "stale_revision", "invalid_model_output", "internal_error"}:
+        if code not in {"pageindex_unavailable", "provider_unavailable", "model_unavailable", "stale_revision", "invalid_model_output", "context_capacity_exhausted", "context_limit", "internal_error"}:
             code = "internal_error"
         message = getattr(error, "public_message", None)
         messages = {
             "pageindex_unavailable": "PageIndex is unavailable. The turn can be retried.",
             "provider_unavailable": "The model provider is unavailable. The turn can be retried.",
+            "model_unavailable": "The model provider returned a failed response. The turn can be retried.",
+            "context_capacity_exhausted": "The complete conversation history exceeds the active model context window.",
+            "context_limit": "The active research turn reached its model context limit.",
             "stale_revision": "A selected document changed during the turn. Retry to read one revision.",
             "invalid_model_output": "The model returned an unusable research result. The turn can be retried.",
             "internal_error": "The turn could not be completed.",

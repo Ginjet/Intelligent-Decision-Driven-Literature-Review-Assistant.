@@ -12,6 +12,93 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class ResearchToolArguments(StrictModel):
+    objective: str = Field(min_length=1, max_length=240)
+    research_item_ids: list[str] = Field(default_factory=list, max_length=8)
+
+
+class SearchArguments(ResearchToolArguments):
+    query: str = Field(min_length=1, max_length=1000)
+
+
+class ContinueResultArguments(ResearchToolArguments):
+    continuation_id: str = Field(min_length=1, max_length=160)
+
+
+class InspectArguments(ResearchToolArguments):
+    handles: list[str] = Field(default_factory=list, max_length=3)
+
+
+class ReadTextArguments(ResearchToolArguments):
+    handles: list[str] = Field(default_factory=list, max_length=3)
+
+
+class LocatePageArguments(ResearchToolArguments):
+    handles: list[str] = Field(default_factory=list, max_length=3)
+
+
+class ViewPageArguments(ResearchToolArguments):
+    handles: list[str] = Field(default_factory=list, max_length=3)
+
+
+class ViewAssetArguments(ResearchToolArguments):
+    handles: list[str] = Field(default_factory=list, max_length=3)
+
+
+class ResearchItemDisposition(StrictModel):
+    research_item_id: str = Field(min_length=1, max_length=120)
+    disposition: Literal["supported", "conflicted", "insufficient"]
+    evidence_ids: list[str] = Field(default_factory=list)
+    missing: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_evidence(self) -> "ResearchItemDisposition":
+        if self.disposition in {"supported", "conflicted"} and not self.evidence_ids:
+            raise ValueError("supported and conflicted items require evidence_ids")
+        if self.disposition == "insufficient" and not self.missing.strip():
+            raise ValueError("insufficient items require missing")
+        return self
+
+
+class ManageResearchChecklistArguments(ResearchToolArguments):
+    action: Literal["create", "revise"]
+    items: list[dict[str, Any]] = Field(min_length=2, max_length=8)
+    supersedes: list[str] = Field(default_factory=list, max_length=8)
+
+
+class VisualFinding(StrictModel):
+    finding_type: Literal["transcription", "description", "inference"]
+    text: str = Field(min_length=1, max_length=12000)
+    location_hint: str = Field(default="", max_length=500)
+
+
+class RecordVisualFindingsArguments(ResearchToolArguments):
+    source_observation_id: str = Field(min_length=1, max_length=120)
+    findings: list[VisualFinding] = Field(min_length=1, max_length=32)
+
+
+class SubmitAnswerArguments(StrictModel):
+    research_status: Literal["complete", "partial", "insufficient"]
+    answer_blocks: list["AnswerBlock"] = Field(default_factory=list, max_length=32)
+    research_item_dispositions: list[ResearchItemDisposition] = Field(default_factory=list, max_length=8)
+    limitations: list[str] = Field(default_factory=list, max_length=32)
+    missing_aspects: list[str] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_completion(self) -> "SubmitAnswerArguments":
+        if self.research_status in {"complete", "partial"} and not self.answer_blocks:
+            raise ValueError("complete or partial answers require answer_blocks")
+        if self.research_status == "partial" and not self.missing_aspects:
+            raise ValueError("partial answers require missing_aspects")
+        if self.research_status == "insufficient" and not (self.limitations or self.missing_aspects):
+            raise ValueError("insufficient answers require a limitation or missing aspect")
+        return self
+
+
+class RequestClarificationArguments(StrictModel):
+    question: str = Field(min_length=1, max_length=1000)
+
+
 class Objective(StrictModel):
     value: str = Field(min_length=1, max_length=240)
 
@@ -27,16 +114,24 @@ class Handle(StrictModel):
 class ToolEffect(StrictModel):
     """Code-derived state delta for one research action."""
 
-    kind: Literal["navigation", "evidence", "mixed", "none"]
+    kind: Literal["navigation", "evidence", "mixed", "control", "none"]
     new_navigation: int = Field(default=0, ge=0)
     new_actionable_handles: int = Field(default=0, ge=0)
     new_observations: int = Field(default=0, ge=0)
+    new_state_changes: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def validate_kind(self) -> ToolEffect:
         has_navigation = self.new_navigation > 0 or self.new_actionable_handles > 0
         has_evidence = self.new_observations > 0
-        expected = "mixed" if has_navigation and has_evidence else "evidence" if has_evidence else "navigation" if has_navigation else "none"
+        has_control = self.new_state_changes > 0
+        expected = (
+            "mixed" if has_navigation and has_evidence
+            else "evidence" if has_evidence
+            else "navigation" if has_navigation
+            else "control" if has_control
+            else "none"
+        )
         if self.kind != expected:
             raise ValueError("tool effect kind does not match its delta")
         return self
@@ -49,6 +144,7 @@ class Continuation(StrictModel):
     remaining: int = Field(ge=1)
     handle: str = Field(min_length=1, max_length=80)
     cursor: str | None = None
+    continuation_id: str | None = Field(default=None, max_length=160)
 
 
 class Budget(StrictModel):
@@ -134,6 +230,11 @@ class ToolResult(StrictModel):
     """The only result shape exposed to the model after a research action."""
 
     objective: str = Field(min_length=1, max_length=240)
+    call_id: str | None = Field(default=None, max_length=160)
+    tool_name: str | None = Field(default=None, max_length=120)
+    result_set_id: str | None = Field(default=None, max_length=120)
+    state_changed: bool = False
+    state_events: list[dict[str, Any]] = Field(default_factory=list)
     status: Literal["progress", "no_match", "blocked", "error"]
     effect: ToolEffect = Field(default_factory=lambda: ToolEffect(kind="none"))
     handles: list[dict[str, Any]] = Field(default_factory=list)
@@ -163,18 +264,35 @@ def as_tool_result(value: Mapping[str, Any]) -> ToolResult:
     return result
 
 
+SubmitAnswerArguments.model_rebuild()
+
+
 __all__ = [
     "AnswerBlock",
     "Budget",
     "Clarification",
     "Continuation",
+    "ContinueResultArguments",
     "Decision",
     "FinalAnswer",
     "Handle",
+    "InspectArguments",
+    "LocatePageArguments",
+    "ManageResearchChecklistArguments",
     "Objective",
+    "ReadTextArguments",
+    "RecordVisualFindingsArguments",
+    "RequestClarificationArguments",
+    "ResearchItemDisposition",
+    "ResearchToolArguments",
+    "SearchArguments",
+    "SubmitAnswerArguments",
     "StrictModel",
     "ToolCall",
     "ToolEffect",
     "ToolResult",
+    "ViewAssetArguments",
+    "ViewPageArguments",
+    "VisualFinding",
     "as_tool_result",
 ]

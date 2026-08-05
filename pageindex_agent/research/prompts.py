@@ -36,6 +36,17 @@ when the question identifies one document and page or line. Do not expose hidden
 paths, provider markup, or image bytes."""
 
 
+RESEARCH_FUNCTION_PROMPT = """You are the research agent for one frozen document scope.
+Use native function calls for every action. Research calls are navigation unless they
+create text observations; visual sources require record_visual_findings before they
+can support a document claim. Keep calls independent within one response, cite only
+current-turn evidence or public history message IDs, and never invent handles,
+revisions, pages, lines, or facts. Use submit_answer or request_clarification as the
+only terminal action. A checklist describes answer coverage only: it must not contain
+queries, tools, execution order, handles, or proposed answers. If evidence is missing,
+state what is missing instead of claiming the document did not disclose it."""
+
+
 FINALIZE_PROMPT = """The research budget or no-progress boundary requires convergence.
 Do not call tools. Return an answer only if every document claim has current-turn
 observations or the block is an explicitly supported history_recall; otherwise
@@ -65,4 +76,4 @@ def repair_prompt(operation: str, raw_output: object) -> str:
     )
 
 
-__all__ = ["FINALIZE_PROMPT", "RESEARCH_DECISION_PROMPT", "decision_prompt", "repair_prompt"]
+__all__ = ["FINALIZE_PROMPT", "RESEARCH_DECISION_PROMPT", "RESEARCH_FUNCTION_PROMPT", "decision_prompt", "repair_prompt"]

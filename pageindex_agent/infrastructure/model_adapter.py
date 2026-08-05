@@ -10,9 +10,11 @@ from pydantic import ValidationError
 
 from ..config import ModelProfile
 from ..domain import TurnRequest
+from ..model_contracts import ModelFailure, ModelFunctionCall, ModelStep, ModelStepInput, ModelUsage
 from ..ports import RetryCallback
+from ..trace import record_agent_event
 from ..research.contracts import Decision, ToolCall
-from ..research.prompts import FINALIZE_PROMPT, RESEARCH_DECISION_PROMPT, decision_prompt, repair_prompt
+from ..research.prompts import FINALIZE_PROMPT, RESEARCH_DECISION_PROMPT, RESEARCH_FUNCTION_PROMPT, decision_prompt, repair_prompt
 from .openai_transport import OpenAITransport, ProviderError
 
 
@@ -164,6 +166,13 @@ class ModelTurnSession:
         self.vision = profile.vision
         self._attachments: dict[str, dict[str, str]] = {}
         self._retry_callback: RetryCallback | None = None
+        self._instructions = RESEARCH_FUNCTION_PROMPT
+        self._base_input: list[dict[str, Any]] = []
+        self._tool_catalog: list[dict[str, Any]] = []
+        self._replay_items: list[dict[str, Any]] = []
+        self._prompt_cache_key = "research-function-loop.v1"
+        self._turn_configured = False
+        self._pending_call_ids: set[str] = set()
 
     def __enter__(self) -> "ModelTurnSession":
         return self
@@ -173,6 +182,11 @@ class ModelTurnSession:
 
     def close(self) -> None:
         self._attachments.clear()
+        self._base_input.clear()
+        self._tool_catalog.clear()
+        self._replay_items.clear()
+        self._turn_configured = False
+        self._pending_call_ids.clear()
 
     def set_retry_callback(self, callback: RetryCallback | None) -> None:
         self._retry_callback = callback
@@ -184,6 +198,96 @@ class ModelTurnSession:
 
     def attachments_for(self, refs: Sequence[str]) -> list[dict[str, str]]:
         return [dict(self._attachments[ref]) for ref in refs if ref in self._attachments]
+
+    def configure_turn(
+        self,
+        request: TurnRequest,
+        context: Mapping[str, Any],
+        *,
+        tools: Sequence[Mapping[str, Any]] = (),
+        prompt_cache_key: str | None = None,
+    ) -> None:
+        """Freeze the public envelope and stable tool catalog for this session."""
+
+        stable = {
+            "question": request.question,
+            "scope_doc_ids": list(request.scope_doc_ids),
+            "documents": [dict(item) for item in context.get("scope", {}).get("documents", [])] if isinstance(context.get("scope"), Mapping) else [],
+            "public_history": context.get("recent_context", {}),
+            "capabilities": context.get("capabilities", {}),
+        }
+        self._base_input = [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": json.dumps(stable, ensure_ascii=False, sort_keys=False, separators=(",", ":"))}],
+            }
+        ]
+        self._tool_catalog = [dict(item) for item in tools]
+        self._prompt_cache_key = prompt_cache_key or f"research-function-loop.v1:{self.profile.model}:{self.profile.prompt_version}:{self.profile.tool_schema_version}:{int(self.profile.vision)}"
+        self._turn_configured = True
+
+    def next_step(self, step_input: ModelStepInput) -> ModelStep:
+        if not self._turn_configured:
+            self._base_input = [{"role": "user", "content": [{"type": "input_text", "text": "Continue the research turn."}]}]
+            self._turn_configured = True
+        unknown_outputs = [item.call_id for item in step_input.tool_outputs if item.call_id not in self._pending_call_ids]
+        if unknown_outputs:
+            raise InvalidModelOutput(raw_output={"unknown_call_ids": unknown_outputs})
+        self._pending_call_ids.clear()
+        replay = [dict(item) for item in self._replay_items]
+        reply = self.transport.responses_step(
+            instructions=self._instructions,
+            base_input=self._base_input,
+            replay_items=replay,
+            step_input=step_input,
+            tools=(
+                [item for item in self._tool_catalog if item.get("name") in {"submit_answer", "request_clarification"}]
+                if step_input.must_finalize
+                else self._tool_catalog
+            ),
+            prompt_cache_key=self._prompt_cache_key,
+            retry_callback=self._retry_callback,
+        )
+        if reply.status == "failed":
+            return ModelStep(
+                status="failed",
+                request_id=reply.request_id,
+                usage=ModelUsage.model_validate(reply.usage),
+                failure=ModelFailure(code="model_unavailable", message="The model provider returned a failed response.", retryable=False, request_id=reply.request_id),
+            )
+        if reply.status == "incomplete":
+            return ModelStep(
+                status="incomplete",
+                request_id=reply.request_id,
+                incomplete_reason=reply.incomplete_reason or "provider_incomplete",
+                usage=ModelUsage.model_validate(reply.usage),
+                replay_items=tuple(reply.output_items),
+            )
+        calls: list[ModelFunctionCall] = []
+        try:
+            for index, call in enumerate(reply.tool_calls, start=1):
+                normalized = _normalize_tool_call(call, fallback_call_id=f"call_{index}")
+                calls.append(ModelFunctionCall.model_validate(normalized))
+        except ValidationError as exc:
+            raise InvalidModelOutput(raw_output=reply.tool_calls) from exc
+        sent_outputs = [
+            {
+                "type": "function_call_output",
+                "call_id": output.call_id,
+                "output": json.dumps(output.result, ensure_ascii=False, separators=(",", ":")),
+            }
+            for output in step_input.tool_outputs
+        ]
+        self._replay_items = replay + sent_outputs + [dict(item) for item in reply.output_items]
+        self._pending_call_ids = {call.call_id for call in calls}
+        return ModelStep(
+            status="completed",
+            function_calls=tuple(calls),
+            output_text=reply.text or None,
+            request_id=reply.request_id,
+            usage=ModelUsage.model_validate(reply.usage),
+            replay_items=tuple(reply.output_items),
+        )
 
     def decide(
         self,
@@ -269,6 +373,7 @@ class ModelAdapter:
             timeout_seconds=timeout_seconds,
             retry_attempts=retry_attempts,
             retry_backoff_seconds=retry_backoff_seconds,
+            event_callback=lambda event_type, payload: record_agent_event(event_type, payload=dict(payload)),
         )
 
     def new_session(self) -> ModelTurnSession:

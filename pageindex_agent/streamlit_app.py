@@ -24,6 +24,7 @@ _HISTORY_WINDOW_SHIFT = 5
 _HISTORY_CONTAINER_HEIGHT = 720
 _HISTORY_LOAD_PREVIOUS_LABEL = "加载更早的对话"
 _HISTORY_LOAD_NEXT_LABEL = "加载更新的对话"
+_ACTIVE_CONVERSATION_KEY = "pageindex-active-conversation-id"
 
 _PROGRESS_LABELS = {
     "planning": "正在理解问题并制定研究计划",
@@ -623,18 +624,33 @@ def _selected_conversation(application: AgentApplicationService) -> str | None:
     if not conversations:
         return None
     ids = [item.conversation_id for item in conversations]
-    selected = st.session_state.get("conversation_id", ids[0])
+    selected = st.session_state.get(_ACTIVE_CONVERSATION_KEY, ids[0])
     if selected not in ids:
         selected = ids[0]
-    st.session_state.conversation_id = st.selectbox(
+    selector_key = f"pageindex-conversation-selector-{selected}"
+    widget_selected = st.selectbox(
         "当前会话",
         ids,
         index=ids.index(selected),
+        key=selector_key,
         format_func=lambda value: next(
             item.title for item in conversations if item.conversation_id == value
         ),
     )
-    return st.session_state.conversation_id
+    selected = widget_selected
+    st.session_state[_ACTIVE_CONVERSATION_KEY] = selected
+    return selected
+
+
+def _rename_conversation(
+    application: AgentApplicationService,
+    conversation_id: str,
+    title_key: str,
+) -> None:
+    title = st.session_state.get(title_key, "")
+    if isinstance(title, str) and title.strip():
+        application.rename_conversation(conversation_id, title)
+        st.session_state[_ACTIVE_CONVERSATION_KEY] = conversation_id
 
 
 def _render_sidebar(
@@ -649,24 +665,33 @@ def _render_sidebar(
         st.markdown('<div class="pi-section-label">会话</div>', unsafe_allow_html=True)
         if st.button("+ 新建会话", use_container_width=True, key="new-conversation"):
             conversation = application.create_conversation("新研究")
-            st.session_state.conversation_id = conversation.conversation_id
+            st.session_state[_ACTIVE_CONVERSATION_KEY] = conversation.conversation_id
+            st.session_state[
+                f"pageindex-conversation-selector-{conversation.conversation_id}"
+            ] = conversation.conversation_id
             st.rerun()
         selected = _selected_conversation(application)
         if selected:
+            documents = _render_documents(application, selected)
             with st.expander("会话设置", expanded=False):
-                title = application.get_conversation(selected).title
-                rename = st.text_input(
-                    "会话标题",
-                    value=title,
-                    key=f"conversation-title-{selected}",
-                )
-                if st.button(
-                    "保存标题",
-                    use_container_width=True,
-                    key=f"rename-conversation-{selected}",
-                ) and rename.strip() != title:
-                    application.rename_conversation(selected, rename)
-                    st.rerun()
+                current_title = application.get_conversation(selected).title
+                title_key = f"pageindex-conversation-title-input-{selected}"
+                with st.form(
+                    key=f"conversation-settings-form-{selected}",
+                    clear_on_submit=False,
+                ):
+                    st.text_input(
+                        "会话标题",
+                        value=current_title,
+                        key=title_key,
+                    )
+                    st.form_submit_button(
+                        "保存标题",
+                        use_container_width=True,
+                        key=f"pageindex-save-conversation-title-{selected}",
+                        on_click=_rename_conversation,
+                        args=(application, selected, title_key),
+                    )
                 confirm = st.checkbox(
                     "确认删除此会话",
                     key=f"confirm-conversation-delete-{selected}",
@@ -678,9 +703,8 @@ def _render_sidebar(
                     key=f"delete-conversation-{selected}",
                 ):
                     application.delete_conversation(selected)
-                    st.session_state.pop("conversation_id", None)
+                    st.session_state.pop(_ACTIVE_CONVERSATION_KEY, None)
                     st.rerun()
-            documents = _render_documents(application, selected)
         else:
             st.info("先新建一个会话，再选择研究文档。")
             documents = []
@@ -700,12 +724,19 @@ def _render_documents(
     st.markdown('<div class="pi-section-label">文档库</div>', unsafe_allow_html=True)
     st.caption(f"共 {len(documents)} 篇文档 · 选择后将限制研究范围")
     labels = {item.doc_id: item.doc_name for item in documents}
+    name_counts: dict[str, int] = {}
+    for name in labels.values():
+        name_counts[name] = name_counts.get(name, 0) + 1
+    display_labels = {
+        doc_id: name if name_counts[name] == 1 else f"{name} ({doc_id})"
+        for doc_id, name in labels.items()
+    }
     current_scope = application.get_scope(conversation_id)
     selected = st.multiselect(
         "研究范围",
         list(labels),
         default=[item for item in current_scope if item in labels],
-        format_func=labels.get,
+        format_func=display_labels.get,
     )
     if selected != current_scope:
         try:
@@ -737,7 +768,7 @@ def _render_documents(
             selected_doc = st.selectbox(
                 "选择文档",
                 list(labels),
-                format_func=labels.get,
+                format_func=display_labels.get,
                 key="managed-document",
             )
             replacement = st.file_uploader(

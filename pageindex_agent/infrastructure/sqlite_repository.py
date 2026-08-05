@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS turns (
     status TEXT NOT NULL,
     scope_doc_ids_json TEXT NOT NULL,
     outcome TEXT,
+    research_status TEXT,
     stop_reason TEXT,
     observed_revisions_json TEXT,
     progress_events_json TEXT NOT NULL DEFAULT '[]',
@@ -88,6 +89,8 @@ class SQLiteConversationRepository:
             self._connection.execute(
                 "ALTER TABLE turns ADD COLUMN progress_events_json TEXT NOT NULL DEFAULT '[]'"
             )
+        if "research_status" not in columns:
+            self._connection.execute("ALTER TABLE turns ADD COLUMN research_status TEXT")
         self._connection.commit()
 
     @_database_locked
@@ -125,7 +128,7 @@ class SQLiteConversationRepository:
     @_database_locked
     def list_conversations(self) -> list[Conversation]:
         rows = self._connection.execute(
-            "SELECT * FROM conversations ORDER BY updated_at DESC, conversation_id"
+            "SELECT * FROM conversations ORDER BY updated_at DESC, rowid DESC"
         ).fetchall()
         return [self._conversation(row) for row in rows if row is not None]
 
@@ -239,6 +242,7 @@ class SQLiteConversationRepository:
             status=row["status"],
             scope_doc_ids=json.loads(row["scope_doc_ids_json"]),
             outcome=row["outcome"],
+            research_status=row["research_status"],
             stop_reason=row["stop_reason"],
             observed_revisions=json.loads(row["observed_revisions_json"] or "{}"),
             progress_events=[
@@ -267,9 +271,10 @@ class SQLiteConversationRepository:
             if row is None:
                 raise KeyError(turn_id)
             self._connection.execute(
-                "UPDATE turns SET status='completed', outcome=?, stop_reason=?, observed_revisions_json=?, progress_events_json=?, finished_at=? WHERE turn_id=?",
+                "UPDATE turns SET status='completed', outcome=?, research_status=?, stop_reason=?, observed_revisions_json=?, progress_events_json=?, finished_at=? WHERE turn_id=?",
                 (
                     result.outcome,
+                    result.research_status,
                     result.stop_reason,
                     json.dumps(result.observed_revisions),
                     json.dumps([event.model_dump(mode="json") for event in progress_events]),
@@ -341,6 +346,7 @@ class SQLiteConversationRepository:
             retry_of_turn_id=turn.retry_of_turn_id,
             status=turn.status,
             outcome=turn.outcome,
+            research_status=turn.research_status,
             failure=turn.failure,
             question=str(row["question"] or ""),
             started_at=turn.started_at,
@@ -433,6 +439,30 @@ class SQLiteConversationRepository:
             total += size
         selected.reverse()
         return selected
+
+    @_database_locked
+    def public_history(self, conversation_id: str) -> list[RecentTurn]:
+        """Return the complete ordered public history without an N-turn window."""
+
+        rows = self._connection.execute(
+            "SELECT * FROM turns WHERE conversation_id=? AND status='completed' ORDER BY turn_number",
+            (conversation_id,),
+        ).fetchall()
+        history: list[RecentTurn] = []
+        for row in rows:
+            user = self.get_user_message(row["turn_id"])
+            assistant = self._message(self._connection.execute("SELECT * FROM messages WHERE turn_id=? AND role='assistant'", (row["turn_id"],)).fetchone())
+            if user is None or assistant is None:
+                continue
+            history.append(RecentTurn(
+                turn_id=row["turn_id"],
+                user_message_id=user.message_id,
+                assistant_message_id=assistant.message_id,
+                user_content=user.content,
+                assistant_content=assistant.content,
+                citations=assistant.citations,
+            ))
+        return history
 
 
 __all__ = ["SCHEMA", "SQLiteConversationRepository"]

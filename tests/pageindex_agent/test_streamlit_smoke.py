@@ -30,6 +30,64 @@ def test_streamlit_first_screen_is_operational():
     assert app.info[0].value == "新建一个会话即可开始研究。"
 
 
+def test_streamlit_sidebar_renames_conversation_with_fresh_snapshots():
+    def app_fn():
+        import streamlit as st
+
+        import pageindex_agent.streamlit_app as streamlit_app
+
+        class FakeApplication:
+            def list_conversations(self):
+                title = st.session_state.get("probe_title", "新研究")
+                return [
+                    type(
+                        "ConversationSnapshot",
+                        (),
+                        {
+                            "conversation_id": conversation_id,
+                            "title": title if conversation_id == "conv_1" else f"会话 {index}",
+                        },
+                    )()
+                    for index, conversation_id in enumerate(
+                        ("conv_1", "conv_2", "conv_3"),
+                        1,
+                    )
+                ]
+
+            def get_conversation(self, conversation_id):
+                return next(
+                    item
+                    for item in self.list_conversations()
+                    if item.conversation_id == conversation_id
+                )
+
+            def rename_conversation(self, conversation_id, title):
+                st.session_state.probe_title = title.strip()
+                st.session_state.probe_rename_calls = st.session_state.get(
+                    "probe_rename_calls", []
+                ) + [(conversation_id, title)]
+                return self.get_conversation(conversation_id)
+
+            def list_documents(self):
+                return []
+
+            def get_scope(self, conversation_id):
+                return []
+
+            def set_scope(self, conversation_id, document_ids):
+                return self.get_conversation(conversation_id)
+
+        streamlit_app._render_sidebar(FakeApplication())
+
+    app = AppTest.from_function(app_fn).run()
+    app.text_input[0].set_value("前端改名回归").run()
+    save_button = next(button for button in app.button if button.label == "保存标题")
+    save_button.click().run()
+
+    assert not app.exception
+    assert app.session_state.probe_rename_calls == [("conv_1", "前端改名回归")]
+
+
 def test_live_turn_renders_assistant_status_and_final_answer(monkeypatch):
     import pageindex_agent.streamlit_app as streamlit_app
     from pageindex_agent.domain import TurnResult

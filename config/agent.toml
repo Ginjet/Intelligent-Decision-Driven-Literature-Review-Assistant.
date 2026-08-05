@@ -22,16 +22,26 @@ allow_degraded_search = false
 model_timeout_seconds = 300
 model_retry_attempts = 3
 model_retry_backoff_seconds = 1.0
+context_window_tokens = 1000000
+turn_input_soft_limit = 900000
+turn_input_hard_limit = 1000000
+protocol_margin_tokens = 8192
+finalization_margin_tokens = 32768
 
 [profiles.gpt-responses]
 provider = "openai"
 model = "gpt-5.6-luna"
-base_url = "https://tkapi.pw/v1"
+base_url = "http://gpt1.yumeapi.cn"
 wire_api = "responses"
 credential_env = "OPENAI_API_KEY"
 structured_output = true
 tool_calling = true
 vision = true
+reasoning_mode = "fast"
+context_window_tokens = 1000000
+send_max_output_tokens = false
+responses_replay_mode = "tool_compatibility"
+cache_mode = "openai_explicit"
 
 [profiles.deepseek-v4-flash]
 provider = "deepseek"
@@ -42,13 +52,6 @@ credential_env = "DEEPSEEK_API_KEY"
 structured_output = true
 tool_calling = true
 vision = false
-
-[profiles.chat-compatibility]
-provider = "deepseek"
-model = "deepseek-v4-flash"
-base_url = "https://api.deepseek.com"
-wire_api = "responses"
-credential_env = "DEEPSEEK_API_KEY"
-structured_output = true
-tool_calling = true
-vision = false
+reasoning_mode = "fast"
+context_window_tokens = 1000000
+cache_mode = "provider_default"

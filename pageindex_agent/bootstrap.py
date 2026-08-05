@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import os
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +54,24 @@ def build_application(
         max_no_progress_actions=active_config.runtime.max_no_progress_actions,
         max_visual_actions=active_config.runtime.max_visual_actions,
     )
-    application = AgentApplicationService(repository, management, runner, active_config.runtime)
+    trace_store = None
+    try:
+        observability = __import__("index_tree.observability.session_store", fromlist=["SessionStore"])
+        trace_path = (environ or os.environ).get("PAGEINDEX_SESSION_DB", ".local/runtime/sessions.sqlite3")
+        trace_store = observability.SessionStore(trace_path)
+    except Exception:
+        # Agent functionality remains usable in environments where optional
+        # debug storage is unavailable; the run itself still fails visibly in
+        # the application result if the provider or backend fails.
+        trace_store = None
+    application = AgentApplicationService(
+        repository,
+        management,
+        runner,
+        active_config.runtime,
+        trace_store=trace_store,
+        model_profile=profile,
+    )
     application.startup()
     return application
 

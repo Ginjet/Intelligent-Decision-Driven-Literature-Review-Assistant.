@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from openai import OpenAI
 
 from ..config import ModelProfile
+from ..model_contracts import ModelStepInput
 from ..ports import RetryCallback
 
 
@@ -117,11 +118,15 @@ def _log_provider_error(error: ProviderError, attempt: int, total: int) -> None:
 
 @dataclass(frozen=True, slots=True)
 class ProviderReply:
-    text: str
-    parsed: object | None
-    tool_calls: list[dict[str, Any]]
-    usage: dict[str, int]
-
+    text: str = ""
+    parsed: object | None = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+    status: str = "completed"
+    request_id: str | None = None
+    output_items: list[dict[str, Any]] = field(default_factory=list)
+    incomplete_reason: str | None = None
+    failure: dict[str, Any] | None = None
 
 def _as_dict(value: object) -> dict[str, Any]:
     if isinstance(value, dict):
@@ -129,6 +134,9 @@ def _as_dict(value: object) -> dict[str, Any]:
     if hasattr(value, "model_dump"):
         dumped = value.model_dump()
         return dumped if isinstance(dumped, dict) else {}
+    values = getattr(value, "__dict__", None)
+    if isinstance(values, dict):
+        return dict(values)
     return {}
 
 
@@ -172,10 +180,12 @@ class OpenAITransport:
         timeout_seconds: float = 120,
         retry_attempts: int = 3,
         retry_backoff_seconds: float = 1.0,
+        event_callback: Callable[[str, Mapping[str, Any]], Any] | None = None,
     ):
         self.profile = profile
         self.retry_attempts = max(1, retry_attempts)
         self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self.event_callback = event_callback
         self._client = client or OpenAI(
             api_key=api_key,
             base_url=profile.base_url,
@@ -224,6 +234,179 @@ class OpenAITransport:
                 time.sleep(delay)
         assert last_error is not None
         raise last_error
+
+    def responses_step(
+        self,
+        *,
+        instructions: str,
+        base_input: list[dict[str, Any]],
+        replay_items: list[dict[str, Any]],
+        step_input: ModelStepInput,
+        tools: list[dict[str, Any]],
+        prompt_cache_key: str,
+        retry_callback: RetryCallback | None = None,
+    ) -> ProviderReply:
+        """Send one Responses step with provider-owned replay projection."""
+
+        last_error: ProviderError | None = None
+        for attempt in range(1, self.retry_attempts + 1):
+            try:
+                return self._responses_step_once(
+                    instructions=instructions,
+                    base_input=base_input,
+                    replay_items=replay_items,
+                    step_input=step_input,
+                    tools=tools,
+                    prompt_cache_key=prompt_cache_key,
+                )
+            except Exception as exc:
+                last_error = _as_provider_error(exc)
+                _log_provider_error(last_error, attempt, self.retry_attempts)
+            if last_error is None or not last_error.retryable or attempt == self.retry_attempts:
+                break
+            if retry_callback is not None:
+                retry_callback(attempt + 1, self.retry_attempts)
+            delay = self.retry_backoff_seconds * (2 ** (attempt - 1))
+            if delay > 0:
+                time.sleep(delay)
+        assert last_error is not None
+        raise last_error
+
+    def _responses_step_once(
+        self,
+        *,
+        instructions: str,
+        base_input: list[dict[str, Any]],
+        replay_items: list[dict[str, Any]],
+        step_input: ModelStepInput,
+        tools: list[dict[str, Any]],
+        prompt_cache_key: str,
+    ) -> ProviderReply:
+        if step_input.temporary_images and not self.profile.vision:
+            raise ProviderError("The active model profile does not support images.", retryable=False)
+        if self.profile.provider == "deepseek" and step_input.temporary_images:
+            raise ProviderError("DeepSeek does not support image inputs.", retryable=False)
+        input_items = [dict(item) for item in base_input]
+        input_items.extend(self._replay_items(replay_items))
+        for output in step_input.tool_outputs:
+            input_items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": output.call_id,
+                    "output": json.dumps(output.result, ensure_ascii=False, separators=(",", ":")),
+                }
+            )
+        if step_input.state_events:
+            input_items.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": json.dumps({"state_events": list(step_input.state_events)}, ensure_ascii=False, separators=(",", ":")),
+                        }
+                    ],
+                }
+            )
+        if step_input.temporary_images:
+            input_items.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": f"data:{image['media_type']};base64,{image['data_base64']}",
+                        }
+                        for image in step_input.temporary_images
+                    ],
+                }
+            )
+        kwargs: dict[str, Any] = {
+            "model": self.profile.model,
+            "instructions": instructions,
+            "input": input_items,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": item["name"],
+                    "description": item.get("description", ""),
+                    "parameters": item["parameters"],
+                    "strict": True,
+                }
+                for item in tools
+            ],
+        }
+        if self.profile.send_max_output_tokens:
+            kwargs["max_output_tokens"] = self._max_output_tokens(step_input.operation)
+        if self.profile.provider == "openai":
+            kwargs["store"] = False
+            kwargs["reasoning"] = {"effort": self.profile.effort_for("balanced" if step_input.operation == "finalization" else "fast"), "context": "all_turns"}
+            if self.profile.cache_mode == "openai_explicit":
+                kwargs["prompt_cache_key"] = prompt_cache_key
+        elif self.profile.provider == "deepseek":
+            kwargs["reasoning"] = {"effort": self.profile.effort_for("balanced" if step_input.operation == "finalization" else "fast")}
+            kwargs["parallel_tool_calls"] = True
+        else:
+            kwargs["reasoning"] = {"effort": self.profile.effort_for("balanced" if step_input.operation == "finalization" else "fast")}
+        self._record_event("agent.provider.request", {
+            "provider": self.profile.provider,
+            "model": self.profile.model,
+            "operation": step_input.operation,
+            "input_item_count": len(input_items),
+            "tool_output_count": len(step_input.tool_outputs),
+            "temporary_image_count": len(step_input.temporary_images),
+            "request_fields": sorted(kwargs),
+        })
+        response = self._client.responses.create(**kwargs)
+        self._record_event("agent.provider.response", {
+            "provider": self.profile.provider,
+            "model": self.profile.model,
+            "status": getattr(response, "status", "completed"),
+            "request_id": getattr(response, "id", None),
+            "usage": _usage(response),
+            "output_item_count": len(getattr(response, "output", None) or []),
+        })
+        return self._normalize_response(response, provider_step=True)
+
+    def _replay_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self.profile.responses_replay_mode == "provider_native":
+            return [dict(item) for item in items]
+        projected: list[dict[str, Any]] = []
+        for item in items:
+            item_type = item.get("type")
+            if item_type == "function_call":
+                projected.append(
+                    {
+                        key: item[key]
+                        for key in ("type", "id", "call_id", "name", "arguments")
+                        if key in item
+                    }
+                )
+            elif item_type == "function_call_output":
+                projected.append(
+                    {
+                        key: item[key]
+                        for key in ("type", "call_id", "output")
+                        if key in item
+                    }
+                )
+        return projected
+
+    def _record_event(self, event_type: str, payload: Mapping[str, Any]) -> None:
+        if self.event_callback is None:
+            return
+        try:
+            self.event_callback(event_type, dict(payload))
+        except Exception:
+            logger.warning("Unable to record provider observability event", exc_info=True)
+
+    def _max_output_tokens(self, operation: str) -> int:
+        return {
+            "research": self.profile.max_output_tokens,
+            "visual_finding": self.profile.visual_output_tokens,
+            "finalization": self.profile.finalization_output_tokens,
+            "protocol_repair": self.profile.protocol_repair_output_tokens,
+        }.get(operation, self.profile.max_output_tokens)
 
     def _complete_once(
         self,
@@ -290,14 +473,17 @@ class OpenAITransport:
             kwargs["tools"] = [{"type": "function", "function": {"name": item["name"], "description": item.get("description", ""), "parameters": item["parameters"]}} for item in tools]
         return self._client.chat.completions.create(**kwargs)
 
-    def _normalize_response(self, response: Any) -> ProviderReply:
+    def _normalize_response(self, response: Any, *, provider_step: bool = False) -> ProviderReply:
         raw_text = getattr(response, "output_text", None)
         text = raw_text if isinstance(raw_text, str) else ""
         output = getattr(response, "output", None)
         tool_calls: list[dict[str, Any]] = []
         text_parts: list[str] = []
+        output_items: list[dict[str, Any]] = []
         for item in output or []:
             data = _as_dict(item)
+            if data:
+                output_items.append(data)
             if data.get("type") == "function_call":
                 tool_calls.append(
                     {
@@ -316,9 +502,22 @@ class OpenAITransport:
             text = "\n".join(text_parts)
         if tool_calls and not isinstance(_json_value(text), dict):
             text = "{}"
-        if not isinstance(text, str) or not text.strip():
+        response_status = str(getattr(response, "status", "completed") or "completed")
+        status = response_status if response_status in {"completed", "incomplete", "failed"} else "completed"
+        incomplete_reason = None
+        if status == "incomplete":
+            details = getattr(response, "incomplete_details", None)
+            incomplete_reason = str(getattr(details, "reason", None) or details or "provider_incomplete")
+        request_id = getattr(response, "id", None)
+        if not isinstance(request_id, str):
+            request_id = None
+        if not isinstance(text, str):
+            text = ""
+        if not text.strip() and not tool_calls and status == "completed":
+            if provider_step:
+                raise ProviderError("The model provider returned no executable output.", retryable=False)
             raise ProviderError("The model provider returned no usable output.")
-        return ProviderReply(text=text, parsed=_json_value(text), tool_calls=tool_calls, usage=_usage(response))
+        return ProviderReply(text=text, parsed=_json_value(text), tool_calls=tool_calls, usage=_usage(response), status=status, request_id=request_id, output_items=output_items, incomplete_reason=incomplete_reason)
 
     def _normalize_chat(self, response: Any) -> ProviderReply:
         choices = getattr(response, "choices", None) or []
@@ -338,11 +537,11 @@ class OpenAITransport:
         return ProviderReply(text=text, parsed=_json_value(text), tool_calls=tool_calls, usage=_usage(response))
 
 
-def _usage(response: Any) -> dict[str, int]:
+def _usage(response: Any) -> dict[str, Any]:
     usage = getattr(response, "usage", None)
     if usage is None:
         return {}
-    values: dict[str, int] = {}
+    values: dict[str, Any] = {}
     for source, target in (
         ("input_tokens", "input_tokens"),
         ("prompt_tokens", "input_tokens"),
@@ -354,6 +553,25 @@ def _usage(response: Any) -> dict[str, int]:
             continue
         value = getattr(usage, source, None)
         if isinstance(value, int):
+            values[target] = value
+    input_details = getattr(usage, "input_tokens_details", None)
+    output_details = getattr(usage, "output_tokens_details", None)
+    for details, names in (
+        (input_details, (("cached_tokens", "cache_read_tokens"), ("cache_read_tokens", "cache_read_tokens"), ("cache_write_tokens", "cache_write_tokens"), ("cache_miss_tokens", "cache_miss_tokens"))),
+        (output_details, (("reasoning_tokens", "reasoning_tokens"),)),
+    ):
+        for source, target in names:
+            value = getattr(details, source, None) if details is not None else None
+            if isinstance(value, int) and target not in values:
+                values[target] = value
+    for source, target in (
+        ("reasoning_tokens", "reasoning_tokens"),
+        ("cache_read_tokens", "cache_read_tokens"),
+        ("cache_write_tokens", "cache_write_tokens"),
+        ("cache_miss_tokens", "cache_miss_tokens"),
+    ):
+        value = getattr(usage, source, None)
+        if isinstance(value, int) and target not in values:
             values[target] = value
     return values
 

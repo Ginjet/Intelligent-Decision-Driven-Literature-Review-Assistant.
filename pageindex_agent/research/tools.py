@@ -10,7 +10,7 @@ from typing import Any
 from ..domain import PublicFailure
 from ..ports import PageIndexResearchView
 from .contracts import Continuation, ToolEffect, ToolResult, as_tool_result
-from .state import HandleRecord, ObservationAdd, ResearchContext, ResearchContractError
+from .state import HandleRecord, ObservationAdd, ResearchChecklist, ResearchContext, ResearchContractError, ResearchItem, SearchResultSet
 
 
 _VISUAL_TOOL_NAMES = frozenset({"view_page", "view_asset"})
@@ -113,10 +113,12 @@ class ResearchTools:
         context: ResearchContext,
         *,
         vision: bool = False,
+        formal: bool = False,
     ) -> None:
         self.view = view
         self.context = context
         self.vision = vision
+        self.formal = formal
 
     def schemas(self) -> list[dict[str, Any]]:
         batch_limit = min(_MAX_BATCH_ITEMS, self.context.request.limits.max_batch_items)
@@ -127,6 +129,34 @@ class ResearchTools:
             "items": {"type": "string"},
             "maxItems": batch_limit,
         }
+        checklist_item = {
+            "type": "object",
+            "properties": {
+                "research_item_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                "question": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "priority": {"type": "string", "enum": ["required", "supporting"]},
+                "evidence_requirement": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "supersedes": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+            },
+            "required": [
+                "research_item_id",
+                "question",
+                "priority",
+                "evidence_requirement",
+                "supersedes",
+            ],
+            "additionalProperties": False,
+        }
+        visual_finding = {
+            "type": "object",
+            "properties": {
+                "finding_type": {"type": "string", "enum": ["transcription", "description", "inference"]},
+                "text": {"type": "string", "minLength": 1, "maxLength": 12000},
+                "location_hint": {"type": "string", "maxLength": 500},
+            },
+            "required": ["finding_type", "text", "location_hint"],
+            "additionalProperties": False,
+        }
         schemas = [
             {
                 "name": "search",
@@ -136,8 +166,23 @@ class ResearchTools:
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "query": {"type": "string", "minLength": 1},
+                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
                     },
-                    "required": ["objective", "query"],
+                    "required": ["objective", "query", "research_item_ids"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "continue_result",
+                "description": "Expand a previously exposed result using a one-shot continuation. The result remains navigation, never evidence.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
+                        "continuation_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                    },
+                    "required": ["objective", "continuation_id", "research_item_ids"],
                     "additionalProperties": False,
                 },
             },
@@ -195,10 +240,41 @@ class ResearchTools:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "manage_research_checklist",
+                "description": "Create or revise an answer coverage checklist. It contains questions only, never execution steps.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["create", "revise"]},
+                        "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
+                        "items": {"type": "array", "minItems": 2, "maxItems": 8, "items": checklist_item},
+                        "supersedes": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                    },
+                    "required": ["action", "objective", "items", "supersedes", "research_item_ids"],
+                    "additionalProperties": False,
+                },
+            },
         ]
         if self.vision:
             schemas.extend(
                 [
+                    {
+                        "name": "record_visual_findings",
+                        "description": "Turn a displayed visual source into structured, citable findings.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
+                                "source_observation_id": {"type": "string", "minLength": 1},
+                                "findings": {"type": "array", "minItems": 1, "maxItems": 32, "items": visual_finding},
+                                "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                            },
+                            "required": ["objective", "source_observation_id", "findings", "research_item_ids"],
+                            "additionalProperties": False,
+                        },
+                    },
                     {
                         "name": "view_page",
                         "description": "View visual evidence from page handles or one natural doc_id+physical_page.",
@@ -233,13 +309,16 @@ class ResearchTools:
                     },
                 ]
             )
+        if not self.formal:
+            schemas = [item for item in schemas if item["name"] not in {"continue_result", "manage_research_checklist", "record_visual_findings"}]
         return schemas
 
     def execute(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        if name in _VISUAL_TOOL_NAMES and not self.vision:
+        if name in _VISUAL_TOOL_NAMES | {"record_visual_findings"} and not self.vision:
             raw_objective = arguments.get("objective")
             objective = raw_objective.strip()[:_MAX_OBJECTIVE_LENGTH] if isinstance(raw_objective, str) and raw_objective.strip() else "visual research"
-            return _error_result(objective, "visual_capability_disabled", "Visual research tools are disabled for the active model profile.")
+            code = "visual_capability_disabled" if name in _VISUAL_TOOL_NAMES else "capability_not_available"
+            return _error_result(objective, code, "Visual research tools are disabled for the active model profile.")
         objective = self._objective(arguments)
         method = getattr(self, name, None)
         if method is None or not callable(method):
@@ -253,6 +332,7 @@ class ResearchTools:
             raw = dict(method(arguments))
         except ResearchContractError as exc:
             if exc.code == "stale_revision":
+                self.context.invalidate_revision_state()
                 raise
             return _error_result(objective, exc.code, exc.public_message, status=exc.status, retryable=exc.retryable)
         except Exception as exc:
@@ -261,7 +341,17 @@ class ResearchTools:
             retryable = bool(getattr(exc, "retryable", True))
             if code == "stale_revision":
                 raise ResearchContractError("stale_revision", str(message), status="error") from exc
-            if code not in {"pageindex_unavailable", "invalid_model_output", "internal_error"}:
+            if code not in {
+                "pageindex_unavailable",
+                "invalid_model_output",
+                "internal_error",
+                "invalid_continuation",
+                "continuation_consumed",
+                "duplicate_without_progress",
+                "invalid_evidence_reference",
+                "scope_violation",
+                "capability_not_available",
+            }:
                 code = "internal_error"
             return _error_result(objective, code, str(message), status="error", retryable=retryable)
 
@@ -271,14 +361,16 @@ class ResearchTools:
         after_handles = {item.handle_id for item in self.context.handles.items.values() if item.active}
         new_handles = len(after_handles - before_handles)
         new_observations = len(set(self.context.observations.items) - before_observations)
+        new_state_changes = 1 if raw.get("state_changed") is True else 0
         has_navigation = new_navigation > 0 or new_handles > 0
         has_evidence = new_observations > 0
-        effect_kind = "mixed" if has_navigation and has_evidence else "evidence" if has_evidence else "navigation" if has_navigation else "none"
+        effect_kind = "mixed" if has_navigation and has_evidence else "evidence" if has_evidence else "navigation" if has_navigation else "control" if new_state_changes else "none"
         effect = ToolEffect(
             kind=effect_kind,
             new_navigation=new_navigation,
             new_actionable_handles=new_handles,
             new_observations=new_observations,
+            new_state_changes=new_state_changes,
         )
         if raw.get("status") == "progress" and effect.kind == "none":
             raw["status"] = "no_match"
@@ -287,6 +379,9 @@ class ResearchTools:
             result = as_tool_result(raw).model_dump(mode="json")
         except ValueError as exc:
             raise ResearchContractError("internal_error", "The research tool returned an invalid state delta.", status="error", retryable=False) from exc
+        if not self.formal:
+            for key in ("call_id", "tool_name", "result_set_id", "state_changed", "state_events"):
+                result.pop(key, None)
         error = result.get("error")
         warnings = result.get("warnings")
         has_retryable_warning = isinstance(warnings, list) and any(isinstance(item, Mapping) and item.get("retryable") for item in warnings)
@@ -485,44 +580,144 @@ class ResearchTools:
         query = arguments.get("query")
         if not isinstance(query, str) or not query.strip():
             raise ResearchContractError("invalid_model_output", "search requires a non-empty query.", status="error")
+        existing = self.context.find_result_set(query)
+        if existing is not None:
+            return ToolResult(
+                objective=objective,
+                status="no_match",
+                result_set_id=existing.search_result_set_id,
+                warnings=[{"code": "duplicate_without_progress", "message": "This normalized query already has a local result set.", "retryable": False}],
+            ).model_dump(mode="json")
         payload = self.view.search(query.strip(), list(self.context.refs.scope_doc_ids))
         raw_hits = payload.get("node_hits", [])
         document_hits = payload.get("document_hits", [])
         if not isinstance(raw_hits, list) or not isinstance(document_hits, list):
             raise ResearchContractError("internal_error", "PageIndex returned invalid search navigation.", status="error")
-        self.context.handles.invalidate_kind({"candidate", "document"})
+        result_set, created = self.context.create_result_set(
+            source_call_id=str(arguments.get("call_id", "search")),
+            query=query.strip(),
+            objective=objective,
+            payload=payload,
+        )
+        return self._expose_result_page(result_set, objective=objective, start=0)
+
+    def _expose_result_page(self, result_set: SearchResultSet, *, objective: str, start: int) -> dict[str, Any]:
+        page_size = result_set.visible_page_size or min(_MAX_CANDIDATE_HANDLES, max(1, result_set.total_hits))
+        hits, next_position = result_set.hits_after(start, page_size)
         handles: list[HandleRecord] = []
         navigation: list[dict[str, Any]] = []
-        warnings = [dict(item) for item in payload.get("warnings", []) if isinstance(item, Mapping)] if isinstance(payload, Mapping) else []
-        for hit in document_hits[:_MAX_CANDIDATE_HANDLES]:
-            if not isinstance(hit, Mapping) or not isinstance(hit.get("doc_id"), str):
+        for hit in hits:
+            doc_id = hit.get("doc_id")
+            revision = hit.get("document_revision")
+            if not isinstance(doc_id, str) or not isinstance(revision, str):
                 continue
-            ref = self._ref({"doc_id": hit["doc_id"], "document_revision": hit.get("document_revision")}, doc_id=hit["doc_id"])
-            handle = self._new_handle("document", ref, objective, uses=1)
+            if isinstance(hit.get("node_id"), str):
+                ref = self.context.refs.accept({"doc_id": doc_id, "node_id": hit["node_id"], "document_revision": revision})
+                kind = "candidate"
+                nav_kind = "candidate"
+            else:
+                ref = self._ref({"doc_id": doc_id, "document_revision": revision}, doc_id=doc_id)
+                kind = "document"
+                nav_kind = "document_hit"
+            handle = self._new_handle(kind, ref, objective, uses=1)
             handles.append(handle)
-            navigation.append({"kind": "document_hit", "handle": handle.handle_id, "ref": _model_ref(ref), "match_level": str(hit.get("match_level", "document")), "rank": hit.get("rank")})
-        for hit in raw_hits[:_MAX_CANDIDATE_HANDLES]:
-            if not isinstance(hit, Mapping) or not isinstance(hit.get("doc_id"), str) or not isinstance(hit.get("node_id"), str):
-                continue
-            ref = self.context.refs.accept({"doc_id": hit["doc_id"], "node_id": hit["node_id"], "document_revision": hit.get("document_revision")})
-            handle = self._new_handle("candidate", ref, objective, uses=1)
-            handles.append(handle)
-            navigation.append({"kind": "candidate", "handle": handle.handle_id, "ref": _model_ref(ref), "match_level": str(hit.get("match_level", "node")), "rank": hit.get("rank")})
-        if handles:
-            navigation.append({
-                "kind": "search_summary",
-                "document_hit_count": len(document_hits),
-                "node_candidate_count": int(payload.get("candidate_pool_size", len(raw_hits)) or 0),
-                "visible_top_k": int(payload.get("visible_top_k", min(len(raw_hits), _MAX_CANDIDATE_HANDLES)) or 0),
-                "exposed_documents": len([item for item in handles if item.kind == "document"]),
-                "exposed_candidates": len([item for item in handles if item.kind == "candidate"]),
-            })
+            navigation.append({"kind": nav_kind, "handle": handle.handle_id, "ref": _model_ref(ref), "match_level": str(hit.get("match_level", "node" if kind == "candidate" else "document")), "rank": hit.get("rank")})
+        continuation = None
+        if next_position is not None and self.context.continuations is not None:
+            record = self.context.continuations.issue(
+                source_kind="search_result_set",
+                source_id=result_set.search_result_set_id,
+                next_position=next_position,
+                payload={"page_size": page_size},
+            )
+            continuation = Continuation(
+                kind="search_result_set",
+                remaining=result_set.total_hits - next_position,
+                handle=record.continuation_id,
+                continuation_id=record.continuation_id,
+            )
+        navigation.append({
+            "kind": "search_summary",
+            "search_result_set_id": result_set.search_result_set_id,
+            "document_hit_count": len(result_set.ordered_document_hits),
+            "node_candidate_count": len(result_set.ordered_node_hits),
+            "visible_top_k": result_set.visible_page_size,
+            "exposed_count": len(hits),
+        })
+        self.context.replay.append(
+            "SearchResultPageExposed",
+            search_result_set_id=result_set.search_result_set_id,
+            start=start,
+            count=len(hits),
+        )
         return ToolResult(
             objective=objective,
             status="progress" if handles else "no_match",
+            result_set_id=result_set.search_result_set_id,
             handles=[self._handle_view(item) for item in handles],
             navigation=navigation,
-            warnings=warnings[-3:],
+            continuation=continuation,
+            warnings=[dict(item) for item in result_set.warnings][-3:],
+        ).model_dump(mode="json")
+
+    def continue_result(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        objective = self._objective(arguments)
+        continuation_id = arguments.get("continuation_id")
+        if not isinstance(continuation_id, str) or not continuation_id.strip():
+            raise ResearchContractError("invalid_continuation", "continue_result requires a continuation_id.")
+        if self.context.continuations is None:
+            raise ResearchContractError("invalid_continuation", "This turn has no continuation registry.")
+        record = self.context.continuations.consume(
+            continuation_id.strip(),
+            turn_id=self.context.request.turn_id,
+            revision_fingerprint=self.context.scope_fingerprint,
+        )
+        if record.source_kind != "search_result_set":
+            return _error_result(objective, "invalid_continuation", "This continuation is not a search result continuation.")
+        result_set = self.context.result_sets.get(record.source_id)
+        if result_set is None:
+            raise ResearchContractError("invalid_continuation", "The source result set is unavailable.")
+        return self._expose_result_page(result_set, objective=objective, start=record.next_position)
+
+    def manage_research_checklist(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        objective = self._objective(arguments)
+        action = arguments.get("action")
+        if action not in {"create", "revise"}:
+            raise ResearchContractError("invalid_model_output", "Checklist action must be create or revise.", status="error")
+        raw_items = arguments.get("items")
+        if not isinstance(raw_items, list) or not 2 <= len(raw_items) <= 8:
+            raise ResearchContractError("invalid_model_output", "A checklist must contain two to eight items.", status="error")
+        try:
+            items = tuple(ResearchItem.model_validate(item) for item in raw_items)
+        except Exception as exc:
+            raise ResearchContractError("invalid_model_output", "Checklist items must contain questions and evidence requirements only.", status="error") from exc
+        if len({item.research_item_id for item in items}) != len(items):
+            raise ResearchContractError("invalid_model_output", "Checklist item IDs must be unique.", status="error")
+        current = self.context.control.checklist
+        if action == "create":
+            if current is not None:
+                raise ResearchContractError("duplicate_without_progress", "A research checklist already exists.")
+            checklist_id = "checklist_001"
+            version = 1
+        else:
+            if current is None:
+                raise ResearchContractError("invalid_model_output", "A checklist must be created before it can be revised.", status="error")
+            if self.context.checklist_trigger_count == 0:
+                raise ResearchContractError("duplicate_without_progress", "Checklist revision requires a new result, observation, scope change, or capability block.")
+            if tuple(items) == current.items:
+                raise ResearchContractError("duplicate_without_progress", "Checklist revision must change its structure.")
+            checklist_id = current.checklist_id
+            version = current.version + 1
+        checklist = ResearchChecklist(checklist_id=checklist_id, version=version, items=items)
+        self.context.control.set_checklist(checklist)
+        event_kind = "ChecklistCreated" if action == "create" else "ChecklistRevised"
+        event = self.context.replay.append(event_kind, checklist_id=checklist.checklist_id, version=checklist.version)
+        return ToolResult(
+            objective=objective,
+            status="progress",
+            state_changed=True,
+            state_events=[event],
+            navigation=[{"kind": "checklist", "checklist_id": checklist.checklist_id, "version": checklist.version}],
         ).model_dump(mode="json")
 
     def _guide_options(self, arguments: Mapping[str, Any]) -> tuple[str | None, int]:
@@ -701,31 +896,41 @@ class ResearchTools:
         value: Mapping[str, Any],
         objective: str,
         metadata: Mapping[str, Any] | None = None,
-    ) -> tuple[dict[str, Any] | None, bool]:
+    ) -> tuple[list[dict[str, Any]], bool]:
         ref = self.context.refs.accept(source_ref)
         text = value.get("text", "")
         if not isinstance(text, str) or not text.strip():
-            return None, False
-        limit = int(getattr(self.context.request.limits, "max_observation_chars", 12000))
-        visible = text[:limit]
-        meta = {"objective": objective, "truncated": len(visible) < len(text), "coverage": {"visible_chars": len(visible), "total_chars": len(text)}, **dict(metadata or {})}
-        added: ObservationAdd = self.context.observations.add(
-            source_kind=source_kind,
-            source_ref=ref,
-            text=visible,
-            document_name=self.context.document_name(str(ref["doc_id"])),
-            metadata=meta,
-        )
-        if not added.created:
-            return None, False
-        observation = added.observation
-        return {
-            "observation_id": observation.observation_id,
-            "source_kind": observation.source_kind,
-            "text": observation.text,
-            "source_ref": _model_ref(observation.source_ref),
-            "metadata": observation.metadata,
-        }, True
+            return [], False
+        # The backend result is already bounded by the exact evidence ref.
+        # Never truncate here because the citation would then claim more than
+        # the model actually received.  Chunking belongs to the continuation
+        # contract, not to a silent projection.
+        limit = int(getattr(self.context.request.limits, "max_observation_chars", 12_000))
+        chunks = [text[index : index + limit] for index in range(0, len(text), limit)]
+        observations: list[dict[str, Any]] = []
+        created = False
+        for part_index, visible in enumerate(chunks, start=1):
+            part_ref = {**dict(ref), "part_index": part_index, "part_count": len(chunks)}
+            meta = {"objective": objective, "truncated": False, "part_index": part_index, "part_count": len(chunks), "coverage": {"visible_chars": len(visible), "total_chars": len(text)}, **dict(metadata or {})}
+            added: ObservationAdd = self.context.observations.add(
+                source_kind=source_kind,
+                source_ref=part_ref,
+                text=visible,
+                document_name=self.context.document_name(str(ref["doc_id"])),
+                metadata=meta,
+            )
+            if not added.created:
+                continue
+            created = True
+            observation = added.observation
+            observations.append({
+                "observation_id": observation.observation_id,
+                "source_kind": observation.source_kind,
+                "text": observation.text,
+                "source_ref": _model_ref(observation.source_ref),
+                "metadata": observation.metadata,
+            })
+        return observations, created
 
     def _read_line_refs(self, refs: Sequence[Mapping[str, Any]], objective: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[_BatchOutcome]]:
         outcomes = self._batch_items(self.view.evidence_lines(refs), len(refs))
@@ -735,9 +940,8 @@ class ResearchTools:
                 continue
             ref = outcome.value.get("line_range_ref", requested)
             if isinstance(ref, Mapping):
-                item, _created = self._add_text_observation(source_kind="markdown_lines", source_ref=ref, value=outcome.value, objective=objective, metadata={"coverage": {"start_line": ref.get("start_line"), "end_line": ref.get("end_line")}})
-                if item:
-                    observations.append(item)
+                items, _created = self._add_text_observation(source_kind="markdown_lines", source_ref=ref, value=outcome.value, objective=objective, metadata={"coverage": {"start_line": ref.get("start_line"), "end_line": ref.get("end_line")}})
+                observations.extend(items)
         return observations, self._warnings(outcomes), outcomes
 
     def _read_page_refs(self, refs: Sequence[Mapping[str, Any]], objective: str, *, continuation: Sequence[Mapping[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[HandleRecord], Continuation | None, list[_BatchOutcome]]:
@@ -751,9 +955,8 @@ class ResearchTools:
             ref = value.get("page_ref", requested)
             if not isinstance(ref, Mapping):
                 continue
-            item, _created = self._add_text_observation(source_kind="pdf_page", source_ref=ref, value=value, objective=objective, metadata={"coverage": {"physical_page": ref.get("physical_page")}})
-            if item:
-                observations.append(item)
+            items, _created = self._add_text_observation(source_kind="pdf_page", source_ref=ref, value=value, objective=objective, metadata={"coverage": {"physical_page": ref.get("physical_page")}})
+            observations.extend(items)
             handles.append(self._new_handle("page", ref, objective))
             assets = value.get("asset_refs", value.get("extracted_asset_refs", []))
             if isinstance(assets, list):
@@ -909,6 +1112,7 @@ class ResearchTools:
                 attachment_ref = f"att_{observation.observation_id}"
                 self.context.attachments.add(attachment_ref=attachment_ref, source_ref=ref, media_type=media_type, data_base64=raw, observation_id=observation.observation_id)
                 observation.attachment_refs[:] = [attachment_ref]
+                self.context.pending_visual_sources.add(observation.observation_id)
                 observations.append({"observation_id": observation.observation_id, "source_kind": observation.source_kind, "text": observation.text, "source_ref": _model_ref(observation.source_ref), "attachment_refs": [attachment_ref], "metadata": observation.metadata})
         if records:
             for record, outcome in zip(records, outcomes, strict=True):
@@ -956,10 +1160,62 @@ class ResearchTools:
                 attachment_ref = f"att_{observation.observation_id}"
                 self.context.attachments.add(attachment_ref=attachment_ref, source_ref=ref, media_type=media_type, data_base64=raw, observation_id=observation.observation_id)
                 observation.attachment_refs[:] = [attachment_ref]
+                self.context.pending_visual_sources.add(observation.observation_id)
                 observations.append({"observation_id": observation.observation_id, "source_kind": observation.source_kind, "text": observation.text, "source_ref": _model_ref(observation.source_ref), "attachment_refs": [attachment_ref], "metadata": observation.metadata})
         for record, outcome in zip(records, outcomes, strict=True):
             self._commit(record, "view_asset", outcome)
         return ToolResult(objective=objective, status="progress" if observations else "no_match", observations=observations, warnings=self._warnings(outcomes)[-3:]).model_dump(mode="json")
+
+    def record_visual_findings(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        objective = self._objective(arguments)
+        source_id = arguments.get("source_observation_id")
+        findings = arguments.get("findings")
+        if not isinstance(source_id, str) or source_id not in self.context.shown_visual_sources:
+            raise ResearchContractError(
+                "invalid_evidence_reference",
+                "Visual findings require an image source shown to this model in this turn.",
+            )
+        source = self.context.observations.items.get(source_id)
+        if source is None or source.source_kind not in {"rendered_page", "asset"}:
+            raise ResearchContractError("invalid_evidence_reference", "The visual source is unavailable.")
+        if not isinstance(findings, list) or not findings:
+            raise ResearchContractError("invalid_model_output", "record_visual_findings requires findings.", status="error")
+        observations: list[dict[str, Any]] = []
+        for finding in findings:
+            if not isinstance(finding, Mapping):
+                raise ResearchContractError("invalid_model_output", "Visual findings must be objects.", status="error")
+            finding_type = finding.get("finding_type")
+            text = finding.get("text")
+            if finding_type not in {"transcription", "description", "inference"} or not isinstance(text, str) or not text.strip():
+                raise ResearchContractError("invalid_model_output", "Visual findings have an invalid type or text.", status="error")
+            ref = {**source.source_ref, "parent_observation_id": source_id, "finding_type": finding_type}
+            added = self.context.observations.add(
+                source_kind="visual_finding",
+                source_ref=ref,
+                text=text.strip(),
+                document_name=source.document_name,
+                metadata={
+                    "objective": objective,
+                    "parent_observation_id": source_id,
+                    "finding_type": finding_type,
+                    "location_hint": str(finding.get("location_hint", ""))[:500],
+                },
+            )
+            if added.created:
+                observation = added.observation
+                observations.append({
+                    "observation_id": observation.observation_id,
+                    "source_kind": observation.source_kind,
+                    "text": observation.text,
+                    "source_ref": _model_ref(source.source_ref),
+                    "parent_observation_id": source_id,
+                    "metadata": observation.metadata,
+                })
+        return ToolResult(
+            objective=objective,
+            status="progress" if observations else "no_match",
+            observations=observations,
+        ).model_dump(mode="json")
 
 
 __all__ = ["ResearchTools"]
