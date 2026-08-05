@@ -50,6 +50,9 @@ class AgentApplicationService:
     def delete_conversation(self, conversation_id: str) -> None:
         self.repository.delete_conversation(conversation_id)
 
+    def delete_conversations(self, conversation_ids: Sequence[str]) -> int:
+        return self.repository.delete_conversations(conversation_ids)
+
     def get_scope(self, conversation_id: str) -> list[str]:
         return self.get_conversation(conversation_id).scope_doc_ids
 

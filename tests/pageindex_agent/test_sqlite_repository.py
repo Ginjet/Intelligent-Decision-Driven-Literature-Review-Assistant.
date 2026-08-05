@@ -28,6 +28,29 @@ def test_repository_supports_streamlit_rerun_threads(tmp_path):
         repository.close()
 
 
+def test_repository_deletes_conversations_and_cascades_turn_data(tmp_path):
+    repository = SQLiteConversationRepository(tmp_path / "agent.db")
+    try:
+        first = repository.create_conversation("First")
+        second = repository.create_conversation("Second")
+        third = repository.create_conversation("Third")
+        first_turn = repository.begin_turn(first.conversation_id, "Question 1", [])
+        second_turn = repository.begin_turn(second.conversation_id, "Question 2", [])
+
+        deleted = repository.delete_conversations(
+            [first.conversation_id, first.conversation_id, "missing"]
+        )
+
+        assert deleted == 1
+        assert {
+            item.conversation_id for item in repository.list_conversations()
+        } == {third.conversation_id, second.conversation_id}
+        assert repository.get_turn(first_turn.turn_id) is None
+        assert repository.get_turn(second_turn.turn_id) is not None
+    finally:
+        repository.close()
+
+
 def test_repository_persists_progress_events(tmp_path):
     repository = SQLiteConversationRepository(tmp_path / "agent.db")
     try:

@@ -624,6 +624,7 @@ def _selected_conversation(application: AgentApplicationService) -> str | None:
     if not conversations:
         return None
     ids = [item.conversation_id for item in conversations]
+    display_labels = _conversation_display_labels(conversations)
     selected = st.session_state.get(_ACTIVE_CONVERSATION_KEY, ids[0])
     if selected not in ids:
         selected = ids[0]
@@ -633,9 +634,7 @@ def _selected_conversation(application: AgentApplicationService) -> str | None:
         ids,
         index=ids.index(selected),
         key=selector_key,
-        format_func=lambda value: next(
-            item.title for item in conversations if item.conversation_id == value
-        ),
+        format_func=display_labels.__getitem__,
     )
     selected = widget_selected
     st.session_state[_ACTIVE_CONVERSATION_KEY] = selected
@@ -651,6 +650,88 @@ def _rename_conversation(
     if isinstance(title, str) and title.strip():
         application.rename_conversation(conversation_id, title)
         st.session_state[_ACTIVE_CONVERSATION_KEY] = conversation_id
+
+
+def _conversation_display_labels(conversations: Sequence[object]) -> dict[str, str]:
+    titles = {
+        item.conversation_id: item.title
+        for item in conversations
+        if hasattr(item, "conversation_id") and hasattr(item, "title")
+    }
+    counts: dict[str, int] = {}
+    for title in titles.values():
+        counts[title] = counts.get(title, 0) + 1
+    return {
+        conversation_id: (
+            title
+            if counts[title] == 1
+            else f"{title} ({conversation_id})"
+        )
+        for conversation_id, title in titles.items()
+    }
+
+
+def _render_batch_delete(application: AgentApplicationService) -> None:
+    conversations = application.list_conversations()
+    if not conversations:
+        return
+    conversation_ids = [item.conversation_id for item in conversations]
+    display_labels = _conversation_display_labels(conversations)
+    with st.expander(f"批量删除会话（{len(conversation_ids)}）", expanded=False):
+        with st.form(
+            key="conversation-batch-delete-form",
+            clear_on_submit=False,
+        ):
+            select_all = st.checkbox(
+                f"选择全部会话（{len(conversation_ids)}）",
+                key="conversation-batch-delete-select-all",
+            )
+            selected_ids = (
+                list(conversation_ids)
+                if select_all
+                else st.multiselect(
+                    "选择要删除的会话",
+                    conversation_ids,
+                    format_func=display_labels.__getitem__,
+                    key="conversation-batch-delete-selection",
+                )
+            )
+            confirm = st.checkbox(
+                "确认删除选中的会话",
+                key="conversation-batch-delete-confirm",
+            )
+            delete_requested = st.form_submit_button(
+                "删除选中的会话",
+                use_container_width=True,
+            )
+        if not delete_requested:
+            return
+        if not selected_ids:
+            st.warning("请先选择要删除的会话。")
+            return
+        if not confirm:
+            st.warning("请先勾选确认删除选中的会话。")
+            return
+        application.delete_conversations(selected_ids)
+        if st.session_state.get(_ACTIVE_CONVERSATION_KEY) in selected_ids:
+            st.session_state.pop(_ACTIVE_CONVERSATION_KEY, None)
+        for conversation_id in selected_ids:
+            st.session_state.pop(
+                f"pageindex-conversation-selector-{conversation_id}",
+                None,
+            )
+            st.session_state.pop(
+                f"pageindex-conversation-title-input-{conversation_id}",
+                None,
+            )
+            st.session_state.pop(
+                f"confirm-conversation-delete-{conversation_id}",
+                None,
+            )
+        st.session_state.pop("conversation-batch-delete-select-all", None)
+        st.session_state.pop("conversation-batch-delete-selection", None)
+        st.session_state.pop("conversation-batch-delete-confirm", None)
+        st.rerun()
 
 
 def _render_sidebar(
@@ -672,6 +753,7 @@ def _render_sidebar(
             st.rerun()
         selected = _selected_conversation(application)
         if selected:
+            _render_batch_delete(application)
             documents = _render_documents(application, selected)
             with st.expander("会话设置", expanded=False):
                 current_title = application.get_conversation(selected).title
@@ -692,19 +774,25 @@ def _render_sidebar(
                         on_click=_rename_conversation,
                         args=(application, selected, title_key),
                     )
-                confirm = st.checkbox(
-                    "确认删除此会话",
-                    key=f"confirm-conversation-delete-{selected}",
-                )
-                if st.button(
-                    "删除会话",
-                    disabled=not confirm,
-                    use_container_width=True,
-                    key=f"delete-conversation-{selected}",
+                with st.form(
+                    key=f"conversation-delete-form-{selected}",
+                    clear_on_submit=False,
                 ):
-                    application.delete_conversation(selected)
-                    st.session_state.pop(_ACTIVE_CONVERSATION_KEY, None)
-                    st.rerun()
+                    confirm = st.checkbox(
+                        "确认删除此会话",
+                        key=f"confirm-conversation-delete-{selected}",
+                    )
+                    delete_requested = st.form_submit_button(
+                        "删除会话",
+                        use_container_width=True,
+                    )
+                if delete_requested:
+                    if not confirm:
+                        st.warning("请先勾选确认删除此会话。")
+                    else:
+                        application.delete_conversation(selected)
+                        st.session_state.pop(_ACTIVE_CONVERSATION_KEY, None)
+                        st.rerun()
         else:
             st.info("先新建一个会话，再选择研究文档。")
             documents = []

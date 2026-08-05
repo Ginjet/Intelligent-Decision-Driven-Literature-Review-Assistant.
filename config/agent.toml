@@ -31,7 +31,7 @@ finalization_margin_tokens = 32768
 [profiles.gpt-responses]
 provider = "openai"
 model = "gpt-5.6-luna"
-base_url = "http://gpt1.yumeapi.cn"
+base_url = "http://gpt1.yumeapi.cn/v1"
 wire_api = "responses"
 credential_env = "OPENAI_API_KEY"
 structured_output = true

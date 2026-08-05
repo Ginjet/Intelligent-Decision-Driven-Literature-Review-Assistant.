@@ -88,6 +88,113 @@ def test_streamlit_sidebar_renames_conversation_with_fresh_snapshots():
     assert app.session_state.probe_rename_calls == [("conv_1", "前端改名回归")]
 
 
+def test_streamlit_sidebar_deletes_conversation_after_form_confirmation():
+    def app_fn():
+        import streamlit as st
+
+        import pageindex_agent.streamlit_app as streamlit_app
+
+        class FakeApplication:
+            def list_conversations(self):
+                if st.session_state.get("probe_deleted"):
+                    return []
+                return [
+                    type(
+                        "ConversationSnapshot",
+                        (),
+                        {
+                            "conversation_id": "conv_1",
+                            "title": "待删除会话",
+                        },
+                    )()
+                ]
+
+            def get_conversation(self, conversation_id):
+                assert conversation_id == "conv_1"
+                return type(
+                    "ConversationSnapshot",
+                    (),
+                    {
+                        "conversation_id": "conv_1",
+                        "title": "待删除会话",
+                    },
+                )()
+
+            def list_documents(self):
+                return []
+
+            def get_scope(self, conversation_id):
+                assert conversation_id == "conv_1"
+                return []
+
+            def set_scope(self, conversation_id, document_ids):
+                assert conversation_id == "conv_1"
+                return self.get_conversation(conversation_id)
+
+            def delete_conversation(self, conversation_id):
+                assert conversation_id == "conv_1"
+                st.session_state.probe_deleted = True
+
+        streamlit_app._render_sidebar(FakeApplication())
+
+    app = AppTest.from_function(app_fn).run()
+    delete_button = next(button for button in app.button if button.label == "删除会话")
+    assert not delete_button.disabled
+
+    next(
+        checkbox
+        for checkbox in app.checkbox
+        if checkbox.label == "确认删除此会话"
+    ).check().run()
+    delete_button = next(button for button in app.button if button.label == "删除会话")
+    delete_button.click().run()
+
+    assert not app.exception
+    assert app.session_state.probe_deleted is True
+    assert app.info[0].value == "先新建一个会话，再选择研究文档。"
+
+
+def test_streamlit_sidebar_batch_deletes_all_conversations():
+    def app_fn():
+        import streamlit as st
+
+        import pageindex_agent.streamlit_app as streamlit_app
+
+        class FakeApplication:
+            def list_conversations(self):
+                return [
+                    type(
+                        "ConversationSnapshot",
+                        (),
+                        {
+                            "conversation_id": "conv_1",
+                            "title": "会话",
+                        },
+                    )(),
+                    type(
+                        "ConversationSnapshot",
+                        (),
+                        {
+                            "conversation_id": "conv_2",
+                            "title": "会话",
+                        },
+                    )(),
+                ]
+
+            def delete_conversations(self, conversation_ids):
+                st.session_state.probe_batch_deleted = list(conversation_ids)
+
+        streamlit_app._render_batch_delete(FakeApplication())
+
+    app = AppTest.from_function(app_fn).run()
+    next(checkbox for checkbox in app.checkbox if checkbox.label.startswith("选择全部会话")).check().run()
+    next(checkbox for checkbox in app.checkbox if checkbox.label == "确认删除选中的会话").check().run()
+    next(button for button in app.button if button.label == "删除选中的会话").click().run()
+
+    assert not app.exception
+    assert app.session_state.probe_batch_deleted == ["conv_1", "conv_2"]
+
+
 def test_live_turn_renders_assistant_status_and_final_answer(monkeypatch):
     import pageindex_agent.streamlit_app as streamlit_app
     from pageindex_agent.domain import TurnResult

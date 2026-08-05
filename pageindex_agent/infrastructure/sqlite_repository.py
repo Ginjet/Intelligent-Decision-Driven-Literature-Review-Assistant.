@@ -159,6 +159,19 @@ class SQLiteConversationRepository:
             self._connection.execute("DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,))
 
     @_database_locked
+    def delete_conversations(self, conversation_ids: Sequence[str]) -> int:
+        unique_ids = list(dict.fromkeys(item.strip() for item in conversation_ids if item.strip()))
+        if not unique_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in unique_ids)
+        with self._connection:
+            result = self._connection.execute(
+                f"DELETE FROM conversations WHERE conversation_id IN ({placeholders})",
+                unique_ids,
+            )
+        return result.rowcount
+
+    @_database_locked
     def set_scope(self, conversation_id: str, doc_ids: Sequence[str]) -> Conversation:
         unique_ids = list(dict.fromkeys(doc_id.strip() for doc_id in doc_ids if doc_id.strip()))
         with self._connection:
