@@ -1,0 +1,641 @@
+"""FastAPI gateway for the local research workspace."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import json
+import os
+from pathlib import Path
+from threading import Event, RLock, Thread
+from typing import Any, AsyncIterator
+
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+
+from ..application import AgentApplicationService, PauseRequested
+from ..config import AgentConfig, load_agent_config
+from ..domain import TurnResult
+from .commands import run_idempotent
+from .dto import (
+    BatchDocumentDeleteRequest,
+    CommandRequest,
+    RenameRequest,
+    ScopeRequest,
+    SubmitRequest,
+    citation_payload,
+    conversation_payload,
+    document_payload,
+    envelope,
+    failure_envelope,
+    turn_payload,
+)
+from .evidence import EvidenceGatewayError, preview as evidence_preview
+from .events import EventStore
+
+
+class GatewayError(RuntimeError):
+    def __init__(self, code: str, message: str, *, status_code: int = 400, details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.details = details or {}
+
+
+def _frontend_root(value: str | Path | None) -> Path:
+    if value is not None:
+        return Path(value)
+    configured = os.environ.get("PAGEINDEX_AGENT_FRONTEND_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parent.parent / "ui" / "history_component_frontend" / "dist"
+
+
+def _attempt_id(turn_id: str) -> str:
+    return f"attempt_{turn_id}_001"
+
+
+def _repository(application: AgentApplicationService) -> Any:
+    return application.repository
+
+
+def _active_turn(application: AgentApplicationService) -> tuple[str, str] | None:
+    for conversation in application.list_conversations():
+        turns = _repository(application).list_turns(conversation.conversation_id)
+        for turn in turns:
+            if turn.status in {"running", "paused"}:
+                return turn.turn_id, conversation.conversation_id
+    return None
+
+
+def _turn_messages(application: AgentApplicationService, conversation_id: str, turn_id: str) -> list[Any]:
+    _turns, messages = application.history(conversation_id)
+    return [message for message in messages if message.turn_id == turn_id]
+
+
+def _safe_exception(error: Exception) -> GatewayError:
+    if isinstance(error, GatewayError):
+        return error
+    if isinstance(error, EvidenceGatewayError):
+        return GatewayError(error.code, str(error), status_code=error.status_code)
+    if isinstance(error, ValidationError):
+        return GatewayError("invalid_request", "Request validation failed.", status_code=422)
+    if isinstance(error, KeyError):
+        return GatewayError("not_found", "The requested workspace object was not found.", status_code=404)
+    if isinstance(error, ValueError):
+        return GatewayError("invalid_request", str(error), status_code=422)
+    return GatewayError("internal_error", "The workspace could not complete the request.", status_code=500)
+
+
+def _require_application(request: Request) -> AgentApplicationService:
+    application = getattr(request.app.state, "application", None)
+    if application is None:
+        error = getattr(request.app.state, "bootstrap_error", None)
+        raise GatewayError(
+            "agent_unavailable",
+            "The Agent gateway is not configured.",
+            status_code=503,
+            details={"reason": str(error)[:200] if error else "application_unavailable"},
+        )
+    return application
+
+
+def _write_sse(event: dict[str, Any]) -> str:
+    if "comment" in event:
+        return ": keep-alive\n\n"
+    return f"id: {event['id']}\nevent: {event['event']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+def _health(application: AgentApplicationService | None, config: AgentConfig | None, frontend: Path, bootstrap_error: Exception | None) -> dict[str, Any]:
+    agent_status = "ready" if application is not None else "failed"
+    db_status = "ready" if application is not None else "unavailable"
+    pageindex_status = "unavailable"
+    if application is not None:
+        try:
+            application.management.list_document_refs()
+            pageindex_status = "ready"
+        except Exception:
+            pageindex_status = "unavailable"
+    profile_status = "ready" if config is not None and application is not None else "failed"
+    frontend_status = "ready" if frontend.is_dir() and (frontend / "index.html").is_file() else "missing"
+    components = {
+        "agent": {"status": agent_status},
+        "agentDb": {"status": db_status, "pathConfigured": bool(config)},
+        "pageindex": {"status": pageindex_status},
+        "frontendBuild": {"status": frontend_status, "path": str(frontend) if frontend_status == "ready" else None},
+        "modelProfile": {"status": profile_status, "name": config.active_profile if config else None},
+    }
+    status = "ok" if all(item["status"] == "ready" for item in components.values()) else "degraded"
+    return {"status": status, "components": components, "error": str(bootstrap_error)[:200] if bootstrap_error else None}
+
+
+def _start_turn(request: Request, conversation_id: str, question: str, *, command_id: str, retry_of_turn_id: str | None = None, hide_turn_id: str | None = None) -> dict[str, Any]:
+    application = _require_application(request)
+    active = _active_turn(application)
+    if active is not None:
+        raise GatewayError("active_turn_conflict", "Only one research turn can run at a time.", status_code=409)
+    conversation = application.get_conversation(conversation_id)
+    question = question.strip()
+    if not question:
+        raise GatewayError("invalid_request", "Question cannot be empty.", status_code=422)
+    if not conversation.scope_doc_ids:
+        raise GatewayError("scope_required", "Select at least one document before asking a question.", status_code=409)
+    turn = _repository(application).begin_turn(
+        conversation_id,
+        question,
+        conversation.scope_doc_ids,
+        retry_of_turn_id,
+    )
+    if hide_turn_id:
+        mark_hidden = getattr(_repository(application), "mark_turn_rewritten", None)
+        if callable(mark_hidden):
+            mark_hidden(hide_turn_id, turn.turn_id)
+    attempt_id = _attempt_id(turn.turn_id)
+    create_attempt = getattr(_repository(application), "create_attempt", None)
+    if callable(create_attempt):
+        profile = getattr(request.app.state.config, "profile", None)
+        profile_snapshot = profile().model_dump(mode="json") if callable(profile) else {}
+        create_attempt(attempt_id, turn.turn_id, profile_snapshot=profile_snapshot)
+    request.app.state.events.append(
+        attempt_id,
+        turn.turn_id,
+        "state",
+        {"status": "running", "scopeDocIds": turn.scope_doc_ids, "commandId": command_id},
+    )
+    request.app.state.events.append(attempt_id, turn.turn_id, "phase", {"label": "研究已开始", "message": "正在冻结文档范围和 revision。"})
+    pause_event = Event()
+    with request.app.state.execution_lock:
+        request.app.state.executions[turn.turn_id] = pause_event
+
+    def progress(event: Any) -> None:
+        request.app.state.events.append(
+            attempt_id,
+            turn.turn_id,
+            event.kind,
+            {
+                "message": event.message,
+                "toolName": event.tool_name,
+                "effect": dict(event.effect or {}),
+                "observationCount": event.observation_count,
+                "budget": dict(event.budget or {}),
+                "errorCode": event.error_code,
+            },
+        )
+
+    def execute() -> None:
+        try:
+            result = application.execute_turn(
+                turn.turn_id,
+                progress,
+                should_pause=pause_event.is_set,
+            )
+            if isinstance(result, TurnResult):
+                set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
+                if callable(set_attempt_status):
+                    set_attempt_status(attempt_id, "completed")
+                request.app.state.events.append(
+                    attempt_id,
+                    turn.turn_id,
+                    "answer",
+                    {
+                        "outcome": result.outcome,
+                        "researchStatus": result.research_status,
+                        "content": result.assistant_content,
+                        "citations": [citation_payload(item) for item in result.citations],
+                        "limitations": result.limitations,
+                    },
+                )
+                request.app.state.events.append(attempt_id, turn.turn_id, "complete", {"status": "completed", "outcome": result.outcome})
+            else:
+                set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
+                if callable(set_attempt_status):
+                    set_attempt_status(attempt_id, "error", error_code=result.failure_code, error_message=result.public_message)
+                request.app.state.events.append(
+                    attempt_id,
+                    turn.turn_id,
+                    "error",
+                    {"code": result.failure_code, "message": result.public_message, "retryable": result.retryable},
+                )
+        except PauseRequested:
+            set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
+            if callable(set_attempt_status):
+                set_attempt_status(attempt_id, "paused")
+            request.app.state.events.append(attempt_id, turn.turn_id, "paused", {"status": "paused", "message": "研究已暂停，可以在同一轮继续。"})
+        except Exception:
+            set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
+            if callable(set_attempt_status):
+                set_attempt_status(attempt_id, "error", error_code="internal_error", error_message="研究执行失败。")
+            request.app.state.events.append(attempt_id, turn.turn_id, "error", {"code": "internal_error", "message": "研究执行失败。"})
+        finally:
+            with request.app.state.execution_lock:
+                request.app.state.executions.pop(turn.turn_id, None)
+                request.app.state.execution_threads.pop(turn.turn_id, None)
+
+    thread = Thread(target=execute, name=f"agent-turn-{turn.turn_id}", daemon=True)
+    with request.app.state.execution_lock:
+        request.app.state.execution_threads[turn.turn_id] = thread
+    thread.start()
+    return envelope(
+        conversation_id=conversation_id,
+        turn_id=turn.turn_id,
+        attempt_id=attempt_id,
+        status="running",
+        data={"turnId": turn.turn_id, "attemptId": attempt_id, "scopeDocIds": turn.scope_doc_ids},
+    )
+
+
+def create_app(
+    application: AgentApplicationService | None = None,
+    *,
+    config: AgentConfig | None = None,
+    frontend_dir: str | Path | None = None,
+) -> FastAPI:
+    """Create a standalone local gateway, optionally with injected services for tests."""
+
+    active_config = config
+    bootstrap_error: Exception | None = None
+    active_application = application
+    if active_application is None:
+        try:
+            active_config = active_config or load_agent_config()
+            from ..bootstrap import build_application
+
+            active_application = build_application(active_config)
+        except Exception as exc:
+            bootstrap_error = exc
+
+    frontend = _frontend_root(frontend_dir)
+    event_path = (
+        active_config.storage.sqlite_path
+        if active_config is not None
+        else getattr(getattr(active_application, "repository", None), "path", Path(".local/runtime/agent/agent.db"))
+    )
+    event_store = EventStore(event_path)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        yield
+        with app.state.execution_lock:
+            execution_threads = list(app.state.execution_threads.values())
+        for thread in execution_threads:
+            thread.join(timeout=5)
+        event_store.close()
+        if getattr(app.state, "owns_application", False) and active_application is not None:
+            active_application.close()
+
+    app = FastAPI(title="PageIndex Agent Workspace", version="0.1.0", lifespan=lifespan)
+    app.state.application = active_application
+    app.state.owns_application = application is None and active_application is not None
+    app.state.bootstrap_error = bootstrap_error
+    app.state.config = active_config
+    app.state.frontend_dir = frontend
+    app.state.events = event_store
+    app.state.execution_lock = RLock()
+    app.state.executions: dict[str, Event] = {}
+    app.state.execution_threads: dict[str, Thread] = {}
+
+    @app.exception_handler(GatewayError)
+    async def gateway_error_handler(_request: Request, exc: GatewayError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=failure_envelope(exc.code, exc.message, details=exc.details),
+        )
+
+    @app.exception_handler(Exception)
+    async def gateway_unexpected_handler(_request: Request, exc: Exception) -> JSONResponse:
+        error = _safe_exception(exc)
+        return JSONResponse(status_code=error.status_code, content=failure_envelope(error.code, error.message, details=error.details))
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return _health(active_application, active_config, frontend, bootstrap_error)
+
+    @app.get("/api/v1/bootstrap")
+    def bootstrap(request: Request, conversation_id: str | None = Query(default=None, alias="conversationId")) -> dict[str, Any]:
+        service = _require_application(request)
+        conversations = []
+        for value in service.list_conversations():
+            turns = _repository(service).list_turns(value.conversation_id)
+            active_status = next((item.status for item in turns if item.status in {"running", "paused"}), "idle")
+            conversations.append(conversation_payload(value, turn_count=len(turns), active_status=active_status))
+        documents = [document_payload(item) for item in service.list_documents()]
+        current = service.get_conversation(conversation_id) if conversation_id else (service.list_conversations()[0] if service.list_conversations() else None)
+        scope_ids = current.scope_doc_ids if current else []
+        scope_documents = [item for item in documents if item["docId"] in scope_ids]
+        return envelope(
+            status="ready",
+            data={
+                "conversations": conversations,
+                "documents": documents,
+                "scope": {"conversationId": current.conversation_id if current else None, "docIds": scope_ids, "documents": scope_documents, "empty": not scope_ids},
+                "currentConversationId": current.conversation_id if current else None,
+                "capabilities": {"sse": True, "pause": True, "evidence": True, "trace": True},
+            },
+        )
+
+    @app.get("/api/v1/conversations")
+    def list_conversations(request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        values = []
+        for conversation in service.list_conversations():
+            turns = _repository(service).list_turns(conversation.conversation_id)
+            active = next((turn.status for turn in turns if turn.status in {"running", "paused"}), "idle")
+            values.append(conversation_payload(conversation, turn_count=len(turns), active_status=active))
+        return envelope(data={"items": values})
+
+    @app.post("/api/v1/conversations", status_code=201)
+    async def create_conversation(request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        body = await request.json()
+        title = str(body.get("title", "New research")) if isinstance(body, dict) else "New research"
+        conversation = service.create_conversation(title)
+        return envelope(conversation_id=conversation.conversation_id, status="created", data=conversation_payload(conversation))
+
+    @app.patch("/api/v1/conversations/{conversation_id}")
+    async def rename_conversation(conversation_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        body = RenameRequest.model_validate(await request.json())
+        conversation = service.rename_conversation(conversation_id, body.title)
+        return envelope(conversation_id=conversation_id, data=conversation_payload(conversation))
+
+    @app.delete("/api/v1/conversations/{conversation_id}")
+    def delete_conversation(conversation_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        active = _active_turn(service)
+        if active and active[1] == conversation_id:
+            raise GatewayError("active_turn_conflict", "Pause or finish the active turn before deleting this session.", status_code=409)
+        service.delete_conversation(conversation_id)
+        return envelope(conversation_id=conversation_id, status="deleted", data={"deleted": True})
+
+    @app.post("/api/v1/conversations/batch-delete")
+    async def batch_delete(request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        body = await request.json()
+        ids = body.get("conversationIds", []) if isinstance(body, dict) else []
+        if not isinstance(ids, list):
+            raise GatewayError("invalid_request", "conversationIds must be a list.", status_code=422)
+        active = _active_turn(service)
+        if active and active[1] in ids:
+            raise GatewayError("active_turn_conflict", "Pause or finish the active turn before deleting this session.", status_code=409)
+        deleted = service.delete_conversations(ids)
+        return envelope(status="deleted", data={"deletedCount": deleted, "conversationIds": ids})
+
+    @app.get("/api/v1/documents")
+    def list_documents(request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        return envelope(data={"items": [document_payload(item) for item in service.list_documents()]})
+
+    @app.post("/api/v1/documents", status_code=201)
+    async def upload_document(request: Request, file: UploadFile = File(...), mode: str = Form("auto")) -> dict[str, Any]:
+        service = _require_application(request)
+        content = await file.read()
+        if not file.filename or not content:
+            raise GatewayError("invalid_request", "Uploaded file must have a name and content.", status_code=422)
+        document = service.upload_document(Path(file.filename).name, content, mode)
+        return envelope(status="created", data=document_payload(document))
+
+    @app.put("/api/v1/documents/{doc_id}")
+    async def replace_document(doc_id: str, request: Request, file: UploadFile = File(...), mode: str = Form("auto")) -> dict[str, Any]:
+        service = _require_application(request)
+        active = _active_turn(service)
+        if active and doc_id in service.get_conversation(active[1]).scope_doc_ids:
+            raise GatewayError("active_turn_conflict", "The active research scope is frozen.", status_code=409)
+        content = await file.read()
+        document = service.replace_document(doc_id, Path(file.filename or "document").name, content, mode)
+        return envelope(status="updated", data=document_payload(document))
+
+    @app.delete("/api/v1/documents/{doc_id}")
+    def delete_document(doc_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        active = _active_turn(service)
+        if active and doc_id in service.get_conversation(active[1]).scope_doc_ids:
+            raise GatewayError("active_turn_conflict", "The active research scope is frozen.", status_code=409)
+        result = service.delete_document(doc_id)
+        return envelope(status="deleted", data=dict(result))
+
+    @app.post("/api/v1/documents/batch-delete")
+    async def batch_delete_documents(request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        body = BatchDocumentDeleteRequest.model_validate(await request.json())
+        document_ids = list(dict.fromkeys(body.document_ids))
+        documents = {item.doc_id for item in service.list_documents()}
+        missing = [doc_id for doc_id in document_ids if doc_id not in documents]
+        if missing:
+            raise GatewayError(
+                "unknown_document",
+                "One or more documents do not exist.",
+                status_code=404,
+                details={"documentIds": missing},
+            )
+        active = _active_turn(service)
+        if active:
+            active_scope = set(service.get_conversation(active[1]).scope_doc_ids)
+            if active_scope.intersection(document_ids):
+                raise GatewayError(
+                    "active_turn_conflict",
+                    "The active research scope is frozen.",
+                    status_code=409,
+                )
+        deleted = service.delete_documents(document_ids)
+        return envelope(
+            status="deleted",
+            data={"deletedCount": deleted, "documentIds": document_ids},
+        )
+
+    @app.get("/api/v1/conversations/{conversation_id}/scope")
+    def get_scope(conversation_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        conversation = service.get_conversation(conversation_id)
+        by_id = {item.doc_id: document_payload(item) for item in service.list_documents()}
+        return envelope(conversation_id=conversation_id, data={"docIds": conversation.scope_doc_ids, "documents": [by_id[item] for item in conversation.scope_doc_ids if item in by_id], "empty": not conversation.scope_doc_ids})
+
+    @app.put("/api/v1/conversations/{conversation_id}/scope")
+    async def set_scope(conversation_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        if _active_turn(service):
+            raise GatewayError("active_turn_conflict", "The active research scope is frozen.", status_code=409)
+        body = ScopeRequest.model_validate(await request.json())
+        conversation = service.set_scope(conversation_id, body.doc_ids)
+        return envelope(conversation_id=conversation_id, data={"docIds": conversation.scope_doc_ids})
+
+    @app.get("/api/v1/conversations/{conversation_id}/turns")
+    def list_turns(conversation_id: str, request: Request, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+        service = _require_application(request)
+        turns, messages = service.history_window(conversation_id, offset, limit)
+        by_turn: dict[str, list[Any]] = {}
+        for message in messages:
+            by_turn.setdefault(message.turn_id, []).append(message)
+        return envelope(conversation_id=conversation_id, data={"items": [turn_payload(turn, by_turn.get(turn.turn_id)) for turn in turns], "offset": offset, "limit": limit})
+
+    @app.get("/api/v1/turns/{turn_id}")
+    def get_turn(turn_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        turn = _repository(service).get_turn(turn_id)
+        if turn is None:
+            raise GatewayError("not_found", "The requested turn was not found.", status_code=404)
+        return envelope(conversation_id=turn.conversation_id, turn_id=turn_id, attempt_id=_attempt_id(turn_id), status=turn.status, data=turn_payload(turn, _turn_messages(service, turn.conversation_id, turn_id)))
+
+    @app.post("/api/v1/conversations/{conversation_id}/turns")
+    async def submit_turn(conversation_id: str, request: Request) -> dict[str, Any]:
+        body = SubmitRequest.model_validate(await request.json())
+        return run_idempotent(request.app.state.events, body.command_id, "submit", conversation_id, lambda: _start_turn(request, conversation_id, body.question, command_id=body.command_id))
+
+    def lifecycle(action: str):
+        async def handler(turn_id: str, attempt_id: str, request: Request) -> dict[str, Any]:
+            service = _require_application(request)
+            turn = _repository(service).get_turn(turn_id)
+            if turn is None or _attempt_id(turn_id) != attempt_id:
+                raise GatewayError("not_found", "The requested attempt was not found.", status_code=404)
+            raw_body = await request.json()
+            body = SubmitRequest.model_validate(raw_body) if action == "rewrite" else CommandRequest.model_validate(raw_body)
+            command_id = body.command_id
+
+            def action_body() -> dict[str, Any]:
+                pause_event = request.app.state.executions.get(turn_id)
+                if action == "pause":
+                    if turn.status != "running":
+                        raise GatewayError("state_conflict", "Only a running attempt can be paused.", status_code=409)
+                    if pause_event is None:
+                        _repository(service).pause_turn(turn_id, turn.progress_events)
+                        set_attempt_status = getattr(_repository(service), "set_attempt_status", None)
+                        if callable(set_attempt_status):
+                            set_attempt_status(attempt_id, "paused")
+                        request.app.state.events.append(attempt_id, turn_id, "paused", {"status": "paused"})
+                    else:
+                        pause_event.set()
+                    status = "paused" if pause_event is None else "pausing"
+                    return envelope(conversation_id=turn.conversation_id, turn_id=turn_id, attempt_id=attempt_id, status=status, data={"status": status})
+                if action == "resume":
+                    if turn.status != "paused":
+                        raise GatewayError("state_conflict", "Only a paused attempt can resume.", status_code=409)
+                    _repository(service).resume_turn(turn_id)
+                    return _resume_turn(request, service, turn_id, attempt_id)
+                if action == "retry":
+                    if turn.status not in {"failed", "interrupted"}:
+                        raise GatewayError("state_conflict", "Only a failed or interrupted turn can retry.", status_code=409)
+                    message = _repository(service).get_user_message(turn_id)
+                    if message is None:
+                        raise GatewayError("not_found", "The original question is unavailable.", status_code=404)
+                    return _start_turn(request, turn.conversation_id, message.content, command_id=command_id, retry_of_turn_id=turn_id)
+                if action == "rewrite":
+                    if turn.status not in {"paused", "failed", "interrupted", "completed"}:
+                        raise GatewayError("state_conflict", "This turn cannot be rewritten while it is running.", status_code=409)
+                    return _start_turn(request, turn.conversation_id, body.question, command_id=command_id, retry_of_turn_id=turn_id, hide_turn_id=turn_id)
+                raise GatewayError("invalid_request", "Unknown lifecycle command.", status_code=422)
+
+            return run_idempotent(request.app.state.events, command_id, action, turn_id, action_body)
+        return handler
+
+    @app.post("/api/v1/turns/{turn_id}/attempts/{attempt_id}/pause")
+    async def pause_turn(turn_id: str, attempt_id: str, request: Request) -> dict[str, Any]:
+        return await lifecycle("pause")(turn_id, attempt_id, request)
+
+    @app.post("/api/v1/turns/{turn_id}/attempts/{attempt_id}/resume")
+    async def resume_turn(turn_id: str, attempt_id: str, request: Request) -> dict[str, Any]:
+        return await lifecycle("resume")(turn_id, attempt_id, request)
+
+    @app.post("/api/v1/turns/{turn_id}/attempts/{attempt_id}/retry")
+    async def retry_turn(turn_id: str, attempt_id: str, request: Request) -> dict[str, Any]:
+        return await lifecycle("retry")(turn_id, attempt_id, request)
+
+    @app.post("/api/v1/turns/{turn_id}/rewrite")
+    async def rewrite_turn(turn_id: str, request: Request) -> dict[str, Any]:
+        return await lifecycle("rewrite")(turn_id, _attempt_id(turn_id), request)
+
+    @app.get("/api/v1/turns/{turn_id}/attempts/{attempt_id}/events")
+    async def events(turn_id: str, attempt_id: str, request: Request, last_event_id: str | None = Query(default=None, alias="lastEventId")) -> StreamingResponse:
+        service = _require_application(request)
+        turn = _repository(service).get_turn(turn_id)
+        if turn is None or _attempt_id(turn_id) != attempt_id:
+            raise GatewayError("not_found", "The requested attempt was not found.", status_code=404)
+        after = 0
+        requested = last_event_id or request.headers.get("last-event-id")
+        if requested:
+            after = next((int(item["seq"]) for item in request.app.state.events.replay(attempt_id) if item["id"] == requested), 0)
+
+        async def stream() -> AsyncIterator[str]:
+            async for item in request.app.state.events.stream(attempt_id, after_seq=after):
+                yield _write_sse(item)
+
+        return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/v1/citations/{citation_id}/preview")
+    def citation_preview(citation_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        value = evidence_preview(service, citation_id)
+        if len(json.dumps(value, ensure_ascii=False)) > 5_000_000:
+            raise GatewayError("evidence_too_large", "The evidence response exceeds the preview limit.", status_code=413)
+        return envelope(status=value.get("status"), data=value)
+
+    @app.get("/api/v1/turns/{turn_id}/trace")
+    def trace(turn_id: str, request: Request, kind: str | None = None) -> dict[str, Any]:
+        service = _require_application(request)
+        turn = _repository(service).get_turn(turn_id)
+        if turn is None:
+            raise GatewayError("not_found", "The requested turn was not found.", status_code=404)
+        items = request.app.state.events.replay(_attempt_id(turn_id))
+        if kind:
+            items = [item for item in items if item.get("event") == kind]
+        return envelope(turn_id=turn_id, attempt_id=_attempt_id(turn_id), data={"items": items, "redacted": True})
+
+    @app.post("/api/v1/turns/{turn_id}/trace/export")
+    def trace_export(turn_id: str, request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        if _repository(service).get_turn(turn_id) is None:
+            raise GatewayError("not_found", "The requested turn was not found.", status_code=404)
+        output = Path(".local/agent-runs")
+        output.mkdir(parents=True, exist_ok=True)
+        target = output / f"trace-{turn_id}.json"
+        target.write_text(json.dumps({"turnId": turn_id, "events": request.app.state.events.replay(_attempt_id(turn_id)), "redacted": True}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return envelope(turn_id=turn_id, status="created", data={"fileName": target.name, "eventCount": len(request.app.state.events.replay(_attempt_id(turn_id)))})
+
+    if frontend.is_dir() and (frontend / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=frontend, html=True), name="frontend")
+    else:
+        @app.get("/", include_in_schema=False)
+        def frontend_missing() -> HTMLResponse:
+            return HTMLResponse("<h1>Agent workspace frontend is not built.</h1><p>Run scripts/build_agent_workspace.ps1.</p>", status_code=503)
+
+    return app
+
+
+def _resume_turn(request: Request, service: AgentApplicationService, turn_id: str, attempt_id: str) -> dict[str, Any]:
+    pause_event = Event()
+    with request.app.state.execution_lock:
+        request.app.state.executions[turn_id] = pause_event
+    set_attempt_status = getattr(_repository(service), "set_attempt_status", None)
+    if callable(set_attempt_status):
+        set_attempt_status(attempt_id, "running")
+
+    def execute() -> None:
+        try:
+            result = service.execute_turn(turn_id, lambda event: request.app.state.events.append(attempt_id, turn_id, event.kind, {"message": event.message}), should_pause=pause_event.is_set)
+            if isinstance(result, TurnResult):
+                if callable(set_attempt_status):
+                    set_attempt_status(attempt_id, "completed")
+                request.app.state.events.append(attempt_id, turn_id, "answer", {"content": result.assistant_content, "outcome": result.outcome, "citations": [citation_payload(item) for item in result.citations]})
+                request.app.state.events.append(attempt_id, turn_id, "complete", {"status": "completed", "outcome": result.outcome})
+            else:
+                if callable(set_attempt_status):
+                    set_attempt_status(attempt_id, "error", error_code=result.failure_code, error_message=result.public_message)
+                request.app.state.events.append(attempt_id, turn_id, "error", {"code": result.failure_code, "message": result.public_message, "retryable": result.retryable})
+        except PauseRequested:
+            if callable(set_attempt_status):
+                set_attempt_status(attempt_id, "paused")
+            request.app.state.events.append(attempt_id, turn_id, "paused", {"status": "paused"})
+        finally:
+            with request.app.state.execution_lock:
+                request.app.state.executions.pop(turn_id, None)
+                request.app.state.execution_threads.pop(turn_id, None)
+
+    thread = Thread(target=execute, name=f"agent-resume-{turn_id}", daemon=True)
+    with request.app.state.execution_lock:
+        request.app.state.execution_threads[turn_id] = thread
+    thread.start()
+    turn = _repository(service).get_turn(turn_id)
+    return envelope(conversation_id=turn.conversation_id if turn else None, turn_id=turn_id, attempt_id=attempt_id, status="running", data={"status": "running"})
+
+
+__all__ = ["GatewayError", "create_app"]

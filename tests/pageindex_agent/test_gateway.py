@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import time
+from threading import Event
+
+from fastapi.testclient import TestClient
+
+from conftest import REVISION, FakeManagement, FakeResearch, make_repository, make_runtime
+from pageindex_agent.application import AgentApplicationService
+from pageindex_agent.domain import DocumentSummary, TurnResult
+from pageindex_agent.gateway.app import create_app
+from pageindex_agent.ports import ProgressEvent
+
+
+class GatewayRunner:
+    def run(self, _request, progress=None):
+        if progress:
+            progress(ProgressEvent(kind="phase", message="scripted phase"))
+            progress(ProgressEvent(kind="evidence", message="scripted evidence"))
+        return TurnResult(outcome="answered", assistant_content="Scripted answer")
+
+
+class PausableRunner:
+    def __init__(self):
+        self.started = Event()
+        self.release = Event()
+        self.calls = 0
+
+    def run(self, _request, progress=None):
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            assert self.release.wait(5)
+        if progress:
+            progress(ProgressEvent(kind="phase", message="scripted phase"))
+        return TurnResult(outcome="answered", assistant_content="Resumed answer")
+
+
+class RetryRunner:
+    def __init__(self):
+        self.calls = 0
+
+    def run(self, _request, progress=None):
+        self.calls += 1
+        if self.calls == 1:
+            error = RuntimeError("provider is temporarily unavailable")
+            error.code = "provider_unavailable"
+            error.retryable = True
+            raise error
+        if progress:
+            progress(ProgressEvent(kind="phase", message="retry phase"))
+        return TurnResult(outcome="answered", assistant_content="Retry answer")
+
+
+def _client(tmp_path, runner=None, management=None):
+    repository = make_repository(tmp_path)
+    service = AgentApplicationService(
+        repository,
+        management or FakeManagement(),
+        runner or GatewayRunner(),
+        make_runtime(),
+    )
+    service.research_view = FakeResearch()
+    return TestClient(create_app(application=service)), repository
+
+
+def _wait_for_status(client, turn_id, expected):
+    last = None
+    for _ in range(100):
+        last = client.get(f"/api/v1/turns/{turn_id}").json()
+        if last.get("status") == expected:
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"turn did not reach {expected!r}: {last}")
+
+
+def test_gateway_bootstrap_scope_and_idempotent_submit(tmp_path):
+    client, repository = _client(tmp_path)
+    with client:
+        created = client.post("/api/v1/conversations", json={"title": "Gateway test"}).json()
+        conversation_id = created["conversationId"]
+        assert client.get("/api/v1/bootstrap").json()["status"] == "ready"
+        assert client.put(
+            f"/api/v1/conversations/{conversation_id}/scope",
+            json={"docIds": ["doc_1"]},
+        ).json()["data"]["docIds"] == ["doc_1"]
+
+        first = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "What is the deadline?", "commandId": "submit_gateway_test_001"},
+        ).json()
+        duplicate = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "A different payload", "commandId": "submit_gateway_test_001"},
+        ).json()
+        assert duplicate["turnId"] == first["turnId"]
+
+        for _ in range(50):
+            turn = client.get(f"/api/v1/turns/{first['turnId']}").json()
+            if turn["status"] == "completed":
+                break
+            time.sleep(0.02)
+        assert turn["status"] == "completed"
+        events = client.get(
+            f"/api/v1/turns/{first['turnId']}/attempts/{first['attemptId']}/events"
+        ).text
+        assert "event: answer" in events
+        assert "event: complete" in events
+    repository.close()
+
+
+def _two_document_management():
+    management = FakeManagement()
+    management.documents.append(
+        DocumentSummary(
+            doc_id="doc_2",
+            document_revision=REVISION,
+            document_type="md",
+            doc_name="second.md",
+            line_count=8,
+        )
+    )
+    return management
+
+
+def test_gateway_batch_delete_documents_deduplicates_and_cleans_scopes(tmp_path):
+    management = _two_document_management()
+    client, repository = _client(tmp_path, management=management)
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Batch documents"}).json()["conversationId"]
+        client.put(
+            f"/api/v1/conversations/{conversation_id}/scope",
+            json={"docIds": ["doc_1", "doc_2"]},
+        )
+
+        deleted = client.post(
+            "/api/v1/documents/batch-delete",
+            json={"documentIds": ["doc_1", "doc_1", "doc_2"]},
+        )
+
+        assert deleted.status_code == 200
+        assert deleted.json()["data"] == {
+            "deletedCount": 2,
+            "documentIds": ["doc_1", "doc_2"],
+        }
+        assert management.deleted == ["doc_1", "doc_2"]
+        assert repository.get_conversation(conversation_id).scope_doc_ids == []
+        assert client.get("/api/v1/documents").json()["data"]["items"] == []
+
+        empty = client.post("/api/v1/documents/batch-delete", json={"documentIds": []})
+        assert empty.status_code == 200
+        assert empty.json()["data"] == {"deletedCount": 0, "documentIds": []}
+    repository.close()
+
+
+def test_gateway_batch_delete_documents_validates_all_ids_before_mutating(tmp_path):
+    management = _two_document_management()
+    client, repository = _client(tmp_path, management=management)
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Atomic batch"}).json()["conversationId"]
+        client.put(
+            f"/api/v1/conversations/{conversation_id}/scope",
+            json={"docIds": ["doc_1", "doc_2"]},
+        )
+
+        missing = client.post(
+            "/api/v1/documents/batch-delete",
+            json={"documentIds": ["doc_1", "missing"]},
+        )
+
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "unknown_document"
+        assert missing.json()["error"]["details"] == {"documentIds": ["missing"]}
+        assert management.deleted == []
+        assert repository.get_conversation(conversation_id).scope_doc_ids == ["doc_1", "doc_2"]
+    repository.close()
+
+
+def test_gateway_batch_delete_documents_rejects_frozen_scope(tmp_path):
+    management = _two_document_management()
+    runner = PausableRunner()
+    client, repository = _client(tmp_path, runner, management=management)
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Frozen batch"}).json()["conversationId"]
+        client.put(
+            f"/api/v1/conversations/{conversation_id}/scope",
+            json={"docIds": ["doc_1"]},
+        )
+        started = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Keep this scope", "commandId": "submit_batch_conflict_001"},
+        ).json()
+        assert runner.started.wait(1)
+
+        conflict = client.post(
+            "/api/v1/documents/batch-delete",
+            json={"documentIds": ["doc_1", "doc_2"]},
+        )
+
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "active_turn_conflict"
+        assert management.deleted == []
+        runner.release.set()
+        _wait_for_status(client, started["turnId"], "completed")
+    repository.close()
+
+
+def test_gateway_pause_resume_keeps_attempt_and_replays_after_pause(tmp_path):
+    runner = PausableRunner()
+    client, repository = _client(tmp_path, runner)
+    with client:
+        created = client.post("/api/v1/conversations", json={"title": "Lifecycle test"}).json()
+        conversation_id = created["conversationId"]
+        client.put(f"/api/v1/conversations/{conversation_id}/scope", json={"docIds": ["doc_1"]})
+
+        started = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Pause this turn", "commandId": "submit_pause_test_001"},
+        ).json()
+        assert runner.started.wait(1)
+        turn_id = started["turnId"]
+        attempt_id = started["attemptId"]
+
+        paused_request = client.post(
+            f"/api/v1/turns/{turn_id}/attempts/{attempt_id}/pause",
+            json={"commandId": "pause_lifecycle_test_001"},
+        ).json()
+        assert paused_request["status"] == "pausing"
+        runner.release.set()
+        _wait_for_status(client, turn_id, "paused")
+
+        before_resume = client.get(f"/api/v1/turns/{turn_id}/attempts/{attempt_id}/events").text
+        assert "event: paused" in before_resume
+        paused_frames = [frame for frame in before_resume.split("\n\n") if "event: paused" in frame]
+        paused_event_id = next(line[4:] for line in paused_frames[-1].splitlines() if line.startswith("id: "))
+
+        resumed = client.post(
+            f"/api/v1/turns/{turn_id}/attempts/{attempt_id}/resume",
+            json={"commandId": "resume_lifecycle_test_001"},
+        ).json()
+        assert resumed["turnId"] == turn_id
+        assert resumed["attemptId"] == attempt_id
+        _wait_for_status(client, turn_id, "completed")
+
+        after_resume = client.get(
+            f"/api/v1/turns/{turn_id}/attempts/{attempt_id}/events",
+            headers={"Last-Event-ID": paused_event_id},
+        ).text
+        assert "event: complete" in after_resume
+        assert runner.calls == 2
+    repository.close()
+
+
+def test_gateway_retry_creates_a_new_attempted_turn(tmp_path):
+    client, repository = _client(tmp_path, RetryRunner())
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Retry test"}).json()["conversationId"]
+        client.put(f"/api/v1/conversations/{conversation_id}/scope", json={"docIds": ["doc_1"]})
+        first = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Retry this turn", "commandId": "submit_retry_test_001"},
+        ).json()
+        failed = _wait_for_status(client, first["turnId"], "failed")
+        assert failed["data"]["failure"]["retryable"] is True
+
+        retried = client.post(
+            f"/api/v1/turns/{first['turnId']}/attempts/{first['attemptId']}/retry",
+            json={"commandId": "retry_lifecycle_test_001"},
+        ).json()
+        assert retried["turnId"] != first["turnId"]
+        assert retried["attemptId"] != first["attemptId"]
+        completed = _wait_for_status(client, retried["turnId"], "completed")
+        assert completed["data"]["retryOfTurnId"] == first["turnId"]
+    repository.close()
+
+
+def test_gateway_rewrite_hides_replaced_turn_from_public_history(tmp_path):
+    client, repository = _client(tmp_path)
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Rewrite test"}).json()["conversationId"]
+        client.put(f"/api/v1/conversations/{conversation_id}/scope", json={"docIds": ["doc_1"]})
+        first = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Original wording", "commandId": "submit_rewrite_test_001"},
+        ).json()
+        _wait_for_status(client, first["turnId"], "completed")
+
+        rewritten = client.post(
+            f"/api/v1/turns/{first['turnId']}/rewrite",
+            json={"question": "More precise wording", "commandId": "rewrite_lifecycle_test_001"},
+        ).json()
+        _wait_for_status(client, rewritten["turnId"], "completed")
+
+        history = client.get(f"/api/v1/conversations/{conversation_id}/turns").json()
+        visible_ids = [item["turnId"] for item in history["data"]["items"]]
+        assert first["turnId"] not in visible_ids
+        assert rewritten["turnId"] in visible_ids
+        replacement = client.get(f"/api/v1/turns/{rewritten['turnId']}").json()
+        assert replacement["data"]["retryOfTurnId"] == first["turnId"]
+    repository.close()
