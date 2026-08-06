@@ -3,7 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 
-from pageindex_agent.domain import ProgressRecord, TurnResult
+from pageindex_agent.domain import ProgressRecord, ResolvedTurnContext, TurnResult
 from pageindex_agent.infrastructure.sqlite_repository import SQLiteConversationRepository
 
 
@@ -69,6 +69,35 @@ def test_repository_persists_progress_events(tmp_path):
 
         assert completed.progress_events == events
         assert repository.get_turn(turn.turn_id).progress_events == events
+    finally:
+        repository.close()
+
+
+def test_repository_persists_resolved_context_in_public_history(tmp_path):
+    repository = SQLiteConversationRepository(tmp_path / "agent.db")
+    try:
+        conversation = repository.create_conversation("Context")
+        turn = repository.begin_turn(
+            conversation.conversation_id,
+            "SDCN 的主要实验图在哪里？",
+            ["doc_sdcn"],
+        )
+        context = ResolvedTurnContext(
+            dialogue_act="new_topic",
+            resolved_question="SDCN 的主要实验图在哪里？",
+            active_document_ids=["doc_sdcn"],
+            active_topic="主要实验图",
+            confidence=1.0,
+        )
+
+        updated = repository.set_turn_context(turn.turn_id, context)
+        repository.complete_turn(
+            turn.turn_id,
+            TurnResult(outcome="answered", assistant_content="第 8 页。"),
+        )
+
+        assert updated.resolved_context == context
+        assert repository.public_history(conversation.conversation_id)[0].resolved_context == context
     finally:
         repository.close()
 

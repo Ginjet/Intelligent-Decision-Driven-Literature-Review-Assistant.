@@ -17,6 +17,7 @@ from ..domain import (
     PublicFailure,
     ProgressRecord,
     RecentTurn,
+    ResolvedTurnContext,
     TurnRecord,
     TurnSummary,
     TurnResult,
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS turns (
     retry_of_turn_id TEXT,
     status TEXT NOT NULL,
     scope_doc_ids_json TEXT NOT NULL,
+    resolved_context_json TEXT,
     outcome TEXT,
     research_status TEXT,
     stop_reason TEXT,
@@ -152,6 +154,10 @@ class SQLiteConversationRepository:
         if "replacement_turn_id" not in columns:
             self._connection.execute(
                 "ALTER TABLE turns ADD COLUMN replacement_turn_id TEXT"
+            )
+        if "resolved_context_json" not in columns:
+            self._connection.execute(
+                "ALTER TABLE turns ADD COLUMN resolved_context_json TEXT"
             )
         self._connection.commit()
 
@@ -316,6 +322,13 @@ class SQLiteConversationRepository:
             retry_of_turn_id=row["retry_of_turn_id"],
             status=row["status"],
             scope_doc_ids=json.loads(row["scope_doc_ids_json"]),
+            resolved_context=(
+                ResolvedTurnContext.model_validate(
+                    json.loads(row["resolved_context_json"])
+                )
+                if row["resolved_context_json"]
+                else None
+            ),
             outcome=row["outcome"],
             research_status=row["research_status"],
             stop_reason=row["stop_reason"],
@@ -334,6 +347,26 @@ class SQLiteConversationRepository:
     @_database_locked
     def get_turn(self, turn_id: str) -> TurnRecord | None:
         return self._turn(self._connection.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,)).fetchone())
+
+    @_database_locked
+    def set_turn_context(
+        self,
+        turn_id: str,
+        resolved_context: ResolvedTurnContext,
+    ) -> TurnRecord:
+        payload = json.dumps(
+            resolved_context.model_dump(mode="json"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE turns SET resolved_context_json=? WHERE turn_id=?",
+                (payload, turn_id),
+            )
+            if result.rowcount != 1:
+                raise KeyError(turn_id)
+        return self.get_turn(turn_id)  # type: ignore[return-value]
 
     @_database_locked
     def complete_turn(
@@ -579,6 +612,13 @@ class SQLiteConversationRepository:
                     user_content=user.content,
                     assistant_content=assistant.content,
                     citations=assistant.citations,
+                    resolved_context=(
+                        ResolvedTurnContext.model_validate(
+                            json.loads(row["resolved_context_json"])
+                        )
+                        if row["resolved_context_json"]
+                        else None
+                    ),
                 )
             )
             total += size
@@ -606,6 +646,13 @@ class SQLiteConversationRepository:
                 user_content=user.content,
                 assistant_content=assistant.content,
                 citations=assistant.citations,
+                resolved_context=(
+                    ResolvedTurnContext.model_validate(
+                        json.loads(row["resolved_context_json"])
+                    )
+                    if row["resolved_context_json"]
+                    else None
+                ),
             ))
         return history
 

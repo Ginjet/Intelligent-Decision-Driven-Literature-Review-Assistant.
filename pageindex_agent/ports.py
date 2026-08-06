@@ -14,6 +14,7 @@ from .domain import (
     PublicFailure,
     ProgressRecord,
     RecentTurn,
+    ResolvedTurnContext,
     TurnRecord,
     TurnRequest,
     TurnResult,
@@ -71,6 +72,12 @@ class ConversationRepository(Protocol):
         turn_id: str,
         result: TurnResult,
         progress_events: Sequence[ProgressRecord] = (),
+    ) -> TurnRecord: ...
+
+    def set_turn_context(
+        self,
+        turn_id: str,
+        resolved_context: ResolvedTurnContext,
     ) -> TurnRecord: ...
 
     def fail_turn(

@@ -9,6 +9,8 @@ from .domain import Conversation, DocumentSummary, Message, ProgressRecord, Publ
 from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, ProgressEvent, TurnRunner
 from contextlib import nullcontext
 
+from .context_resolution import fallback_resolve_context, validate_resolved_context
+from .domain import ResolvedTurnContext
 from .trace import bind_agent_trace, bind_backend_trace, record_agent_event
 
 
@@ -17,13 +19,14 @@ class PauseRequested(RuntimeError):
 
 
 class AgentApplicationService:
-    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any, trace_store: Any | None = None, model_profile: Any | None = None):
+    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any, trace_store: Any | None = None, model_profile: Any | None = None, context_resolver: Callable[..., ResolvedTurnContext] | None = None):
         self.repository = repository
         self.management = management
         self.runner = runner
         self.runtime = runtime
         self.trace_store = trace_store
         self.model_profile = model_profile
+        self.context_resolver = context_resolver
 
     def startup(self) -> int:
         return self.repository.mark_running_interrupted()
@@ -225,14 +228,60 @@ class AgentApplicationService:
                 record_agent_event("agent.turn.started", payload={"question_chars": len(message.content), "scope_count": len(turn.scope_doc_ids)})
                 documents = self._scope_documents(turn.scope_doc_ids)
                 recent = public_history
+                resolved_context = turn.resolved_context
+                resolution_source = "persisted"
+                if resolved_context is None:
+                    fallback = fallback_resolve_context(
+                        message.content,
+                        documents,
+                        recent,
+                    )
+                    resolved_context = fallback
+                    resolution_source = "rules"
+                    if self.context_resolver is not None:
+                        try:
+                            candidate = self.context_resolver(
+                                conversation_id=turn.conversation_id,
+                                question=message.content,
+                                documents=documents,
+                                history=recent,
+                            )
+                            resolved_context = validate_resolved_context(
+                                candidate,
+                                question=message.content,
+                                documents=documents,
+                                history=recent,
+                                fallback=fallback,
+                            )
+                            resolution_source = "model"
+                        except Exception as exc:
+                            record_agent_event(
+                                "agent.context.fallback",
+                                payload={
+                                    "error_type": type(exc).__name__,
+                                    "fallback_dialogue_act": fallback.dialogue_act,
+                                },
+                            )
+                    persist_context = getattr(self.repository, "set_turn_context", None)
+                    if callable(persist_context):
+                        persist_context(turn.turn_id, resolved_context)
+                record_agent_event(
+                    "agent.context.resolved",
+                    payload={
+                        "source": resolution_source,
+                        "context": resolved_context.model_dump(mode="json"),
+                    },
+                )
                 request = TurnRequest(
                     turn_id=turn.turn_id,
                     conversation_id=turn.conversation_id,
+                    user_message_id=message.message_id,
                     question=message.content,
                     scope_doc_ids=list(turn.scope_doc_ids),
                     recent_turns=recent,
                     public_history=recent,
                     documents=documents,
+                    resolved_context=resolved_context,
                     limits=ResearchLimits(
                         max_recent_chars=int(getattr(self.runtime, "max_recent_chars", 12000)),
                         max_actions=int(getattr(self.runtime, "max_actions", 12)),
@@ -252,7 +301,14 @@ class AgentApplicationService:
                         finalization_margin_tokens=finalization_margin,
                     ),
                 )
-                result = self.runner.run(request, capture_progress)
+                if resolved_context.ambiguity is not None:
+                    result = TurnResult(
+                        outcome="clarification_required",
+                        assistant_content=resolved_context.ambiguity.clarification_question,
+                        stop_reason="clarification_required",
+                    )
+                else:
+                    result = self.runner.run(request, capture_progress)
         except PauseRequested:
             pause = getattr(self.repository, "pause_turn", None)
             if callable(pause):

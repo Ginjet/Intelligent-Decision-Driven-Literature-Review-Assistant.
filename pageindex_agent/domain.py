@@ -76,6 +76,7 @@ class TurnRecord(StrictModel):
     research_status: Literal["complete", "partial", "insufficient"] | None = None
     stop_reason: str | None = None
     observed_revisions: dict[str, str] = Field(default_factory=dict)
+    resolved_context: ResolvedTurnContext | None = None
     progress_events: list[ProgressRecord] = Field(default_factory=list)
     failure: PublicFailure | None = None
     public_visibility: bool = True
@@ -103,6 +104,33 @@ class DocumentSummary(StrictModel):
     line_count: int | None = Field(default=None, ge=0)
 
 
+class ContextAmbiguity(StrictModel):
+    reason: str = Field(min_length=1)
+    candidate_document_ids: list[str] = Field(min_length=2)
+    clarification_question: str = Field(min_length=1)
+
+
+class ResolvedTurnContext(StrictModel):
+    dialogue_act: Literal["new_topic", "follow_up", "correction"]
+    resolved_question: str = Field(min_length=1)
+    active_document_ids: list[str] = Field(min_length=1)
+    active_topic: str = Field(min_length=1)
+    antecedent_turn_id: str | None = None
+    replaced_topic: str | None = None
+    confidence: float = Field(ge=0, le=1)
+    ambiguity: ContextAmbiguity | None = None
+
+    @model_validator(mode="after")
+    def validate_document_ids(self) -> "ResolvedTurnContext":
+        if len(self.active_document_ids) != len(set(self.active_document_ids)):
+            raise ValueError("active_document_ids must be unique")
+        if self.ambiguity is not None:
+            candidates = self.ambiguity.candidate_document_ids
+            if len(candidates) != len(set(candidates)):
+                raise ValueError("candidate_document_ids must be unique")
+        return self
+
+
 class RecentTurn(StrictModel):
     turn_id: str
     user_message_id: str = ""
@@ -110,6 +138,7 @@ class RecentTurn(StrictModel):
     user_content: str
     assistant_content: str
     citations: list[CitationSnapshot] = Field(default_factory=list)
+    resolved_context: ResolvedTurnContext | None = None
 
 
 class ResearchLimits(StrictModel):
@@ -145,11 +174,13 @@ class ResearchLimits(StrictModel):
 class TurnRequest(StrictModel):
     turn_id: str
     conversation_id: str
+    user_message_id: str = ""
     question: str = Field(min_length=1)
     scope_doc_ids: list[str] = Field(min_length=1)
     recent_turns: list[RecentTurn] = Field(default_factory=list)
     public_history: list[RecentTurn] = Field(default_factory=list)
     documents: list[DocumentSummary] = Field(default_factory=list)
+    resolved_context: ResolvedTurnContext | None = None
     limits: ResearchLimits = Field(default_factory=ResearchLimits)
 
 

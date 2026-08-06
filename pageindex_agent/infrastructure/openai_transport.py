@@ -208,6 +208,7 @@ class OpenAITransport:
         schema: dict[str, Any],
         tools: list[dict[str, Any]] | None = None,
         images: list[dict[str, str]] | None = None,
+        prompt_cache_key: str | None = None,
         retry_callback: RetryCallback | None = None,
     ) -> ProviderReply:
         if images and not self.profile.vision:
@@ -222,6 +223,7 @@ class OpenAITransport:
                     schema,
                     tools or [],
                     images or [],
+                    prompt_cache_key,
                 )
             except Exception as exc:
                 last_error = _as_provider_error(exc)
@@ -439,10 +441,19 @@ class OpenAITransport:
         schema: dict[str, Any],
         tools: list[dict[str, Any]],
         images: list[dict[str, str]],
+        prompt_cache_key: str | None,
     ) -> ProviderReply:
         try:
             if self.profile.wire_api == "responses":
-                response = self._responses(system_prompt, user_prompt, schema_name, schema, tools, images)
+                response = self._responses(
+                    system_prompt,
+                    user_prompt,
+                    schema_name,
+                    schema,
+                    tools,
+                    images,
+                    prompt_cache_key,
+                )
                 return self._normalize_response(response)
             if self.profile.wire_api == "chat_completions":
                 response = self._chat(system_prompt, user_prompt, schema_name, schema, tools, images)
@@ -453,7 +464,16 @@ class OpenAITransport:
             raise _as_provider_error(exc) from exc
         raise ProviderError("The selected model wire API is unsupported.")
 
-    def _responses(self, system: str, prompt: str, name: str, schema: dict[str, Any], tools: list[dict[str, Any]], images: list[dict[str, str]]) -> Any:
+    def _responses(
+        self,
+        system: str,
+        prompt: str,
+        name: str,
+        schema: dict[str, Any],
+        tools: list[dict[str, Any]],
+        images: list[dict[str, str]],
+        prompt_cache_key: str | None,
+    ) -> Any:
         content: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
         for image in images:
             content.append({"type": "input_image", "image_url": f"data:{image['media_type']};base64,{image['data_base64']}"})
@@ -463,6 +483,12 @@ class OpenAITransport:
             "input": [{"role": "user", "content": content}],
         }
         kwargs["store"] = False
+        if (
+            prompt_cache_key
+            and self.profile.provider == "openai"
+            and self.profile.cache_mode == "openai_explicit"
+        ):
+            kwargs["prompt_cache_key"] = prompt_cache_key
         if self.profile.reasoning_effort is not None:
             kwargs["reasoning"] = {"effort": self.profile.reasoning_effort}
         if self.profile.structured_output:
