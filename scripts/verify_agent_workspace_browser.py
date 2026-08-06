@@ -204,6 +204,23 @@ def main() -> int:
             page.locator("input[type='file']").set_input_files({"name": "uploaded.md", "mimeType": "text/markdown", "buffer": b"# Uploaded\n"})
             page.get_by_text("正在上传 uploaded.md").wait_for()
             page.wait_for_function("() => document.querySelectorAll('.document-row').length === 2")
+            resizer = page.locator("[role='separator'][aria-label='调整检查器宽度']")
+            resizer.wait_for()
+            initial_width = int(resizer.get_attribute("aria-valuenow") or 0)
+            resize_box = resizer.bounding_box()
+            if resize_box is None:
+                raise AssertionError("inspector resize handle is not measurable")
+            page.mouse.move(resize_box["x"] + resize_box["width"] / 2, resize_box["y"] + 120)
+            page.mouse.down()
+            page.mouse.move(resize_box["x"] - 80, resize_box["y"] + 120, steps=5)
+            page.mouse.up()
+            page.wait_for_function(
+                "(initial) => Number(document.querySelector('[role=separator]')?.getAttribute('aria-valuenow')) !== initial",
+                arg=initial_width,
+            )
+            resized_width = int(resizer.get_attribute("aria-valuenow") or 0)
+            if not 280 <= resized_width <= 520 or resized_width == initial_width:
+                raise AssertionError(f"inspector width did not resize within bounds: {initial_width} -> {resized_width}")
             conversation_url = page.url
             if "conversationId=" not in conversation_url:
                 raise AssertionError("conversation state was not written to the URL")

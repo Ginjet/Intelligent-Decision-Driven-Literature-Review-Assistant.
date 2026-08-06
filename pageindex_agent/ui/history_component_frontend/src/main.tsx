@@ -10,6 +10,7 @@ import {
   FilePlus2,
   FileText,
   FolderOpen,
+  GripVertical,
   History,
   LoaderCircle,
   Menu,
@@ -26,7 +27,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, useSearchParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
@@ -45,6 +46,25 @@ const STATUS_LABEL: Record<Turn["status"], string> = {
   failed: "需要重试",
   interrupted: "已中断",
 };
+
+const DEFAULT_INSPECTOR_WIDTH = 322;
+const MIN_INSPECTOR_WIDTH = 280;
+const MAX_INSPECTOR_WIDTH = 520;
+const INSPECTOR_WIDTH_STORAGE_KEY = "pageindex.inspector-width";
+
+function clampInspectorWidth(value: number): number {
+  return Math.min(MAX_INSPECTOR_WIDTH, Math.max(MIN_INSPECTOR_WIDTH, value));
+}
+
+function loadInspectorWidth(): number {
+  if (typeof window === "undefined") return DEFAULT_INSPECTOR_WIDTH;
+  try {
+    const stored = Number(window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY));
+    return Number.isFinite(stored) ? clampInspectorWidth(stored) : DEFAULT_INSPECTOR_WIDTH;
+  } catch {
+    return DEFAULT_INSPECTOR_WIDTH;
+  }
+}
 
 function App() {
   return (
@@ -67,6 +87,8 @@ function WorkspaceApp() {
   const mobilePanel = useWorkspaceStore((state) => state.mobilePanel);
   const addEvent = useWorkspaceStore((state) => state.addEvent);
   const setActive = useWorkspaceStore((state) => state.setActive);
+  const [inspectorWidth, setInspectorWidth] = useState(loadInspectorWidth);
+  const [resizeStart, setResizeStart] = useState<{ clientX: number; width: number } | null>(null);
 
   const bootstrap = useQuery({ queryKey: ["bootstrap"], queryFn: api.bootstrap });
   const conversations = bootstrap.data?.conversations ?? [];
@@ -116,6 +138,36 @@ function WorkspaceApp() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(inspectorWidth));
+    } catch {
+      // Local storage can be unavailable in privacy-restricted browsers.
+    }
+  }, [inspectorWidth]);
+
+  useEffect(() => {
+    if (!resizeStart) return;
+    const onPointerMove = (event: globalThis.PointerEvent) => {
+      setInspectorWidth(clampInspectorWidth(resizeStart.width + resizeStart.clientX - event.clientX));
+    };
+    const stopResizing = () => setResizeStart(null);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", stopResizing);
+    window.addEventListener("pointercancel", stopResizing);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", stopResizing);
+      window.removeEventListener("pointercancel", stopResizing);
+    };
+  }, [resizeStart]);
+
+  const beginInspectorResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (window.matchMedia("(max-width: 840px)").matches) return;
+    event.preventDefault();
+    setResizeStart({ clientX: event.clientX, width: inspectorWidth });
+  };
+
   const selectConversation = (id: string) => {
     setConversationId(id);
     setSearchParams({ conversationId: id });
@@ -145,13 +197,13 @@ function WorkspaceApp() {
   if (bootstrap.isError) return <StatusScreen label="工作区不可用" detail={asApiError(bootstrap.error).message} danger />;
 
   return (
-    <div className="workspace-app">
+    <div className={`workspace-app${resizeStart ? " is-resizing" : ""}`}>
       <header className="mobile-topbar">
         <button className="icon-button" title="打开会话" aria-label="打开会话" onClick={() => useWorkspaceStore.getState().setMobilePanel("sessions")} type="button"><Menu size={18} /></button>
         <span className="mobile-title">研究工作台</span>
         <button className="icon-button" title="打开检查器" aria-label="打开检查器" onClick={() => useWorkspaceStore.getState().setMobilePanel("inspector")} type="button"><MoreHorizontal size={18} /></button>
       </header>
-      <div className="workspace-grid">
+      <div className="workspace-grid" style={{ "--inspector-width": `${inspectorWidth}px` } as CSSProperties}>
         <aside className={`sessions-rail ${mobilePanel === "sessions" ? "is-mobile-open" : ""}`}>
           <SessionsPanel
             conversations={conversations}
@@ -180,6 +232,31 @@ function WorkspaceApp() {
           )}
         </main>
         <aside className={`inspector-rail ${mobilePanel === "inspector" ? "is-mobile-open" : ""}`}>
+          <div
+            className="inspector-resize-handle"
+            role="separator"
+            aria-label="调整检查器宽度"
+            aria-orientation="vertical"
+            aria-valuemin={MIN_INSPECTOR_WIDTH}
+            aria-valuemax={MAX_INSPECTOR_WIDTH}
+            aria-valuenow={inspectorWidth}
+            title="拖动调整检查器宽度"
+            tabIndex={0}
+            onPointerDown={beginInspectorResize}
+            onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+              let nextWidth: number | null = null;
+              if (event.key === "ArrowLeft") nextWidth = inspectorWidth + 16;
+              if (event.key === "ArrowRight") nextWidth = inspectorWidth - 16;
+              if (event.key === "Home") nextWidth = MIN_INSPECTOR_WIDTH;
+              if (event.key === "End") nextWidth = MAX_INSPECTOR_WIDTH;
+              if (nextWidth !== null) {
+                event.preventDefault();
+                setInspectorWidth(clampInspectorWidth(nextWidth));
+              }
+            }}
+          >
+            <GripVertical size={14} aria-hidden="true" />
+          </div>
           <InspectorPanel activeTurnId={activeTurnId ?? turns.data?.items.at(-1)?.turnId ?? null} onError={setError} />
         </aside>
       </div>
