@@ -251,6 +251,7 @@ def main() -> int:
             resizer = page.locator("[role='separator'][aria-label='调整检查器宽度']")
             resizer.wait_for()
             initial_width = int(resizer.get_attribute("aria-valuenow") or 0)
+            initial_research_width = page.locator(".research-column").evaluate("element => element.clientWidth")
             resize_box = resizer.bounding_box()
             if resize_box is None:
                 raise AssertionError("inspector resize handle is not measurable")
@@ -263,8 +264,28 @@ def main() -> int:
                 arg=initial_width,
             )
             resized_width = int(resizer.get_attribute("aria-valuenow") or 0)
-            if not 280 <= resized_width <= 520 or resized_width == initial_width:
+            if not 280 <= resized_width <= 960 or resized_width == initial_width:
                 raise AssertionError(f"inspector width did not resize within bounds: {initial_width} -> {resized_width}")
+            resizer.press("End")
+            viewport_width = page.evaluate("window.innerWidth")
+            expected_max_width = min(960, max(280, viewport_width - 272 - 520 - 12))
+            page.wait_for_function(
+                "(expected) => Number(document.querySelector('[role=separator]')?.getAttribute('aria-valuenow')) === expected",
+                arg=expected_max_width,
+            )
+            maximized_width = int(resizer.get_attribute("aria-valuenow") or 0)
+            research_width = page.locator(".research-column").evaluate("element => element.clientWidth")
+            chapter_width = page.locator(".turn-chapter").last.evaluate("element => element.clientWidth")
+            stream_width = page.locator(".chapter-stream").evaluate("element => element.clientWidth")
+            composer_width = page.locator(".composer").evaluate("element => element.clientWidth")
+            inspector_panel_width = page.locator(".inspector-panel").evaluate("element => element.clientWidth")
+            trace_width = page.locator(".trace-content").evaluate("element => element.clientWidth")
+            if maximized_width != expected_max_width or research_width >= initial_research_width:
+                raise AssertionError(f"workspace columns did not reflow: inspector={maximized_width}, research={initial_research_width}->{research_width}")
+            if chapter_width < stream_width - 10 or composer_width < stream_width - 10:
+                raise AssertionError(f"research content did not fill its column: chapter={chapter_width}, composer={composer_width}, stream={stream_width}")
+            if trace_width < inspector_panel_width - 40:
+                raise AssertionError(f"inspector content did not fill its panel: trace={trace_width}, panel={inspector_panel_width}")
             conversation_url = page.url
             if "conversationId=" not in conversation_url:
                 raise AssertionError("conversation state was not written to the URL")

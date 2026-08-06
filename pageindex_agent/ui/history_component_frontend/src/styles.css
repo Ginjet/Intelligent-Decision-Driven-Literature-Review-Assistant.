@@ -122,7 +122,7 @@ textarea { resize: vertical; }
 .chapter-stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .virtual-content { position: relative; width: 100%; }
 .virtual-chapter { position: absolute; top: 0; left: 0; width: 100%; padding: 22px 3px 18px; }
-.turn-chapter { max-width: 760px; margin: 0 auto; padding-bottom: 26px; border-bottom: 1px solid var(--line); }
+.turn-chapter { width: 100%; min-width: 0; margin: 0; padding-bottom: 26px; border-bottom: 1px solid var(--line); }
 .chapter-meta { display: flex; align-items: center; gap: 9px; color: var(--faint); font-size: 10px; }
 .chapter-number { color: var(--clay); font-family: "JetBrains Mono", monospace; font-size: 16px; }
 .chapter-rule { flex: 1; height: 1px; background: var(--line); }
@@ -131,7 +131,7 @@ textarea { resize: vertical; }
 .status-chip-paused { border-color: var(--warning); color: var(--warning); }
 .status-chip-completed { border-color: var(--success); color: var(--success); }
 .status-chip-failed, .status-chip-interrupted { border-color: var(--danger); color: var(--danger); }
-.turn-chapter h3 { margin: 15px 0 13px; max-width: 680px; font-size: 21px; font-weight: 560; line-height: 1.35; }
+.turn-chapter h3 { margin: 15px 0 13px; font-size: 21px; font-weight: 560; line-height: 1.35; }
 .answer-body { color: var(--ink); font-family: Georgia, "Times New Roman", serif; font-size: 16px; line-height: 1.75; }
 .answer-body > :first-child { margin-top: 0; }
 .answer-body > :last-child { margin-bottom: 0; }
@@ -181,13 +181,13 @@ textarea { resize: vertical; }
 .chapter-actions { display: flex; gap: 18px; margin-top: 15px; }
 .rewrite-row { display: flex; gap: 8px; margin-top: 12px; }
 .rewrite-row textarea { flex: 1; min-height: 55px; border: 1px solid var(--line-dark); padding: 9px; background: var(--paper); font-size: 12px; }
-.progress-strip { width: min(760px, 100%); margin: 9px auto; border-top: 1px solid var(--clay); border-bottom: 1px solid var(--clay); padding: 10px 2px 3px; color: var(--clay); font-size: 12px; }
+.progress-strip { width: 100%; min-width: 0; margin: 9px 0; border-top: 1px solid var(--clay); border-bottom: 1px solid var(--clay); padding: 10px 2px 3px; color: var(--clay); font-size: 12px; }
 .progress-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 0 2px; }
 .progress-count { color: var(--faint); font-size: 9px; }
 .progress-strip .research-activity { border-bottom: 0; }
 .recent-activities { margin-top: 3px; border-top: 1px solid var(--line); }
 .recent-activities .research-activity { opacity: .72; }
-.composer { width: min(760px, 100%); margin: 12px auto 0; border: 1px solid var(--line-dark); background: var(--paper); }
+.composer { width: 100%; min-width: 0; margin: 12px 0 0; border: 1px solid var(--line-dark); background: var(--paper); }
 .composer-label { display: flex; justify-content: space-between; padding: 9px 11px 5px; color: var(--faint); font-size: 9px; letter-spacing: .07em; }
 .composer textarea { display: block; width: 100%; min-height: 54px; border: 0; outline: 0; padding: 3px 11px; background: transparent; color: var(--ink); font-size: 14px; line-height: 1.5; }
 .composer textarea::placeholder { color: var(--faint); }
@@ -204,7 +204,7 @@ textarea { resize: vertical; }
 .inspector-empty { display: flex; flex-direction: column; align-items: center; gap: 9px; margin: auto 20px; color: var(--muted); text-align: center; font-size: 12px; line-height: 1.5; }
 .inspector-empty svg { color: var(--clay); }
 .inspector-empty strong { color: var(--ink); font-size: 14px; }
-.evidence-content, .trace-content { min-height: 0; overflow-y: auto; }
+.evidence-content, .trace-content { flex: 1 1 auto; width: 100%; min-width: 0; min-height: 0; overflow-y: auto; }
 .source-heading { display: flex; align-items: center; gap: 9px; padding: 5px 0 15px; }
 .source-heading > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .source-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }

@@ -51,11 +51,21 @@ const STATUS_LABEL: Record<Turn["status"], string> = {
 
 const DEFAULT_INSPECTOR_WIDTH = 322;
 const MIN_INSPECTOR_WIDTH = 280;
-const MAX_INSPECTOR_WIDTH = 520;
+const MAX_INSPECTOR_WIDTH = 960;
+const INSPECTOR_RESIZE_HANDLE_WIDTH = 12;
+const MIN_RESEARCH_WIDTH = 520;
 const INSPECTOR_WIDTH_STORAGE_KEY = "pageindex.inspector-width";
 
+function maxInspectorWidth(viewportWidth = typeof window === "undefined" ? 1440 : window.innerWidth): number {
+  const sessionsWidth = viewportWidth <= 1120 ? 240 : 272;
+  return Math.max(
+    MIN_INSPECTOR_WIDTH,
+    Math.min(MAX_INSPECTOR_WIDTH, viewportWidth - sessionsWidth - MIN_RESEARCH_WIDTH - INSPECTOR_RESIZE_HANDLE_WIDTH),
+  );
+}
+
 function clampInspectorWidth(value: number): number {
-  return Math.min(MAX_INSPECTOR_WIDTH, Math.max(MIN_INSPECTOR_WIDTH, value));
+  return Math.min(maxInspectorWidth(), Math.max(MIN_INSPECTOR_WIDTH, value));
 }
 
 function loadInspectorWidth(): number {
@@ -91,6 +101,7 @@ function WorkspaceApp() {
   const setActive = useWorkspaceStore((state) => state.setActive);
   const [inspectorWidth, setInspectorWidth] = useState(loadInspectorWidth);
   const [resizeStart, setResizeStart] = useState<{ clientX: number; width: number } | null>(null);
+  const inspectorMaxWidth = maxInspectorWidth();
 
   const bootstrap = useQuery({ queryKey: ["bootstrap"], queryFn: api.bootstrap });
   const conversations = bootstrap.data?.conversations ?? [];
@@ -147,6 +158,12 @@ function WorkspaceApp() {
       // Local storage can be unavailable in privacy-restricted browsers.
     }
   }, [inspectorWidth]);
+
+  useEffect(() => {
+    const clampForViewport = () => setInspectorWidth((value) => clampInspectorWidth(value));
+    window.addEventListener("resize", clampForViewport);
+    return () => window.removeEventListener("resize", clampForViewport);
+  }, []);
 
   useEffect(() => {
     if (!resizeStart) return;
@@ -240,7 +257,7 @@ function WorkspaceApp() {
             aria-label="调整检查器宽度"
             aria-orientation="vertical"
             aria-valuemin={MIN_INSPECTOR_WIDTH}
-            aria-valuemax={MAX_INSPECTOR_WIDTH}
+            aria-valuemax={inspectorMaxWidth}
             aria-valuenow={inspectorWidth}
             title="拖动调整检查器宽度"
             tabIndex={0}
@@ -250,7 +267,7 @@ function WorkspaceApp() {
               if (event.key === "ArrowLeft") nextWidth = inspectorWidth + 16;
               if (event.key === "ArrowRight") nextWidth = inspectorWidth - 16;
               if (event.key === "Home") nextWidth = MIN_INSPECTOR_WIDTH;
-              if (event.key === "End") nextWidth = MAX_INSPECTOR_WIDTH;
+              if (event.key === "End") nextWidth = inspectorMaxWidth;
               if (nextWidth !== null) {
                 event.preventDefault();
                 setInspectorWidth(clampInspectorWidth(nextWidth));
