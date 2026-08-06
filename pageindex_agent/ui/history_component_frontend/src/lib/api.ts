@@ -50,12 +50,24 @@ export type Message = {
   createdAt: string;
 };
 
+export type ResearchLocator = {
+  documents?: string[];
+  pages?: number[];
+  lineRanges?: Array<{ start: number; end: number }>;
+  sourceKinds?: string[];
+};
+
 export type ProgressEvent = {
   kind: string;
   message: string;
   toolName?: string | null;
+  objective?: string | null;
+  locator?: ResearchLocator;
   effect?: Record<string, unknown>;
+  observationCount?: number;
+  budget?: Record<string, unknown>;
   errorCode?: string | null;
+  retryable?: boolean | null;
 };
 
 export type Failure = {

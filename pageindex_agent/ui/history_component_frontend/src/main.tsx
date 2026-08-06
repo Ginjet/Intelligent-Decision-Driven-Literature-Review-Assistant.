@@ -13,6 +13,7 @@ import {
   GripVertical,
   History,
   LoaderCircle,
+  MapPin,
   Menu,
   MoreHorizontal,
   Pause,
@@ -24,6 +25,7 @@ import {
   Settings2,
   ShieldAlert,
   Sparkles,
+  Target,
   Trash2,
   X,
 } from "lucide-react";
@@ -32,9 +34,9 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, useSearchParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, ApiError, commandId, type Citation, type Conversation, type Document, type Message, type Turn, type WorkspaceEvent } from "./lib/api";
+import { api, ApiError, commandId, type Citation, type Conversation, type Document, type Message, type ProgressEvent, type ResearchLocator, type Turn, type WorkspaceEvent } from "./lib/api";
 import { connectResearchStream } from "./lib/sse";
-import { progressFromEvents, useWorkspaceStore } from "./state/workspaceStore";
+import { progressEventFromWorkspaceEvent, progressFromEvents, useWorkspaceStore } from "./state/workspaceStore";
 import "./styles.css";
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 5_000, retry: 1 } } });
@@ -407,7 +409,7 @@ function TurnChapter({ turn, onCitation, onError }: { turn: Turn; onCitation: (c
   return <article className={`turn-chapter turn-${turn.status}`} id={turn.turnId}>
     <div className="chapter-meta"><span className="chapter-number">{String(turn.turnNumber).padStart(2, "0")}</span><span className="mono">{turn.startedAt.slice(0, 10)}</span><span className={`status-chip status-chip-${turn.status}`}>{STATUS_LABEL[turn.status]}</span>{turn.retryOfTurnId && <span className="mono">RETRY</span>}<span className="chapter-rule" /></div>
     <h3>{userMessage?.content ?? "问题内容不可用"}</h3>
-    {turn.progressEvents.length > 0 && <details className="progress-details"><summary><span><ChevronDown size={14} />研究过程</span><span className="mono">{turn.progressEvents.length} EVENTS</span></summary><ol>{turn.progressEvents.map((event, index) => <li key={`${turn.turnId}-${index}`}><span className={`event-marker marker-${event.kind}`} />{event.message}</li>)}</ol></details>}
+    {turn.progressEvents.length > 0 && <details className="progress-details" open><summary><span><ChevronDown size={14} />研究过程</span><span className="mono">{turn.progressEvents.length} STEPS</span></summary><div className="activity-timeline">{turn.progressEvents.map((event, index) => <ProgressActivity event={event} key={`${turn.turnId}-${index}`} sequence={index + 1} compact />)}</div></details>}
     {answer ? <div className="answer-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer.content}</ReactMarkdown>{answer.citations.length > 0 && <div className="citation-row">{answer.citations.map((citation) => <CitationButton citation={citation} key={citation.citationId} onClick={() => onCitation(citation)} />)}</div>}</div> : turn.failure ? <div className="failure-block" role="alert"><ShieldAlert size={17} /><div><strong>{turn.failure.failureCode}</strong><p>{turn.failure.publicMessage}</p></div></div> : turn.status === "running" ? <div className="answer-placeholder"><LoaderCircle className="spin" size={18} /><span>正在整理来源并校验答案</span></div> : null}
     <div className="chapter-actions">{turn.status === "running" && <button className="text-button" onClick={() => void command("pause")} type="button"><Pause size={14} />暂停</button>}{turn.status === "paused" && <button className="text-button" onClick={() => void command("resume")} type="button"><Play size={14} />继续</button>}{["failed", "interrupted"].includes(turn.status) && turn.failure?.retryable && <button className="text-button" onClick={() => void command("retry")} type="button"><RotateCcw size={14} />新尝试</button>}{["paused", "failed", "interrupted", "completed"].includes(turn.status) && <button className="text-button" onClick={() => setRewriting((value) => !value)} type="button"><Pencil size={14} />重写</button>}</div>
     {rewriting && <div className="rewrite-row"><textarea aria-label="重写问题" onChange={(event) => setRewriteText(event.target.value)} placeholder="改写这一轮的问题" value={rewriteText} /><button className="primary-button" disabled={!rewriteText.trim()} onClick={() => void rewrite()} type="button"><Send size={14} />提交重写</button></div>}
@@ -419,16 +421,96 @@ function CitationButton({ citation, onClick }: { citation: Citation; onClick: ()
   return <button className={`citation-button citation-${citation.availability}`} aria-label={`${citation.citationId} ${citation.documentName} ${label}`} onClick={onClick} title={`${citation.documentName} · ${label} · ${citation.availability}`} type="button"><span>[{citation.citationId.replace("cite_", "")}]</span>{label}</button>;
 }
 
-function ProgressStrip({ events }: { events: WorkspaceEvent[] }) { const progress = progressFromEvents(events); return <div className="progress-strip" aria-live="polite"><LoaderCircle className="spin" size={16} /><div><span>{progress.at(-1)?.message ?? "研究进行中"}</span><small className="mono">{events.at(-1)?.event?.toUpperCase()} · {events.at(-1)?.seq?.toString().padStart(3, "0")}</small></div></div>; }
+const EVENT_LABEL: Record<string, string> = {
+  phase: "规划",
+  action: "执行动作",
+  evidence: "获得证据",
+  checkpoint: "定位进展",
+  output: "整理结果",
+  complete: "完成",
+  error: "需要调整",
+};
+
+const TOOL_LABEL: Record<string, string> = {
+  search: "检索",
+  continue_result: "展开检索",
+  inspect: "结构定位",
+  read_text: "读取原文",
+  locate_page: "定位页面",
+  view_page: "查看页面",
+  view_asset: "查看图表",
+  manage_research_ledger: "更新研究清单",
+  record_visual_findings: "记录视觉发现",
+};
+
+function formatLocator(locator?: ResearchLocator): string[] {
+  if (!locator) return [];
+  const facts: string[] = [];
+  const document = locator.documents?.[0];
+  if (document) facts.push(document);
+  const pages = locator.pages?.filter((page) => Number.isInteger(page) && page > 0) ?? [];
+  if (pages.length) facts.push(pages.length === 1 ? `第 ${pages[0]} 页` : `第 ${pages.slice(0, 3).join("、")} 页`);
+  const lineRange = locator.lineRanges?.[0];
+  if (lineRange && lineRange.start > 0 && lineRange.end >= lineRange.start) facts.push(`第 ${lineRange.start}-${lineRange.end} 行`);
+  return facts;
+}
+
+function activityFacts(event: ProgressEvent): string[] {
+  const facts = formatLocator(event.locator);
+  const effect = event.effect ?? {};
+  const newNavigation = typeof effect.new_navigation === "number" ? effect.new_navigation : 0;
+  const newHandles = typeof effect.new_actionable_handles === "number" ? effect.new_actionable_handles : 0;
+  if ((event.observationCount ?? 0) > 0) facts.push(`${event.observationCount} 条可引用证据`);
+  else if (newNavigation > 0 || newHandles > 0) facts.push(`${newNavigation || newHandles} 个新定位`);
+  const noProgress = event.budget?.no_progress_streak;
+  if (typeof noProgress === "number" && noProgress > 0) facts.push(`无进展 ${noProgress} 次`);
+  return facts;
+}
+
+function ProgressActivity({ event, compact = false, active = false, sequence }: { event: ProgressEvent; compact?: boolean; active?: boolean; sequence?: number }) {
+  const facts = activityFacts(event);
+  const hasObjectiveInMessage = Boolean(event.objective && event.message.includes(event.objective));
+  return <div className={`research-activity ${compact ? "is-compact" : ""} ${active ? "is-active" : ""}`}>
+    <span className={`event-marker marker-${event.kind}`} />
+    <div className="activity-body">
+      <div className="activity-heading"><strong>{event.message}</strong><span className="activity-kind">{EVENT_LABEL[event.kind] ?? event.kind}</span></div>
+      {event.objective && !hasObjectiveInMessage && <p className="activity-objective">目的：{event.objective}</p>}
+      {(event.toolName || facts.length > 0 || event.errorCode) && <div className="activity-facts">
+        {event.toolName && <span className="activity-fact activity-tool">{TOOL_LABEL[event.toolName] ?? event.toolName}</span>}
+        {facts.map((fact) => <span className="activity-fact" key={fact}><MapPin size={11} />{fact}</span>)}
+        {event.errorCode && <span className="activity-fact activity-error">{event.errorCode}</span>}
+      </div>}
+    </div>
+    {sequence !== undefined && <span className="mono activity-sequence">{String(sequence).padStart(2, "0")}</span>}
+  </div>;
+}
+
+function ProgressStrip({ events }: { events: WorkspaceEvent[] }) {
+  const progress = progressFromEvents(events);
+  const current = progress.at(-1);
+  if (!current) return null;
+  const previous = progress.slice(-4, -1).reverse();
+  return <section className="progress-strip" aria-live="polite" aria-label="当前研究活动">
+    <div className="progress-header"><span className="section-kicker"><Target size={13} />当前研究动作</span><span className="mono progress-count">{progress.length} STEPS · {events.at(-1)?.seq?.toString().padStart(3, "0")}</span></div>
+    <ProgressActivity event={current} active />
+    {previous.length > 0 && <div className="recent-activities">{previous.map((event, index) => <ProgressActivity event={event} key={`${event.kind}-${index}`} compact />)}</div>}
+  </section>;
+}
 
 function InspectorPanel({ activeTurnId, onError }: { activeTurnId: string | null; onError: (error: ApiError) => void }) {
   const mode = useWorkspaceStore((state) => state.inspectorMode);
   const citation = useWorkspaceStore((state) => state.selectedCitation);
+  const liveEvents = useWorkspaceStore((state) => state.events);
   const setMode = useWorkspaceStore((state) => state.setInspectorMode);
   const trace = useQuery({ queryKey: ["trace", activeTurnId], queryFn: () => api.trace(activeTurnId!), enabled: Boolean(activeTurnId && mode === "trace") });
   const preview = useQuery({ queryKey: ["preview", citation?.citationId], queryFn: () => api.preview(citation!.citationId), enabled: Boolean(citation && mode === "evidence") });
   const exportTrace = async () => { if (!activeTurnId) return; try { await api.exportTrace(activeTurnId); } catch (cause) { onError(asApiError(cause)); } };
-  return <div className="inspector-panel"><div className="inspector-header"><div><p className="eyebrow">INSPECTOR</p><h2>{citation ? citation.citationId : "检查器"}</h2></div><button className="icon-button subtle" aria-label="关闭检查器" title="关闭检查器" onClick={() => useWorkspaceStore.getState().selectCitation(null)} type="button"><X size={16} /></button></div><div className="segmented-control" role="tablist"><button className={mode === "evidence" ? "is-active" : ""} onClick={() => setMode("evidence")} role="tab" type="button"><BookOpen size={14} />证据</button><button className={mode === "trace" ? "is-active" : ""} onClick={() => setMode("trace")} role="tab" type="button"><History size={14} />Trace</button></div>{mode === "evidence" ? <EvidencePreview citation={citation} data={preview.data} isLoading={preview.isLoading} error={preview.error} /> : <TracePreview activeTurnId={activeTurnId} data={trace.data} isLoading={trace.isLoading} onExport={() => void exportTrace()} />}</div>;
+  const mergedTrace = useMemo(() => {
+    const byId = new Map((trace.data?.items ?? []).map((event) => [event.id, event]));
+    liveEvents.forEach((event) => byId.set(event.id, event));
+    return trace.data ? { ...trace.data, items: [...byId.values()].sort((left, right) => left.seq - right.seq) } : liveEvents.length > 0 ? { items: liveEvents, redacted: true } : undefined;
+  }, [liveEvents, trace.data]);
+  return <div className="inspector-panel"><div className="inspector-header"><div><p className="eyebrow">INSPECTOR</p><h2>{citation ? citation.citationId : mode === "trace" ? "研究轨迹" : "检查器"}</h2></div><button className="icon-button subtle" aria-label="关闭检查器" title="关闭检查器" onClick={() => useWorkspaceStore.getState().selectCitation(null)} type="button"><X size={16} /></button></div><div className="segmented-control" role="tablist"><button className={mode === "evidence" ? "is-active" : ""} onClick={() => setMode("evidence")} role="tab" type="button"><BookOpen size={14} />证据</button><button className={mode === "trace" ? "is-active" : ""} onClick={() => setMode("trace")} role="tab" type="button"><History size={14} />Trace</button></div>{mode === "evidence" ? <EvidencePreview citation={citation} data={preview.data} isLoading={preview.isLoading} error={preview.error} /> : <TracePreview activeTurnId={activeTurnId} data={mergedTrace} isLoading={trace.isLoading && !liveEvents.length} onExport={() => void exportTrace()} />}</div>;
 }
 
 function EvidencePreview({ citation, data, isLoading, error }: { citation: Citation | null; data?: Record<string, unknown>; isLoading: boolean; error: Error | null }) {
@@ -445,7 +527,22 @@ function TracePreview({ activeTurnId, data, isLoading, onExport }: { activeTurnI
   const items = useMemo(() => filter === "all" ? data?.items ?? [] : (data?.items ?? []).filter((item) => item.event === filter), [data?.items, filter]);
   if (!activeTurnId) return <div className="inspector-empty"><History size={25} /><strong>没有活动轮次</strong><span>完成研究后可以查看公开执行轨迹。</span></div>;
   if (isLoading) return <div className="loading-state compact"><LoaderCircle className="spin" size={20} /><span>正在读取 Trace</span></div>;
-  return <div className="trace-content"><div className="trace-toolbar"><span className="mono">{items.length} EVENTS</span><div className="trace-actions"><select aria-label="过滤 Trace" onChange={(event) => setFilter(event.target.value)} value={filter}><option value="all">全部</option><option value="phase">Phase</option><option value="action">Action</option><option value="evidence">Evidence</option><option value="error">Error</option></select><button className="text-button" onClick={onExport} type="button"><Archive size={14} />导出</button></div></div>{items.map((item) => <div className="trace-item" key={item.id}><span className={`event-marker marker-${item.event}`} /><div><strong>{item.event}</strong><p>{typeof item.data.message === "string" ? item.data.message : item.data.status ?? "公开状态事件"}</p></div><span className="mono">{String(item.seq).padStart(3, "0")}</span></div>)}</div>;
+  return <div className="trace-content"><div className="trace-toolbar"><span className="mono">{items.length} EVENTS</span><div className="trace-actions"><select aria-label="过滤 Trace" onChange={(event) => setFilter(event.target.value)} value={filter}><option value="all">全部</option><option value="phase">规划</option><option value="action">动作</option><option value="evidence">证据</option><option value="checkpoint">定位进展</option><option value="output">结果</option><option value="error">错误</option></select><button className="text-button" onClick={onExport} type="button"><Archive size={14} />导出</button></div></div>{items.map((item) => <TraceEventCard event={item} key={item.id} />)}</div>;
+}
+
+function TraceEventCard({ event }: { event: WorkspaceEvent }) {
+  const progress = progressEventFromWorkspaceEvent(event);
+  const facts = activityFacts(progress);
+  return <details className="trace-item" open={event.event === "action"}>
+    <summary className="trace-summary"><span className={`event-marker marker-${event.event}`} /><div><strong>{EVENT_LABEL[event.event] ?? event.event}</strong><p>{progress.message}</p></div><span className="mono">{String(event.seq).padStart(3, "0")}</span></summary>
+    <div className="trace-detail">
+      {progress.objective && <p><b>研究目的</b>{progress.objective}</p>}
+      {progress.toolName && <p><b>工具</b>{TOOL_LABEL[progress.toolName] ?? progress.toolName}</p>}
+      {facts.length > 0 && <p className="trace-location"><b>位置 / 结果</b><span>{facts.join(" · ")}</span></p>}
+      {progress.errorCode && <p className="activity-error"><b>错误</b>{progress.errorCode}</p>}
+      <small>仅显示公开研究摘要，不包含内部思维链。</small>
+    </div>
+  </details>;
 }
 
 function DocumentsPanel({ documents, onUpload, onDelete, onDeleteMany }: { documents: Document[]; onUpload: (file: File) => Promise<void>; onDelete: (id: string) => Promise<void>; onDeleteMany: (ids: string[]) => Promise<void> }) {
