@@ -27,11 +27,12 @@ def test_prompt_projects_question_context_scope_state_capabilities_and_budget():
     )
     context = ResearchContext.create(request).model_context()
     prompt = decision_prompt(request, context, must_finalize=False)
-    assert '"question": "What is on page 2?"' in prompt
-    for section in ("recent_context", "scope", "research_state", "capabilities", "budget"):
+    assert '"raw_question": "What is on page 2?"' in prompt
+    for section in ("conversation_history", "allowed_scope", "current_turn", "research_state", "capabilities", "budget"):
         assert section in prompt
     assert "data_base64" not in prompt
     assert "document_revision" not in prompt
+    assert "scope_fingerprint" in prompt
 
 
 def test_budget_state_is_explicit_in_finalize_prompt():

@@ -636,6 +636,11 @@ def _history_context(request: TurnRequest) -> tuple[dict[str, Any], set[str]]:
                 "assistant_message_id": assistant_id,
                 "user": turn.user_content,
                 "assistant": turn.assistant_content,
+                "resolved_context": (
+                    turn.resolved_context.model_dump(mode="json")
+                    if turn.resolved_context is not None
+                    else None
+                ),
                 "citation_locators": [
                     citation.model_dump(mode="json") for citation in turn.citations
                 ],
@@ -730,6 +735,20 @@ class ResearchContext:
         if self.continuations is None:
             return ""
         return self.continuations.revision_fingerprint
+
+    @property
+    def active_document_ids(self) -> list[str]:
+        resolved = self.request.resolved_context
+        selected = (
+            set(resolved.active_document_ids)
+            if resolved is not None
+            else set(self.request.scope_doc_ids)
+        )
+        return [
+            doc_id
+            for doc_id in self.request.scope_doc_ids
+            if doc_id in selected and doc_id in self.refs.scope_doc_ids
+        ]
 
     def create_result_set(
         self,
@@ -873,22 +892,41 @@ class ResearchContext:
         return created
 
     def model_context(self) -> dict[str, Any]:
+        documents = [
+            {
+                "doc_id": document.doc_id,
+                "doc_name": document.doc_name,
+                "document_type": document.document_type,
+                "page_count": document.page_count,
+                "line_count": document.line_count,
+            }
+            for doc_id in self.request.scope_doc_ids
+            if (document := self.documents_by_id.get(doc_id)) is not None
+            and document.doc_id in self.refs.scope_doc_ids
+        ]
+        allowed_scope = {
+            "scope_fingerprint": self.scope_fingerprint,
+            "documents": documents,
+        }
+        current_turn = {
+            "turn_id": self.request.turn_id,
+            "user_message_id": self.request.user_message_id,
+            "raw_question": self.request.question,
+            "resolved_context": (
+                self.request.resolved_context.model_dump(mode="json")
+                if self.request.resolved_context is not None
+                else None
+            ),
+        }
         return {
+            # Keep legacy keys for in-process test and compatibility sessions.
+            # Provider requests use the append-only sections below.
             "question": self.request.question,
             "recent_context": self.recent_context,
-            "scope": {
-                "documents": [
-                    {
-                        "doc_id": document.doc_id,
-                        "doc_name": document.doc_name,
-                        "document_type": document.document_type,
-                        "page_count": document.page_count,
-                        "line_count": document.line_count,
-                    }
-                    for document in self.documents_by_id.values()
-                    if document.doc_id in self.refs.scope_doc_ids
-                ]
-            },
+            "scope": allowed_scope,
+            "conversation_history": self.recent_context,
+            "allowed_scope": allowed_scope,
+            "current_turn": current_turn,
             "research_state": {
                 "objectives": self.objectives[-5:],
                 "observations": self.observations.context(),
@@ -944,7 +982,7 @@ class TurnEnvelope(FrozenStateModel):
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
     protocol_version: str = "research-function-loop.v2"
-    prompt_version: str = "research-prompt.v3"
+    prompt_version: str = "research-prompt.v4"
     tool_schema_version: str = "research-tools.v3"
 
 

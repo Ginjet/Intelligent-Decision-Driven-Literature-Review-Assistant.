@@ -238,7 +238,13 @@ class AgentApplicationService:
                     )
                     resolved_context = fallback
                     resolution_source = "rules"
-                    if self.context_resolver is not None:
+                    if (
+                        self.context_resolver is not None
+                        and (
+                            fallback.confidence < 0.9
+                            or fallback.ambiguity is not None
+                        )
+                    ):
                         try:
                             candidate = self.context_resolver(
                                 conversation_id=turn.conversation_id,

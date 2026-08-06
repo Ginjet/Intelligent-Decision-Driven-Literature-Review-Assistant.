@@ -33,6 +33,11 @@ same read tool with its handle and stop only after the reported coverage is suff
 When a tool returns an error, follow its error code and change the locator or tool;
 never repeat the same invalid call. If no evidence was obtained, do not answer a
 document fact.
+Treat allowed_scope only as a permission boundary. Use current_turn.resolved_context as
+the semantic interpretation of the user's request. Research only active_document_ids
+unless the resolved question explicitly includes multiple documents. A correction or
+follow-up with one active document must never be broadened to every allowed document.
+If resolved_context.ambiguity is non-null, ask its clarification question before research.
 Use history_recall only for what a listed history message already said, and cite its
 history_message_ids instead of PageIndex evidence. Use context_only only for a direct
 answer supported by the current question or public context; it must not claim a document,
@@ -44,7 +49,11 @@ markup, or image bytes."""
 RESEARCH_FUNCTION_PROMPT = """You are the research agent for one frozen document scope.
 Use native function calls for every action. Every tool objective is a public progress
 summary, not a place for hidden reasoning: keep it concise, in the user's language,
-and describe only the information being sought. Maintain a mandatory flat Research Ledger
+and describe only the information being sought. Treat allowed_scope only as a permission
+boundary and current_turn.resolved_context as the authoritative current focus. Build
+Research Ledger items from resolved_question and research only active_document_ids. Never
+broaden a singular correction or follow-up to all documents. If ambiguity is non-null,
+request clarification before creating research items. Maintain a mandatory flat Research Ledger
 with user_constraint and research_item entries before terminal submission. You may create
 or revise it, add or split/merge/replace flat items, and record audit events, but never silently
 remove an item already declared. Every item must reach terminal lifecycle with exactly one
@@ -83,9 +92,14 @@ def decision_prompt(request: TurnRequest, context: dict[str, Any], *, must_final
     """Project only the semantic sections the model needs for its next action."""
 
     projection = {
-        "question": request.question,
-        "recent_context": context.get("recent_context", {}),
-        "scope": context.get("scope", {}),
+        "allowed_scope": context.get("allowed_scope", context.get("scope", {})),
+        "conversation_history": context.get(
+            "conversation_history", context.get("recent_context", {})
+        ),
+        "current_turn": context.get(
+            "current_turn",
+            {"raw_question": request.question, "resolved_context": None},
+        ),
         "research_state": context.get("research_state", {}),
         "capabilities": context.get("capabilities", {}),
         "budget": context.get("budget", {}),

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from pageindex_agent.config import ModelProfile
-from pageindex_agent.domain import DocumentSummary, ResearchLimits, TurnRequest
+from pageindex_agent.domain import DocumentSummary, RecentTurn, ResolvedTurnContext, ResearchLimits, TurnRequest
 from pageindex_agent.infrastructure.model_adapter import ModelTurnSession
 from pageindex_agent.infrastructure.openai_transport import OpenAITransport
 from pageindex_agent.model_contracts import ModelFunctionCall, ModelStep, ModelStepInput, ModelToolOutput, ModelUsage
@@ -391,6 +392,102 @@ def test_model_session_preserves_all_native_function_calls():
     step = session.next_step(ModelStepInput())
 
     assert [call.call_id for call in step.function_calls] == ["call_1", "call_2"]
+
+
+def test_model_session_keeps_completed_turns_as_an_exact_append_only_prefix():
+    first_context = ResolvedTurnContext(
+        dialogue_act="new_topic",
+        resolved_question="What is the method?",
+        active_document_ids=["doc_1"],
+        active_topic="method",
+        confidence=1.0,
+    )
+    first = RecentTurn(
+        turn_id="turn_1",
+        user_message_id="msg_user_1",
+        assistant_message_id="msg_assistant_1",
+        user_content="What is the method?",
+        assistant_content="The method is X.",
+        resolved_context=first_context,
+    )
+    second_context = ResolvedTurnContext(
+        dialogue_act="follow_up",
+        resolved_question="notes: What evidence supports it?",
+        active_document_ids=["doc_1"],
+        active_topic="supporting evidence",
+        antecedent_turn_id="turn_1",
+        confidence=0.95,
+    )
+    second_request = _request().model_copy(
+        update={
+            "turn_id": "turn_2",
+            "user_message_id": "msg_user_2",
+            "question": "What evidence supports it?",
+            "recent_turns": [first],
+            "public_history": [first],
+            "resolved_context": second_context,
+        }
+    )
+    profile = ModelProfile(model="model")
+    second_session = ModelTurnSession(
+        OpenAITransport(profile, "key", client=SimpleNamespace(responses=CaptureResponses())),
+        profile,
+    )
+    second_session.configure_turn(
+        second_request,
+        ResearchContext.create(second_request).model_context(),
+        tools=[],
+    )
+
+    second = RecentTurn(
+        turn_id="turn_2",
+        user_message_id="msg_user_2",
+        assistant_message_id="msg_assistant_2",
+        user_content="What evidence supports it?",
+        assistant_content="Page 3 supports it.",
+        resolved_context=second_context,
+    )
+    third_context = second_context.model_copy(
+        update={
+            "resolved_question": "notes: Which table shows it?",
+            "active_topic": "supporting table",
+            "antecedent_turn_id": "turn_2",
+        }
+    )
+    third_request = _request().model_copy(
+        update={
+            "turn_id": "turn_3",
+            "user_message_id": "msg_user_3",
+            "question": "Which table shows it?",
+            "recent_turns": [first, second],
+            "public_history": [first, second],
+            "resolved_context": third_context,
+        }
+    )
+    third_session = ModelTurnSession(
+        OpenAITransport(profile, "key", client=SimpleNamespace(responses=CaptureResponses())),
+        profile,
+    )
+    third_session.configure_turn(
+        third_request,
+        ResearchContext.create(third_request).model_context(),
+        tools=[],
+    )
+
+    assert third_session._base_input[: len(second_session._base_input)] == second_session._base_input
+    assert third_session._prompt_cache_key == second_session._prompt_cache_key
+    payload_types = [
+        json.loads(item["content"][0]["text"])["type"]
+        for item in third_session._base_input
+    ]
+    assert payload_types == [
+        "allowed_scope",
+        "user_turn",
+        "assistant_turn",
+        "user_turn",
+        "assistant_turn",
+        "user_turn",
+    ]
 
 
 def test_formal_nested_tool_schemas_are_strict_and_explicit():

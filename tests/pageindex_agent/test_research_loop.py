@@ -109,7 +109,7 @@ def test_multiple_independent_calls_are_serial_and_dependency_is_deferred():
 def test_prompt_has_semantic_sections_and_no_planner_path():
     request = TurnRequest(turn_id="t", conversation_id="c", question="q", scope_doc_ids=["doc_1"])
     prompt = decision_prompt(request, {"recent_context": {}, "scope": {}, "research_state": {}, "capabilities": {}, "budget": {}}, must_finalize=False)
-    assert '"question": "q"' in prompt
+    assert '"raw_question": "q"' in prompt
     assert "research_state" in prompt
     assert "budget" in prompt
     assert "QueryPlan" not in RESEARCH_DECISION_PROMPT

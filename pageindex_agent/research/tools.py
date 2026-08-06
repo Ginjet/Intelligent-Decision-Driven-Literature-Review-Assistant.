@@ -465,9 +465,14 @@ class ResearchTools:
         if isinstance(value, str) and value.strip():
             if value not in self.context.refs.scope_doc_ids:
                 raise ResearchContractError("scope_violation", "The document is outside the frozen document scope.")
+            if value not in self.context.active_document_ids:
+                raise ResearchContractError(
+                    "scope_violation",
+                    "The document is outside the current resolved document focus.",
+                )
             return value
-        if len(self.context.refs.scope_doc_ids) == 1:
-            return next(iter(self.context.refs.scope_doc_ids))
+        if len(self.context.active_document_ids) == 1:
+            return self.context.active_document_ids[0]
         raise ResearchContractError("document_ambiguous", "A document must be identified before reading this coordinate.")
 
     def _ref(self, arguments: Mapping[str, Any], *, doc_id: str | None = None, **locator: Any) -> dict[str, Any]:
@@ -613,7 +618,7 @@ class ResearchTools:
         try:
             if name == "search":
                 query = arguments.get("query")
-                return (name, str(query).strip(), tuple(sorted(self.context.refs.scope_doc_ids))) if isinstance(query, str) and query.strip() else None
+                return (name, str(query).strip(), tuple(self.context.active_document_ids)) if isinstance(query, str) and query.strip() else None
             handles = self._validate_selectors(arguments, name) if name != "search" else []
             if handles:
                 records = self.context.handles.resolve_many(handles)
@@ -661,7 +666,7 @@ class ResearchTools:
                 result_set_id=existing.search_result_set_id,
                 warnings=[{"code": "duplicate_without_progress", "message": "This normalized query already has a local result set.", "retryable": False}],
             ).model_dump(mode="json")
-        payload = self.view.search(query.strip(), list(self.context.refs.scope_doc_ids))
+        payload = self.view.search(query.strip(), self.context.active_document_ids)
         raw_hits = payload.get("node_hits", [])
         document_hits = payload.get("document_hits", [])
         if not isinstance(raw_hits, list) or not isinstance(document_hits, list):

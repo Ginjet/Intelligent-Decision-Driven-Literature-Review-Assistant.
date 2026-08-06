@@ -209,12 +209,18 @@ class OpenAITransport:
         tools: list[dict[str, Any]] | None = None,
         images: list[dict[str, str]] | None = None,
         prompt_cache_key: str | None = None,
+        max_retries_override: int | None = None,
         retry_callback: RetryCallback | None = None,
     ) -> ProviderReply:
         if images and not self.profile.vision:
             raise ProviderError("The active model profile does not support images.")
         last_error: ProviderError | None = None
-        for attempt in range(0, self.max_retries + 1):
+        max_retries = (
+            self.max_retries
+            if max_retries_override is None
+            else max(0, max_retries_override)
+        )
+        for attempt in range(0, max_retries + 1):
             try:
                 return self._complete_once(
                     system_prompt,
@@ -228,15 +234,15 @@ class OpenAITransport:
             except Exception as exc:
                 last_error = _as_provider_error(exc)
                 retry_number = attempt + 1
-                _log_provider_error(last_error, retry_number, self.max_retries)
+                _log_provider_error(last_error, retry_number, max_retries)
             if (
                 last_error is None
                 or not last_error.retryable
-                or retry_number > self.max_retries
+                or retry_number > max_retries
             ):
                 break
             if retry_callback is not None:
-                self._notify_retry(retry_callback, retry_number, self.max_retries, last_error)
+                self._notify_retry(retry_callback, retry_number, max_retries, last_error)
             delay = self.retry_backoff_seconds * (2 ** attempt)
             if delay > 0:
                 time.sleep(delay)

@@ -199,7 +199,7 @@ class ModelTurnSession:
         self._base_input: list[dict[str, Any]] = []
         self._tool_catalog: list[dict[str, Any]] = []
         self._replay_items: list[dict[str, Any]] = []
-        self._prompt_cache_key = "research-function-loop.v3"
+        self._prompt_cache_key = "research-function-loop.v4"
         self._turn_configured = False
         self._pending_call_ids: set[str] = set()
 
@@ -238,21 +238,110 @@ class ModelTurnSession:
     ) -> None:
         """Freeze the public envelope and stable tool catalog for this session."""
 
-        stable = {
-            "question": request.question,
-            "scope_doc_ids": list(request.scope_doc_ids),
-            "documents": [dict(item) for item in context.get("scope", {}).get("documents", [])] if isinstance(context.get("scope"), Mapping) else [],
-            "public_history": context.get("recent_context", {}),
-            "capabilities": context.get("capabilities", {}),
-        }
-        self._base_input = [
-            {
-                "role": "user",
-                "content": [{"type": "input_text", "text": json.dumps(stable, ensure_ascii=False, sort_keys=False, separators=(",", ":"))}],
+        def input_item(role: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                "role": role,
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": json.dumps(
+                            dict(payload),
+                            ensure_ascii=False,
+                            sort_keys=False,
+                            separators=(",", ":"),
+                        ),
+                    }
+                ],
             }
-        ]
+
+        raw_scope = context.get("allowed_scope", context.get("scope", {}))
+        allowed_scope = dict(raw_scope) if isinstance(raw_scope, Mapping) else {}
+        scope_envelope = {
+            "type": "allowed_scope",
+            "conversation_id": request.conversation_id,
+            "scope_doc_ids": list(request.scope_doc_ids),
+            "scope_fingerprint": allowed_scope.get("scope_fingerprint", ""),
+            "documents": [
+                dict(item)
+                for item in allowed_scope.get("documents", [])
+                if isinstance(item, Mapping)
+            ],
+            "capabilities": (
+                dict(context.get("capabilities", {}))
+                if isinstance(context.get("capabilities"), Mapping)
+                else {}
+            ),
+        }
+        base_input = [input_item("user", scope_envelope)]
+        raw_history = context.get(
+            "conversation_history", context.get("recent_context", {})
+        )
+        turns = raw_history.get("turns", []) if isinstance(raw_history, Mapping) else []
+        for raw_turn in turns if isinstance(turns, list) else []:
+            if not isinstance(raw_turn, Mapping):
+                continue
+            base_input.append(
+                input_item(
+                    "user",
+                    {
+                        "type": "user_turn",
+                        "turn_id": raw_turn.get("turn_id", ""),
+                        "user_message_id": raw_turn.get("user_message_id", ""),
+                        "raw_question": raw_turn.get("user", ""),
+                        "resolved_context": raw_turn.get("resolved_context"),
+                    },
+                )
+            )
+            base_input.append(
+                input_item(
+                    "assistant",
+                    {
+                        "type": "assistant_turn",
+                        "turn_id": raw_turn.get("turn_id", ""),
+                        "assistant_message_id": raw_turn.get(
+                            "assistant_message_id", ""
+                        ),
+                        "content": raw_turn.get("assistant", ""),
+                        "citations": [
+                            dict(item)
+                            for item in raw_turn.get("citation_locators", [])
+                            if isinstance(item, Mapping)
+                        ],
+                    },
+                )
+            )
+        raw_current = context.get("current_turn", {})
+        current = dict(raw_current) if isinstance(raw_current, Mapping) else {}
+        base_input.append(
+            input_item(
+                "user",
+                {
+                    "type": "user_turn",
+                    "turn_id": current.get("turn_id", request.turn_id),
+                    "user_message_id": current.get(
+                        "user_message_id", request.user_message_id
+                    ),
+                    "raw_question": current.get("raw_question", request.question),
+                    "resolved_context": current.get("resolved_context"),
+                },
+            )
+        )
+        self._base_input = base_input
         self._tool_catalog = [dict(item) for item in tools]
-        self._prompt_cache_key = prompt_cache_key or f"research-function-loop.v3:{self.profile.model}:{self.profile.prompt_version}:{self.profile.tool_schema_version}:{int(self.profile.vision)}"
+        cache_identity = json.dumps(
+            [
+                request.conversation_id,
+                allowed_scope.get("scope_fingerprint", ""),
+                self.profile.model,
+                self.profile.prompt_version,
+                self.profile.tool_schema_version,
+                int(self.profile.vision),
+            ],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
+        cache_digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()[:24]
+        self._prompt_cache_key = prompt_cache_key or f"research-function-loop.v4:{cache_digest}"
         self._turn_configured = True
 
     def next_step(self, step_input: ModelStepInput) -> ModelStep:
@@ -447,6 +536,7 @@ class ModelAdapter:
                 f"context-resolution.v1:{self.profile.model}:"
                 f"{self.profile.prompt_version}:{digest}"
             ),
+            max_retries_override=0,
         )
         if not isinstance(reply.parsed, Mapping):
             raise InvalidModelOutput("The model returned an invalid context resolution.")

@@ -358,7 +358,6 @@ def context_resolution_payload(
                     "doc_id": item.doc_id,
                     "doc_name": item.doc_name,
                     "doc_description": item.doc_description,
-                    "document_revision": item.document_revision,
                 }
                 for item in documents
             ]
