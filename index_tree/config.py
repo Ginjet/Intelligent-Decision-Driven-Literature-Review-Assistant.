@@ -333,7 +333,7 @@ def _validate_search_values(values: dict[str, Any]) -> None:
 class BackendSettings:
     model: str = ""
     llm_base_url: str = ""
-    llm_wire_api: str = "chat_completions"
+    llm_wire_api: str = "responses"
     llm_reasoning_effort: str = ""
     llm_thinking: str = ""
     llm_store: bool = False
@@ -410,8 +410,10 @@ class BackendSettings:
             "llm_api_key_env",
         ):
             values[key] = _require_string(values, key)
-        if values["llm_wire_api"] != "chat_completions":
-            raise ValueError("llm_wire_api must be 'chat_completions'")
+        if values["llm_wire_api"] not in {"chat_completions", "responses"}:
+            raise ValueError(
+                "llm_wire_api must be 'chat_completions' or 'responses'"
+            )
         values["llm_thinking"] = values["llm_thinking"].casefold()
         if values["llm_thinking"] not in {"", "enabled", "disabled"}:
             raise ValueError("llm_thinking must be empty, 'enabled', or 'disabled'")

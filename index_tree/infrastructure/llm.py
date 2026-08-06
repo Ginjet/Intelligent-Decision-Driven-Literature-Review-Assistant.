@@ -21,6 +21,32 @@ from ..observability import record_current_event
 
 litellm.drop_params = True
 
+# This gateway rejects the OpenAI SDK default User-Agent, while accepting an
+# explicit application identifier. Keep the value shared with the Agent path.
+_APPLICATION_USER_AGENT = "pageindex-agent/0.1"
+_STRICT_RESULT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "result": {
+            "type": "string",
+            "description": "The requested text or serialized JSON result.",
+        }
+    },
+    "required": ["result"],
+    "additionalProperties": False,
+}
+
+
+def _strict_result_format() -> dict[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "pageindex_enrichment_result",
+            "schema": _STRICT_RESULT_SCHEMA,
+            "strict": True,
+        },
+    }
+
 
 def _llm_runtime_profile() -> dict[str, object]:
     settings = load_settings()
@@ -37,6 +63,7 @@ def _llm_runtime_profile() -> dict[str, object]:
         )
     return {
         "base_url": settings.llm_base_url or None,
+        "wire_api": getattr(settings, "llm_wire_api", "chat_completions"),
         "reasoning_effort": settings.llm_reasoning_effort or None,
         "thinking": settings.llm_thinking or None,
         "store": settings.llm_store,
@@ -60,6 +87,7 @@ def _chat_completion_kwargs(
         kwargs["store"] = True
     if max_output_tokens is not None:
         kwargs["max_tokens"] = max_output_tokens
+    kwargs["response_format"] = _strict_result_format()
     return kwargs
 
 
@@ -71,6 +99,7 @@ def _openai_client(profile: Mapping[str, object]) -> OpenAI:
         base_url=base_url if isinstance(base_url, str) and base_url else None,
         timeout=float(profile["timeout"]),
         max_retries=0,
+        default_headers={"User-Agent": _APPLICATION_USER_AGENT},
     )
 
 
@@ -91,6 +120,70 @@ def _chat_completion_content(response: object) -> tuple[str, str]:
         else "finished"
     )
     return content, finish_reason
+
+
+def _responses_input(messages: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    result: list[dict[str, object]] = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        if not isinstance(role, str) or not isinstance(content, str):
+            raise ValueError("Responses input messages must have string role and content")
+        result.append(
+            {
+                "role": role,
+                "content": [{"type": "input_text", "text": content}],
+            }
+        )
+    return result
+
+
+def _responses_kwargs(
+    model: str | None,
+    messages: Sequence[Mapping[str, object]],
+    profile: Mapping[str, object],
+    max_output_tokens: int | None = None,
+) -> dict[str, object]:
+    kwargs: dict[str, object] = {
+        "model": model,
+        "input": _responses_input(messages),
+        "store": bool(profile["store"]),
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "pageindex_enrichment_result",
+                "schema": _STRICT_RESULT_SCHEMA,
+                "strict": True,
+            }
+        },
+    }
+    if profile["reasoning_effort"]:
+        kwargs["reasoning"] = {"effort": profile["reasoning_effort"]}
+    if max_output_tokens is not None:
+        kwargs["max_output_tokens"] = max_output_tokens
+    return kwargs
+
+
+def _responses_content(response: object) -> tuple[str, str]:
+    content = getattr(response, "output_text", None)
+    if not isinstance(content, str):
+        raise ValueError("Responses response output_text must be text")
+    status = str(getattr(response, "status", "completed") or "completed")
+    finish_reason = "max_output_reached" if status == "incomplete" else "finished"
+    return content, finish_reason
+
+
+def _unwrap_strict_result(content: str) -> str:
+    try:
+        value = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Structured LLM response was not valid JSON") from exc
+    if not isinstance(value, dict) or set(value) != {"result"}:
+        raise ValueError("Structured LLM response must be the strict result object")
+    result = value["result"]
+    if not isinstance(result, str):
+        raise ValueError("Structured LLM result must be text")
+    return result
 
 
 def count_tokens(text: str | None, model: str | None = None) -> int:
@@ -149,15 +242,27 @@ def llm_completion(
     for attempt in range(10):
         try:
             with _openai_client(profile) as client:
-                response = client.chat.completions.create(
-                    **_chat_completion_kwargs(
-                        model,
-                        messages,
-                        profile,
-                        max_output_tokens=max_output_tokens,
+                if profile.get("wire_api", "chat_completions") == "responses":
+                    response = client.responses.create(
+                        **_responses_kwargs(
+                            model,
+                            messages,
+                            profile,
+                            max_output_tokens=max_output_tokens,
+                        )
                     )
-            )
-            content, finish_reason = _chat_completion_content(response)
+                    content, finish_reason = _responses_content(response)
+                else:
+                    response = client.chat.completions.create(
+                        **_chat_completion_kwargs(
+                            model,
+                            messages,
+                            profile,
+                            max_output_tokens=max_output_tokens,
+                        )
+                    )
+                    content, finish_reason = _chat_completion_content(response)
+            content = _unwrap_strict_result(content)
             record_current_event(
                 "llm.completed",
                 payload={
@@ -216,11 +321,19 @@ async def llm_acompletion(model: str | None, prompt: str) -> str:
                 base_url=base_url if isinstance(base_url, str) and base_url else None,
                 timeout=float(profile["timeout"]),
                 max_retries=0,
+                default_headers={"User-Agent": _APPLICATION_USER_AGENT},
             ) as client:
-                response = await client.chat.completions.create(
-                    **_chat_completion_kwargs(model, messages, profile)
-            )
-            content, _finish_reason = _chat_completion_content(response)
+                if profile.get("wire_api", "chat_completions") == "responses":
+                    response = await client.responses.create(
+                        **_responses_kwargs(model, messages, profile)
+                    )
+                    content, _finish_reason = _responses_content(response)
+                else:
+                    response = await client.chat.completions.create(
+                        **_chat_completion_kwargs(model, messages, profile)
+                    )
+                    content, _finish_reason = _chat_completion_content(response)
+            content = _unwrap_strict_result(content)
             record_current_event(
                 "llm.completed",
                 payload={

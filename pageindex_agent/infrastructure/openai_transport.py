@@ -18,10 +18,9 @@ from ..ports import RetryCallback
 
 logger = logging.getLogger(__name__)
 
-# The configured tkapi Responses gateway currently rejects non-empty client
-# User-Agent values with a 502. Keep the SDK header override explicit while
-# sending an empty value for provider compatibility.
-_APPLICATION_USER_AGENT = ""
+# The configured gateway rejects the OpenAI SDK default User-Agent with a 403.
+# Keep the application identifier explicit for both Responses and Chat paths.
+_APPLICATION_USER_AGENT = "pageindex-agent/0.1"
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
 
 
