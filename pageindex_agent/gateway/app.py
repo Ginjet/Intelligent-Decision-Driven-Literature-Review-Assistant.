@@ -31,7 +31,7 @@ from .dto import (
     failure_envelope,
     turn_payload,
 )
-from .evidence import EvidenceGatewayError, pdf as evidence_pdf, preview as evidence_preview
+from .evidence import EvidenceGatewayError, document_source as evidence_document_source, pdf as evidence_pdf, preview as evidence_preview
 from .events import EventStore
 
 
@@ -394,6 +394,22 @@ def create_app(
     def list_documents(request: Request) -> dict[str, Any]:
         service = _require_application(request)
         return envelope(data={"items": [document_payload(item) for item in service.list_documents()]})
+
+    @app.get("/api/v1/documents/{doc_id}/source", response_class=Response)
+    def document_source(
+        doc_id: str,
+        request: Request,
+        document_revision: str = Query(..., alias="documentRevision"),
+    ) -> Response:
+        service = _require_application(request)
+        return Response(
+            content=evidence_document_source(service, doc_id, document_revision),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": 'inline; filename="document.pdf"',
+                "Cache-Control": "private, max-age=60",
+            },
+        )
 
     @app.post("/api/v1/documents", status_code=201)
     async def upload_document(request: Request, file: UploadFile = File(...), mode: str = Form("auto")) -> dict[str, Any]:

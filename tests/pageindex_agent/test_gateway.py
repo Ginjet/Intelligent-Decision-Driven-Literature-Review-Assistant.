@@ -137,7 +137,14 @@ def test_gateway_pdf_citation_embeds_original_revision_bound_source(tmp_path):
             document_type="pdf",
             doc_name="paper.pdf",
             page_count=12,
-        )
+        ),
+        DocumentSummary(
+            doc_id="doc_2",
+            document_revision="sha256:" + "b" * 64,
+            document_type="pdf",
+            doc_name="second-paper.pdf",
+            page_count=4,
+        ),
     ]
     repository = make_repository(tmp_path)
     service = AgentApplicationService(
@@ -150,8 +157,11 @@ def test_gateway_pdf_citation_embeds_original_revision_bound_source(tmp_path):
     class PdfResearch(FakeResearch):
         def document_source(self, ref):
             self.calls.append("document_source")
-            assert ref == {"doc_id": "doc_1", "document_revision": REVISION}
-            return b"%PDF-1.7\noriginal source"
+            sources = {
+                ("doc_1", REVISION): b"%PDF-1.7\noriginal source",
+                ("doc_2", "sha256:" + "b" * 64): b"%PDF-1.7\nsecond source",
+            }
+            return sources[ref["doc_id"], ref["document_revision"]]
 
     service.research_view = PdfResearch()
     conversation = repository.create_conversation("PDF citation")
@@ -174,7 +184,7 @@ def test_gateway_pdf_citation_embeds_original_revision_bound_source(tmp_path):
         ),
     )
 
-    client = TestClient(create_app(application=service))
+    client = TestClient(create_app(application=service), raise_server_exceptions=False)
     with client:
         preview = client.get("/api/v1/citations/cite_001/preview")
         assert preview.status_code == 200, preview.text
@@ -182,15 +192,28 @@ def test_gateway_pdf_citation_embeds_original_revision_bound_source(tmp_path):
         assert source == {
             "kind": "pdf",
             "mediaType": "application/pdf",
-            "url": "/api/v1/citations/cite_001/pdf",
+            "url": "/api/v1/documents/doc_1/source?documentRevision=sha256%3A" + "a" * 64,
             "page": 8,
         }
 
-        pdf = client.get("/api/v1/citations/cite_001/pdf")
+        pdf = client.get(source["url"])
         assert pdf.status_code == 200, pdf.text
         assert pdf.headers["content-type"].startswith("application/pdf")
         assert pdf.content == b"%PDF-1.7\noriginal source"
-        assert service.research_view.calls == ["document_source"]
+        second = client.get(
+            "/api/v1/documents/doc_2/source",
+            params={"documentRevision": "sha256:" + "b" * 64},
+        )
+        assert second.status_code == 200, second.text
+        assert second.content == b"%PDF-1.7\nsecond source"
+        assert service.research_view.calls == ["document_source", "document_source"]
+
+        stale = client.get(
+            "/api/v1/documents/doc_1/source",
+            params={"documentRevision": "sha256:" + "0" * 64},
+        )
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["error"]["code"] == "stale_revision"
     repository.close()
 
 

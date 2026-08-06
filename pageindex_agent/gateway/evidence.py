@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import quote, urlencode
 
 from ..domain import CitationSnapshot
 
@@ -35,6 +36,49 @@ def _citation(application: Any, citation_id: str) -> CitationSnapshot:
                 if citation.citation_id == citation_id:
                     return citation
     raise EvidenceGatewayError("unknown_citation", "The requested citation was not found.", status_code=404)
+
+
+def _document_source_url(doc_id: str, document_revision: str) -> str:
+    path_id = quote(doc_id, safe="")
+    query = urlencode({"documentRevision": document_revision})
+    return f"/api/v1/documents/{path_id}/source?{query}"
+
+
+def _read_pdf_source(
+    application: Any,
+    doc_id: str,
+    document_revision: str,
+    *,
+    missing_code: str,
+    missing_message: str,
+) -> bytes:
+    refs = application.management.list_document_refs()
+    current_revision = next(
+        (item.get("document_revision") for item in refs if item.get("doc_id") == doc_id),
+        None,
+    )
+    if current_revision is None:
+        raise EvidenceGatewayError(missing_code, missing_message, status_code=404)
+    if current_revision != document_revision:
+        raise EvidenceGatewayError(
+            "stale_revision",
+            "The document has changed since this answer was created.",
+            status_code=409,
+        )
+    research = getattr(application, "research_view", None) or getattr(application, "research", None)
+    if research is None or not callable(getattr(research, "document_source", None)):
+        raise EvidenceGatewayError("evidence_unavailable", "The evidence service is unavailable.", status_code=503)
+    try:
+        source = research.document_source(
+            {"doc_id": doc_id, "document_revision": document_revision}
+        )
+    except Exception as exc:
+        code = str(getattr(exc, "code", "evidence_unavailable"))
+        status_code = 409 if code == "stale_revision" else 404 if code in {"unknown_document", "source_unavailable"} else 503
+        raise EvidenceGatewayError(code, "The cited PDF is unavailable.", status_code=status_code) from exc
+    if not isinstance(source, bytes) or not source.startswith(b"%PDF"):
+        raise EvidenceGatewayError("evidence_unavailable", "The cited PDF is unavailable.", status_code=503)
+    return source
 
 
 def preview(application: Any, citation_id: str) -> dict[str, Any]:
@@ -74,7 +118,7 @@ def preview(application: Any, citation_id: str) -> dict[str, Any]:
             "source": {
                 "kind": "pdf",
                 "mediaType": "application/pdf",
-                "url": f"/api/v1/citations/{citation.citation_id}/pdf",
+                "url": _document_source_url(citation.doc_id, citation.document_revision),
                 "page": citation.physical_page,
             },
         }
@@ -84,31 +128,25 @@ def preview(application: Any, citation_id: str) -> dict[str, Any]:
 
 def pdf(application: Any, citation_id: str) -> bytes:
     citation = _citation(application, citation_id)
-    refs = application.management.list_document_refs()
-    current_revision = next(
-        (item.get("document_revision") for item in refs if item.get("doc_id") == citation.doc_id),
-        None,
-    )
-    if current_revision is None:
-        raise EvidenceGatewayError("citation_deleted", "The cited document has been deleted.", status_code=404)
-    if current_revision != citation.document_revision:
-        raise EvidenceGatewayError("stale_revision", "The document has changed since this answer was created.", status_code=409)
     if citation.source_kind not in {"pdf_page", "rendered_page"}:
         raise EvidenceGatewayError("source_unavailable", "This citation does not point to a PDF page.", status_code=409)
-    research = getattr(application, "research_view", None) or getattr(application, "research", None)
-    if research is None or not callable(getattr(research, "document_source", None)):
-        raise EvidenceGatewayError("evidence_unavailable", "The evidence service is unavailable.", status_code=503)
-    try:
-        source = research.document_source(
-            {"doc_id": citation.doc_id, "document_revision": citation.document_revision}
-        )
-    except Exception as exc:
-        code = str(getattr(exc, "code", "evidence_unavailable"))
-        status_code = 409 if code == "stale_revision" else 404 if code in {"unknown_document", "source_unavailable"} else 503
-        raise EvidenceGatewayError(code, "The cited PDF is unavailable.", status_code=status_code) from exc
-    if not isinstance(source, bytes) or not source.startswith(b"%PDF"):
-        raise EvidenceGatewayError("evidence_unavailable", "The cited PDF is unavailable.", status_code=503)
-    return source
+    return _read_pdf_source(
+        application,
+        citation.doc_id,
+        citation.document_revision,
+        missing_code="citation_deleted",
+        missing_message="The cited document has been deleted.",
+    )
+
+
+def document_source(application: Any, doc_id: str, document_revision: str) -> bytes:
+    return _read_pdf_source(
+        application,
+        doc_id,
+        document_revision,
+        missing_code="unknown_document",
+        missing_message="The requested document was not found.",
+    )
 
 
 def _citation_payload(value: CitationSnapshot) -> dict[str, Any]:
@@ -126,4 +164,4 @@ def _citation_payload(value: CitationSnapshot) -> dict[str, Any]:
     }
 
 
-__all__ = ["EvidenceGatewayError", "pdf", "preview"]
+__all__ = ["EvidenceGatewayError", "document_source", "pdf", "preview"]

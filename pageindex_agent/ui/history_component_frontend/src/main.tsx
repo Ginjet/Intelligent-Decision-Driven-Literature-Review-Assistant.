@@ -546,7 +546,7 @@ function EvidencePreview({ citation, data, isLoading, error }: { citation: Citat
   if (error) return <div className="failure-block compact"><CircleAlert size={17} /><div><strong>evidence_unavailable</strong><p>来源加载失败，请稍后重试。</p></div></div>;
   const source = data?.source as Record<string, unknown> | undefined;
   const isPdf = citation.sourceKind === "pdf_page" || citation.sourceKind === "rendered_page";
-  const sourceUrl = typeof source?.url === "string" ? source.url : `/api/v1/citations/${encodeURIComponent(citation.citationId)}/pdf`;
+  const sourceUrl = typeof source?.url === "string" ? source.url : `/api/v1/documents/${encodeURIComponent(citation.docId)}/source?documentRevision=${encodeURIComponent(citation.documentRevision)}`;
   const pdfUrl = `${sourceUrl}#page=${citation.physicalPage ?? 1}`;
   return <div className={`evidence-content${isPdf ? " is-pdf-preview" : ""}`}><div className="source-heading"><FileText size={16} /><div><strong>{citation.documentName}</strong><span>{citation.sourceKind === "markdown_lines" ? `第 ${citation.startLine}-${citation.endLine} 行` : `第 ${citation.physicalPage ?? "?"} 页`}</span></div></div><div className="revision-line"><span className="status-dot success" />CURRENT REVISION <span className="mono">{citation.documentRevision.slice(0, 18)}…</span></div>{isPdf ? <div className="pdf-preview-shell"><iframe className="pdf-preview" title={`${citation.documentName} 第 ${citation.physicalPage ?? "?"} 页`} src={pdfUrl} /></div> : <pre className="source-preview">{typeof source?.text === "string" ? source.text : JSON.stringify(source ?? {}, null, 2)}</pre>}</div>;
 }
