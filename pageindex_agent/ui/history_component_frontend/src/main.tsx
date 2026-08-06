@@ -347,6 +347,8 @@ function ResearchColumn({ conversationId, turns, isLoading, onError, onActive, o
   const activeTurn = turns.find((turn) => turn.turnId === activeTurnId);
   const latest = turns.at(-1);
   const displayEvents = activeTurnId ? events : [];
+  const hasTerminalEvent = events.some((event) => ["complete", "error", "paused"].includes(event.event));
+  const isLiveTurn = Boolean(activeTurnId && !hasTerminalEvent && (!activeTurn || activeTurn.status === "running"));
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
     if (!question.trim() || isSubmitting) return;
@@ -365,18 +367,18 @@ function ResearchColumn({ conversationId, turns, isLoading, onError, onActive, o
   const canAsk = !activeTurn || !["running", "paused"].includes(activeTurn.status);
   return <div className="research-surface">
     <div className="research-toolbar"><div><span className="section-kicker"><History size={13} />研究记录</span><span className="turn-count mono">{turns.length.toString().padStart(2, "0")} TURNS</span></div><div className="toolbar-right">{turns.length > 1 && <TurnNavigator turns={turns} />}{latest && <span className={`state-label state-${latest.status}`}><span className="state-dot" />{STATUS_LABEL[latest.status]}</span>}</div></div>
-    {isLoading ? <div className="loading-state"><LoaderCircle className="spin" size={22} /><span>正在读取研究记录</span></div> : turns.length === 0 ? <EmptyResearch /> : <ChapterStream turns={turns} onCitation={(citation) => useWorkspaceStore.getState().selectCitation(citation)} onError={onError} />}
-    {displayEvents.length > 0 && activeTurn?.status === "running" && <ProgressStrip events={displayEvents} />}
+    {isLoading ? <div className="loading-state"><LoaderCircle className="spin" size={22} /><span>正在读取研究记录</span></div> : turns.length === 0 ? <EmptyResearch /> : <ChapterStream turns={turns} liveTurnId={isLiveTurn ? activeTurnId : null} onCitation={(citation) => useWorkspaceStore.getState().selectCitation(citation)} onError={onError} />}
+    {displayEvents.length > 0 && isLiveTurn && <ProgressStrip events={displayEvents} />}
     {selectedCitation && <div className="mobile-citation-context">检查器已打开：{selectedCitation.citationId}</div>}
     <form className="composer" onSubmit={(event) => void submit(event)}><div className="composer-label"><span>ASK THE WORKSPACE</span><span className="mono">{canAsk ? "READY" : "ACTIVE TURN"}</span></div><textarea aria-label="研究问题" disabled={!canAsk || isSubmitting} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleKeyDown} placeholder={canAsk ? "写下一个需要来源支持的问题…" : "当前研究完成后才能提交下一轮"} value={question} /><div className="composer-actions"><span className="composer-hint">{canAsk ? "Ctrl + Enter 提交" : "研究范围与当前轮次已冻结"}</span><button className="send-button" aria-label="提交研究问题" disabled={!canAsk || !question.trim() || isSubmitting} title="提交研究问题" type="submit">{isSubmitting ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></div></form>
   </div>;
 }
 
-function ChapterStream({ turns, onCitation, onError }: { turns: Turn[]; onCitation: (citation: Citation) => void; onError: (error: ApiError) => void }) {
+function ChapterStream({ turns, liveTurnId, onCitation, onError }: { turns: Turn[]; liveTurnId: string | null; onCitation: (citation: Citation) => void; onError: (error: ApiError) => void }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({ count: turns.length, getScrollElement: () => scrollRef.current, estimateSize: () => 380, overscan: 4, getItemKey: (index) => turns[index]?.turnId ?? index });
   const items = virtualizer.getVirtualItems();
-  return <div className="chapter-stream" ref={scrollRef}><div className="virtual-content" style={{ height: virtualizer.getTotalSize() }}>{items.map((item) => { const turn = turns[item.index]; return <div className="virtual-chapter" data-index={item.index} data-turn-id={turn.turnId} key={item.key} ref={virtualizer.measureElement} style={{ transform: `translateY(${item.start}px)` }}><TurnChapter turn={turn} onCitation={onCitation} onError={onError} /></div>; })}</div></div>;
+  return <div className="chapter-stream" ref={scrollRef}><div className="virtual-content" style={{ height: virtualizer.getTotalSize() }}>{items.map((item) => { const turn = turns[item.index]; return <div className="virtual-chapter" data-index={item.index} data-turn-id={turn.turnId} key={item.key} ref={virtualizer.measureElement} style={{ transform: `translateY(${item.start}px)` }}><TurnChapter turn={turn} liveTurnId={liveTurnId} onCitation={onCitation} onError={onError} /></div>; })}</div></div>;
 }
 
 function TurnNavigator({ turns }: { turns: Turn[] }) {
@@ -390,7 +392,7 @@ function TurnNavigator({ turns }: { turns: Turn[] }) {
   return <label className="turn-navigator"><ArrowDown size={13} /><span className="sr-only">跳转到轮次</span><select aria-label="跳转到轮次" onChange={(event) => jump(event.target.value)} value={value}>{turns.map((turn) => <option key={turn.turnId} value={turn.turnId}>第 {turn.turnNumber} 轮</option>)}</select></label>;
 }
 
-function TurnChapter({ turn, onCitation, onError }: { turn: Turn; onCitation: (citation: Citation) => void; onError: (error: ApiError) => void }) {
+function TurnChapter({ turn, liveTurnId, onCitation, onError }: { turn: Turn; liveTurnId: string | null; onCitation: (citation: Citation) => void; onError: (error: ApiError) => void }) {
   const queryCache = useQueryClient();
   const [rewriting, setRewriting] = useState(false);
   const [rewriteText, setRewriteText] = useState("");
@@ -409,7 +411,7 @@ function TurnChapter({ turn, onCitation, onError }: { turn: Turn; onCitation: (c
   return <article className={`turn-chapter turn-${turn.status}`} id={turn.turnId}>
     <div className="chapter-meta"><span className="chapter-number">{String(turn.turnNumber).padStart(2, "0")}</span><span className="mono">{turn.startedAt.slice(0, 10)}</span><span className={`status-chip status-chip-${turn.status}`}>{STATUS_LABEL[turn.status]}</span>{turn.retryOfTurnId && <span className="mono">RETRY</span>}<span className="chapter-rule" /></div>
     <h3>{userMessage?.content ?? "问题内容不可用"}</h3>
-    {turn.progressEvents.length > 0 && <details className="progress-details" open><summary><span><ChevronDown size={14} />研究过程</span><span className="mono">{turn.progressEvents.length} STEPS</span></summary><div className="activity-timeline">{turn.progressEvents.map((event, index) => <ProgressActivity event={event} key={`${turn.turnId}-${index}`} sequence={index + 1} compact />)}</div></details>}
+    {turn.turnId !== liveTurnId && turn.progressEvents.length > 0 && <details className="progress-details" open><summary><span><ChevronDown size={14} />研究过程</span><span className="mono">{turn.progressEvents.length} STEPS</span></summary><div className="activity-timeline">{turn.progressEvents.map((event, index) => <ProgressActivity event={event} key={`${turn.turnId}-${index}`} sequence={index + 1} compact />)}</div></details>}
     {answer ? <div className="answer-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer.content}</ReactMarkdown>{answer.citations.length > 0 && <div className="citation-row">{answer.citations.map((citation) => <CitationButton citation={citation} key={citation.citationId} onClick={() => onCitation(citation)} />)}</div>}</div> : turn.failure ? <div className="failure-block" role="alert"><ShieldAlert size={17} /><div><strong>{turn.failure.failureCode}</strong><p>{turn.failure.publicMessage}</p></div></div> : turn.status === "running" ? <div className="answer-placeholder"><LoaderCircle className="spin" size={18} /><span>正在整理来源并校验答案</span></div> : null}
     <div className="chapter-actions">{turn.status === "running" && <button className="text-button" onClick={() => void command("pause")} type="button"><Pause size={14} />暂停</button>}{turn.status === "paused" && <button className="text-button" onClick={() => void command("resume")} type="button"><Play size={14} />继续</button>}{["failed", "interrupted"].includes(turn.status) && turn.failure?.retryable && <button className="text-button" onClick={() => void command("retry")} type="button"><RotateCcw size={14} />新尝试</button>}{["paused", "failed", "interrupted", "completed"].includes(turn.status) && <button className="text-button" onClick={() => setRewriting((value) => !value)} type="button"><Pencil size={14} />重写</button>}</div>
     {rewriting && <div className="rewrite-row"><textarea aria-label="重写问题" onChange={(event) => setRewriteText(event.target.value)} placeholder="改写这一轮的问题" value={rewriteText} /><button className="primary-button" disabled={!rewriteText.trim()} onClick={() => void rewrite()} type="button"><Send size={14} />提交重写</button></div>}
@@ -502,7 +504,15 @@ function InspectorPanel({ activeTurnId, onError }: { activeTurnId: string | null
   const citation = useWorkspaceStore((state) => state.selectedCitation);
   const liveEvents = useWorkspaceStore((state) => state.events);
   const setMode = useWorkspaceStore((state) => state.setInspectorMode);
-  const trace = useQuery({ queryKey: ["trace", activeTurnId], queryFn: () => api.trace(activeTurnId!), enabled: Boolean(activeTurnId && mode === "trace") });
+  const trace = useQuery({
+    queryKey: ["trace", activeTurnId],
+    queryFn: () => api.trace(activeTurnId!),
+    enabled: Boolean(activeTurnId && mode === "trace"),
+    refetchInterval: (query) => {
+      const items = query.state.data?.items ?? [];
+      return items.some((event) => ["complete", "error", "paused"].includes(event.event)) ? false : 1_000;
+    },
+  });
   const preview = useQuery({ queryKey: ["preview", citation?.citationId], queryFn: () => api.preview(citation!.citationId), enabled: Boolean(citation && mode === "evidence") });
   const exportTrace = async () => { if (!activeTurnId) return; try { await api.exportTrace(activeTurnId); } catch (cause) { onError(asApiError(cause)); } };
   const mergedTrace = useMemo(() => {

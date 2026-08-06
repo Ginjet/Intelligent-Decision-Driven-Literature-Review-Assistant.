@@ -76,6 +76,7 @@ class DemoRunner:
     def run(self, _request, progress=None):
         if progress:
             progress(ProgressEvent(kind="phase", message="Fixture phase"))
+            time.sleep(0.2)
             progress(
                 ProgressEvent(
                     kind="action",
@@ -84,6 +85,7 @@ class DemoRunner:
                     objective="fixture answer",
                 )
             )
+            time.sleep(0.35)
             progress(
                 ProgressEvent(
                     kind="evidence",
@@ -99,6 +101,7 @@ class DemoRunner:
                     observation_count=1,
                 )
             )
+            time.sleep(0.2)
         return TurnResult(outcome="answered", assistant_content="Fixture answer")
 
 
@@ -112,6 +115,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend-root", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, default=Path(".local/artifacts/agent-workspace-browser"))
+    parser.add_argument("--screenshots", action="store_true", help="write desktop and mobile screenshots")
     return parser
 
 
@@ -120,7 +124,8 @@ def main() -> int:
     frontend_root = args.frontend_root.resolve()
     if not (frontend_root / "index.html").is_file():
         raise SystemExit(f"frontend build is missing: {frontend_root}")
-    args.output_root.mkdir(parents=True, exist_ok=True)
+    if args.screenshots:
+        args.output_root.mkdir(parents=True, exist_ok=True)
 
     scratch_root = Path(".local/scratch")
     scratch_root.mkdir(parents=True, exist_ok=True)
@@ -177,6 +182,12 @@ def main() -> int:
             page.get_by_text("1 个文档已纳入范围").wait_for()
             page.locator("textarea[aria-label='研究问题']").fill("What does the fixture say?")
             page.locator("textarea[aria-label='研究问题']").press("Control+Enter")
+            page.locator(".progress-strip").wait_for(timeout=10_000)
+            page.get_by_text("正在查找：fixture answer", exact=True).first.wait_for(timeout=10_000)
+            if page.locator(".progress-details").count() != 0:
+                raise AssertionError("the live turn rendered a duplicate historical progress panel")
+            page.locator(".trace-content").wait_for(timeout=10_000)
+            page.locator(".trace-content").get_by_text("正在查找：fixture answer", exact=True).wait_for(timeout=10_000)
             try:
                 page.locator(".answer-body").wait_for(timeout=10_000)
             except Exception:
@@ -253,7 +264,8 @@ def main() -> int:
             conversation_url = page.url
             if "conversationId=" not in conversation_url:
                 raise AssertionError("conversation state was not written to the URL")
-            page.screenshot(path=str(args.output_root / "desktop.png"), full_page=True)
+            if args.screenshots:
+                page.screenshot(path=str(args.output_root / "desktop.png"), full_page=True)
 
             page.reload(wait_until="domcontentloaded")
             page.locator(".answer-body").first.wait_for()
@@ -266,7 +278,8 @@ def main() -> int:
             horizontal_overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 1")
             if horizontal_overflow:
                 raise AssertionError("mobile workspace has horizontal overflow")
-            page.screenshot(path=str(args.output_root / "mobile.png"), full_page=True)
+            if args.screenshots:
+                page.screenshot(path=str(args.output_root / "mobile.png"), full_page=True)
             context.close()
             browser.close()
     finally:
