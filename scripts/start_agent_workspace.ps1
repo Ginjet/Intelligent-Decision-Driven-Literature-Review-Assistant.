@@ -3,13 +3,15 @@ param(
     [string]$BindAddress = "127.0.0.1",
     [int]$BackendPort = 8000,
     [int]$Port = 8501,
-    [switch]$NoAutoStartOllama
+    [switch]$NoAutoStartOllama,
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $runtimeRoot = Join-Path $repoRoot ".local\runtime"
 $logRoot = Join-Path $runtimeRoot "workspace"
+$buildScript = Join-Path $PSScriptRoot "build_agent_workspace.ps1"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:UV_CACHE_DIR = Join-Path $runtimeRoot "uv-cache"
 $env:PAGEINDEX_AGENT_FRONTEND_DIR = Join-Path $repoRoot ".local\artifacts\agent-workspace"
@@ -20,8 +22,33 @@ function Assert-PortFree([int]$PortNumber) {
     if ($connection) { throw "Port $PortNumber is already in use." }
 }
 
+function Stop-ProcessTree([int]$ProcessId) {
+    $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $ProcessId" -ErrorAction SilentlyContinue
+    foreach ($child in $children) {
+        Stop-ProcessTree -ProcessId ([int]$child.ProcessId)
+    }
+    Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+}
+
+function Wait-Endpoint([string]$Uri, [System.Diagnostics.Process]$Process, [string]$ServiceName) {
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri $Uri -TimeoutSec 2 -UseBasicParsing
+            if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 500) { return }
+        } catch { }
+        if ($Process.HasExited) { throw "$ServiceName exited before becoming ready." }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "$ServiceName did not become ready at $Uri."
+}
+
 Assert-PortFree $BackendPort
 Assert-PortFree $Port
+
+if (-not $SkipBuild) {
+    & pwsh -NoLogo -NoProfile -File $buildScript -FrontendRoot "pageindex_agent\ui\history_component_frontend"
+    if ($LASTEXITCODE -ne 0) { throw "Agent workspace frontend build failed." }
+}
 
 $backendArgs = @(
     "run", "--frozen", "--no-sync", "python", "-m", "pageindex_environment.launcher", "backend",
@@ -41,23 +68,15 @@ $backend = $null
 $gateway = $null
 try {
     $backend = Start-Process -FilePath "uv" -ArgumentList $backendArgs -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardOutput $backendLog -RedirectStandardError $backendErrorLog -PassThru
-    for ($attempt = 0; $attempt -lt 60; $attempt++) {
-        try { $health = Invoke-RestMethod -Uri "http://$BindAddress`:$BackendPort/health" -TimeoutSec 2; if ($health) { break } } catch { }
-        if ($backend.HasExited) { throw "PageIndex backend exited before becoming ready. See $backendLog" }
-        Start-Sleep -Milliseconds 500
-    }
+    Wait-Endpoint -Uri "http://$BindAddress`:$BackendPort/openapi.json" -Process $backend -ServiceName "PageIndex backend"
     $gateway = Start-Process -FilePath "uv" -ArgumentList $gatewayArgs -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardOutput $gatewayLog -RedirectStandardError $gatewayErrorLog -PassThru
-    for ($attempt = 0; $attempt -lt 60; $attempt++) {
-        try { $health = Invoke-RestMethod -Uri "http://$BindAddress`:$Port/health" -TimeoutSec 2; if ($health) { break } } catch { }
-        if ($gateway.HasExited) { throw "Agent gateway exited before becoming ready. See $gatewayLog" }
-        Start-Sleep -Milliseconds 500
-    }
+    Wait-Endpoint -Uri "http://$BindAddress`:$Port/health" -Process $gateway -ServiceName "Agent workspace"
     Write-Host "Agent workspace: http://$BindAddress`:$Port/"
     Write-Host "PageIndex backend: http://$BindAddress`:$BackendPort/"
     Write-Host "Logs: $logRoot"
     Wait-Process -Id $gateway.Id
 }
 finally {
-    if ($gateway -and -not $gateway.HasExited) { Stop-Process -Id $gateway.Id -Force -ErrorAction SilentlyContinue }
-    if ($backend -and -not $backend.HasExited) { Stop-Process -Id $backend.Id -Force -ErrorAction SilentlyContinue }
+    if ($gateway -and -not $gateway.HasExited) { Stop-ProcessTree -ProcessId $gateway.Id }
+    if ($backend -and -not $backend.HasExited) { Stop-ProcessTree -ProcessId $backend.Id }
 }

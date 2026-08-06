@@ -70,10 +70,10 @@ Copy-Item .env.local.example .env.local
 pwsh -File scripts/start_pageindex_backend.ps1
 ```
 
-Start the formal Agent in a second terminal with the same selected file:
+Start the complete React workspace with the same selected file:
 
 ```powershell
-pwsh -File scripts/start_pageindex_agent.ps1
+pwsh -File scripts/start_agent_workspace.ps1
 ```
 
 The launcher preserves system variables such as `PATH` and removes inherited

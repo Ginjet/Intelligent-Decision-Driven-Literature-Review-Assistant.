@@ -108,15 +108,24 @@ HF_TOKEN=
 
 ## 启动完整系统
 
-### 1. 启动 PageIndex Backend
+### 一键启动完整 workspace
 
-在第一个终端执行：
+执行下面的脚本即可构建 React 前端，并启动 PageIndex Backend 与新的 Agent Gateway：
 
 ```powershell
-pwsh -File .\scripts\start_pageindex_backend.ps1
+pwsh -File .\scripts\start_agent_workspace.ps1
 ```
 
-默认监听 `http://127.0.0.1:8000`。启动后可访问：
+默认访问新的 React workspace：`http://127.0.0.1:8501/`。PageIndex Backend
+监听 `http://127.0.0.1:8000`，由 Agent Gateway 使用。
+
+前端源码更新后，脚本会自动重新构建；若已经完成构建且需要跳过构建，可以执行：
+
+```powershell
+pwsh -File .\scripts\start_agent_workspace.ps1 -SkipBuild
+```
+
+PageIndex Backend 也可以单独启动，默认监听 `http://127.0.0.1:8000`：
 
 - OpenAPI：`http://127.0.0.1:8000/openapi.json`
 - Swagger UI：`http://127.0.0.1:8000/docs`
@@ -132,29 +141,8 @@ pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
 本次自动启动的 Ollama 日志写入 `.local/runtime/ollama/serve.log`，Ollama 默认不会
 随着 Backend 退出而关闭。
 
-### 2. 构建 React workspace
-
-在首次启动或前端源码更新后执行：
-
-```powershell
-pwsh -File .\scripts\build_agent_workspace.ps1
-```
-
 构建产物写入 `.local/artifacts/agent-workspace/`，依赖缓存写入 `.local/runtime/npm-cache/`。
-
-### 3. 启动 Local Research Agent workspace
-
-在第二个终端执行：
-
-```powershell
-pwsh -File .\scripts\start_agent_workspace.ps1
-```
-
-然后打开 `http://127.0.0.1:8501`。
-
-workspace launcher 会统一启动 PageIndex backend 和 Agent gateway，检查端口和两个 health
-端点，并把日志写入 `.local/runtime/workspace/`。缺少 production build 时会明确失败，
-不会显示固定成功页面。旧的 `start_pageindex_agent.ps1` 仅用于兼容 Streamlit 测试路径。
+workspace launcher 会检查两个端口和 health 端点，并把日志写入 `.local/runtime/workspace/`。
 
 ### 4. 使用网页研究
 
@@ -193,7 +181,7 @@ workspace launcher 会统一启动 PageIndex backend 和 Agent gateway，检查�
 
 ```powershell
 pwsh -File .\scripts\start_pageindex_backend.ps1 -EnvFile .env.local
-pwsh -File .\scripts\start_pageindex_agent.ps1 -EnvFile .env.local
+pwsh -File .\scripts\start_agent_workspace.ps1 -EnvFile .env.local
 ```
 
 `PAGEINDEX_ENV_FILE` 只由启动入口或进程环境提供，不能写入 dotenv 文件；指定的文件
