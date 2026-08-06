@@ -182,10 +182,14 @@ def main() -> int:
             page.get_by_text("1 个文档已纳入范围").wait_for()
             page.locator("textarea[aria-label='研究问题']").fill("What does the fixture say?")
             page.locator("textarea[aria-label='研究问题']").press("Control+Enter")
-            page.locator(".progress-strip").wait_for(timeout=10_000)
+            page.locator(".turn-chapter .progress-strip").wait_for(timeout=10_000)
             page.get_by_text("正在查找：fixture answer", exact=True).first.wait_for(timeout=10_000)
             if page.locator(".progress-details").count() != 0:
                 raise AssertionError("the live turn rendered a duplicate historical progress panel")
+            if page.get_by_text("正在整理来源并校验答案", exact=True).count() != 0:
+                raise AssertionError("the live turn rendered the replaced generic progress message")
+            if page.locator(".research-surface > .progress-strip").count() != 0:
+                raise AssertionError("the live research action was rendered outside its turn chapter")
             page.locator(".trace-content").wait_for(timeout=10_000)
             page.locator(".trace-content").get_by_text("正在查找：fixture answer", exact=True).wait_for(timeout=10_000)
             try:
