@@ -15,6 +15,9 @@ from pageindex_agent.infrastructure.model_adapter import (
     _FINAL_ANSWER_SCHEMA,
 )
 from pageindex_agent.infrastructure.openai_transport import ProviderReply
+from pageindex_agent.research.graph import ResearchTurnRunner
+from pageindex_agent.research.state import ResearchContext
+from pageindex_agent.research.tools import ResearchTools
 
 
 def _request() -> TurnRequest:
@@ -32,6 +35,37 @@ def test_decision_schema_is_strict_and_has_mutually_exclusive_payload_slots():
     assert set(_FINAL_ANSWER_SCHEMA["required"]) == set(_FINAL_ANSWER_SCHEMA["properties"])
     assert "action" in _DECISION_SCHEMA["properties"]
     assert "clarification" in _DECISION_SCHEMA["properties"]
+
+
+def _assert_strict_objects(schema: object, path: str = "schema") -> None:
+    if isinstance(schema, dict):
+        if schema.get("type") == "object":
+            properties = schema.get("properties", {})
+            assert schema.get("additionalProperties") is False, f"{path} allows extra properties"
+            assert set(schema.get("required", [])) == set(properties), f"{path} has optional properties"
+            for name, value in properties.items():
+                _assert_strict_objects(value, f"{path}.{name}")
+        for key, value in schema.items():
+            if key != "properties":
+                _assert_strict_objects(value, f"{path}.{key}")
+    elif isinstance(schema, list):
+        for index, value in enumerate(schema):
+            _assert_strict_objects(value, f"{path}[{index}]")
+
+
+def test_formal_research_schemas_are_provider_strict_recursively():
+    request = _request()
+    context = ResearchContext.create(request)
+    tool_schemas = ResearchTools(object(), context, formal=True).schemas()
+    schemas = [
+        _DECISION_SCHEMA,
+        _FINAL_ANSWER_SCHEMA,
+        ResearchTurnRunner._submit_schema()["parameters"],
+        ResearchTurnRunner._clarification_schema()["parameters"],
+        *[item["parameters"] for item in tool_schemas],
+    ]
+    for index, schema in enumerate(schemas):
+        _assert_strict_objects(schema, f"schema[{index}]")
 
 
 def test_model_session_parses_native_tool_call_with_objective():

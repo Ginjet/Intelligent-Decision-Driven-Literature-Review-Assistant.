@@ -73,6 +73,8 @@ def test_multiple_independent_calls_are_serial_and_dependency_is_deferred():
         def decide(self, request, context, *, tools=(), must_finalize=False):
             self.step += 1
             if self.step == 1:
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger", name="manage_research_ledger", arguments={"objective": "track", "action": "create", "items": [{"item_id": "research_1", "kind": "research_item", "requirement": "find deadline", "source_text": None, "normalized_requirement": None, "research_question": "What is the deadline?", "evidence_requirement": "text", "lifecycle": "pending", "disposition": None, "evidence_ids": [], "missing": "", "completion_basis": ""}], "audit_events": []})])
+            if self.step == 2:
                 return Decision(
                     action="tool",
                     tool_calls=[
@@ -80,10 +82,13 @@ def test_multiple_independent_calls_are_serial_and_dependency_is_deferred():
                         ToolCall(call_id="b", name="read_text", arguments={"objective": "read it", "handles": ["h_001"]}),
                     ],
                 )
-            if self.step == 2:
+            if self.step == 3:
                 return Decision(action="tool", tool_calls=[ToolCall(call_id="c", name="read_text", arguments={"objective": "read it", "handles": ["h_001"]})])
+            if self.step == 4:
+                observation = context["research_state"]["observations"][0]
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger_close", name="manage_research_ledger", arguments={"objective": "close", "action": "revise", "items": [{"item_id": "research_1", "kind": "research_item", "requirement": "find deadline", "source_text": None, "normalized_requirement": None, "research_question": "What is the deadline?", "evidence_requirement": "text", "lifecycle": "terminal", "disposition": "supported", "evidence_ids": [observation["observation_id"]], "missing": "", "completion_basis": "The text observation answers the question."}], "audit_events": [{"event_id": "close_2", "version": 2, "operation": "revise", "affected_item_ids": ["research_1"], "replacement_item_ids": [], "note": "close"}]} )])
             observation = context["research_state"]["observations"][0]
-            return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="30 June", evidence_ids=[observation["observation_id"]])]))
+            return Decision(action="answer", final_answer=FinalAnswer(status="answered", research_status="complete", answer_blocks=[AnswerBlock(text="30 June", evidence_ids=[observation["observation_id"]])], research_item_dispositions=[{"item_id": "research_1", "disposition": "supported", "completion_basis": "The text observation answers the question.", "evidence_ids": [observation["observation_id"]], "missing": ""}]))
 
         def close(self):
             pass
@@ -125,9 +130,14 @@ def test_history_recall_uses_message_source_without_new_pageindex_read(tmp_path)
         def decide(self, request, context, *, tools=(), must_finalize=False):
             self.step += 1
             if self.step == 1:
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger", name="manage_research_ledger", arguments={"objective": "track", "action": "create", "items": [{"item_id": "history_item", "kind": "research_item", "requirement": "read deadline", "source_text": None, "normalized_requirement": None, "research_question": "What is the deadline?", "evidence_requirement": "text", "lifecycle": "pending", "disposition": None, "evidence_ids": [], "missing": "", "completion_basis": ""}], "audit_events": []})])
+            if self.step == 2:
                 return Decision(action="tool", tool_calls=[ToolCall(call_id="read", name="read_text", arguments={"objective": "read the deadline", "doc_id": "doc_1", "start_line": 2, "end_line": 4})])
+            if self.step == 3:
+                observation = context["research_state"]["observations"][0]
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger_close", name="manage_research_ledger", arguments={"objective": "close", "action": "revise", "items": [{"item_id": "history_item", "kind": "research_item", "requirement": "read deadline", "source_text": None, "normalized_requirement": None, "research_question": "What is the deadline?", "evidence_requirement": "text", "lifecycle": "terminal", "disposition": "supported", "evidence_ids": [observation["observation_id"]], "missing": "", "completion_basis": "The deadline text was read."}], "audit_events": [{"event_id": "close_2", "version": 2, "operation": "revise", "affected_item_ids": ["history_item"], "replacement_item_ids": [], "note": "close"}]} )])
             observation = context["research_state"]["observations"][0]
-            return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="30 June", evidence_ids=[observation["observation_id"]])]))
+            return Decision(action="answer", final_answer=FinalAnswer(status="answered", research_status="complete", answer_blocks=[AnswerBlock(text="30 June", evidence_ids=[observation["observation_id"]])], research_item_dispositions=[{"item_id": "history_item", "disposition": "supported", "completion_basis": "The deadline text was read.", "evidence_ids": [observation["observation_id"]], "missing": ""}]))
 
         def close(self):
             pass
@@ -140,8 +150,10 @@ def test_history_recall_uses_message_source_without_new_pageindex_read(tmp_path)
 
         def decide(self, request, context, *, tools=(), must_finalize=False):
             self.requests.append(context)
+            if len(self.requests) == 1:
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger", name="manage_research_ledger", arguments={"objective": "track history", "action": "create", "items": [{"item_id": "history_recall", "kind": "user_constraint", "requirement": "recall the prior answer", "source_text": request.question, "normalized_requirement": "recall public history", "research_question": None, "evidence_requirement": None, "lifecycle": "terminal", "disposition": "supported", "evidence_ids": [], "missing": "", "completion_basis": "The public history message answers the request."}], "audit_events": []})])
             message_id = context["recent_context"]["turns"][0]["assistant_message_id"]
-            return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="上一轮回答是 30 June。", history_message_ids=[message_id], claim_type="history_recall")]))
+            return Decision(action="answer", final_answer=FinalAnswer(status="answered", research_status="complete", answer_blocks=[AnswerBlock(text="上一轮回答是 30 June。", history_message_ids=[message_id], claim_type="history_recall")], research_item_dispositions=[{"item_id": "history_recall", "disposition": "supported", "completion_basis": "The public history message answers the request.", "evidence_ids": [], "missing": ""}]))
 
         def close(self):
             pass
@@ -172,9 +184,14 @@ def test_new_document_fact_is_reread_even_when_revision_is_unchanged():
         def decide(self, request, context, *, tools=(), must_finalize=False):
             self.step += 1
             if self.step == 1:
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger", name="manage_research_ledger", arguments={"objective": "track", "action": "create", "items": [{"item_id": "reread_item", "kind": "research_item", "requirement": "read the fact", "source_text": None, "normalized_requirement": None, "research_question": "What is the fact?", "evidence_requirement": "text", "lifecycle": "pending", "disposition": None, "evidence_ids": [], "missing": "", "completion_basis": ""}], "audit_events": []})])
+            if self.step == 2:
                 return Decision(action="tool", tool_calls=[ToolCall(call_id=str(self.step), name="read_text", arguments={"objective": f"read fact {self.step}", "doc_id": "doc_1", "start_line": 2, "end_line": 4})])
+            if self.step == 3:
+                observation = context["research_state"]["observations"][0]
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger_close", name="manage_research_ledger", arguments={"objective": "close", "action": "revise", "items": [{"item_id": "reread_item", "kind": "research_item", "requirement": "read the fact", "source_text": None, "normalized_requirement": None, "research_question": "What is the fact?", "evidence_requirement": "text", "lifecycle": "terminal", "disposition": "supported", "evidence_ids": [observation["observation_id"]], "missing": "", "completion_basis": "The fact was reread."}], "audit_events": [{"event_id": "close_2", "version": 2, "operation": "revise", "affected_item_ids": ["reread_item"], "replacement_item_ids": [], "note": "close"}]} )])
             observation = context["research_state"]["observations"][0]
-            return Decision(action="answer", final_answer=FinalAnswer(status="answered", answer_blocks=[AnswerBlock(text="30 June", evidence_ids=[observation["observation_id"]])]))
+            return Decision(action="answer", final_answer=FinalAnswer(status="answered", research_status="complete", answer_blocks=[AnswerBlock(text="30 June", evidence_ids=[observation["observation_id"]])], research_item_dispositions=[{"item_id": "reread_item", "disposition": "supported", "completion_basis": "The fact was reread.", "evidence_ids": [observation["observation_id"]], "missing": ""}]))
 
         def close(self):
             pass
@@ -187,7 +204,7 @@ def test_new_document_fact_is_reread_even_when_revision_is_unchanged():
         scope_doc_ids=["doc_1"],
         documents=[DocumentSummary(doc_id="doc_1", document_revision="sha256:" + "a" * 64, document_type="md", doc_name="notes.md", line_count=12)],
     )
-    runner = ResearchTurnRunner(research, lambda: sessions.pop(0), max_actions=2)
+    runner = ResearchTurnRunner(research, lambda: sessions.pop(0), max_actions=5)
     assert runner.run(request).outcome == "answered"
     request = request.model_copy(update={"turn_id": "turn_2", "question": "another fact"})
     assert runner.run(request).outcome == "answered"
@@ -199,6 +216,14 @@ def test_no_progress_hard_limit_forces_insufficient_evidence():
         vision = False
 
         def decide(self, request, context, *, tools=(), must_finalize=False):
+            if must_finalize and not getattr(self, "closed", False):
+                self.closed = True
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="close", name="manage_research_ledger", arguments={"objective": "close the blocked item", "action": "revise", "items": [{"item_id": "blocked_item", "kind": "research_item", "requirement": "answer q", "source_text": None, "normalized_requirement": None, "research_question": "Answer q", "evidence_requirement": "text", "lifecycle": "terminal", "disposition": "insufficient", "evidence_ids": [], "missing": "The research boundary was reached without evidence.", "completion_basis": "The no-progress boundary was reached."}], "audit_events": [{"event_id": "close_2", "version": 2, "operation": "revise", "affected_item_ids": ["blocked_item"], "replacement_item_ids": [], "note": "close"}]} )])
+            if must_finalize:
+                return Decision(action="answer", final_answer=FinalAnswer(status="insufficient_evidence", research_status="insufficient", answer_blocks=[], research_item_dispositions=[{"item_id": "blocked_item", "disposition": "insufficient", "completion_basis": "The no-progress boundary was reached.", "evidence_ids": [], "missing": "The research boundary was reached without evidence."}], limitations=["no progress"], missing_aspects=["answer evidence"]))
+            if not getattr(self, "started", False):
+                self.started = True
+                return Decision(action="tool", tool_calls=[ToolCall(call_id="ledger", name="manage_research_ledger", arguments={"objective": "track", "action": "create", "items": [{"item_id": "blocked_item", "kind": "research_item", "requirement": "answer q", "source_text": None, "normalized_requirement": None, "research_question": "Answer q", "evidence_requirement": "text", "lifecycle": "pending", "disposition": None, "evidence_ids": [], "missing": "", "completion_basis": ""}], "audit_events": []})])
             return Decision(action="tool", tool_calls=[ToolCall(call_id="same", name="unknown", arguments={"objective": "make no progress"})])
 
         def close(self):

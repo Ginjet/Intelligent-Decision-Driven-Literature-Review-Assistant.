@@ -88,7 +88,7 @@ def test_answer_blocks_separate_history_recall_from_current_evidence():
 def test_visual_tools_are_hidden_and_rejected_without_vision():
     context = ResearchContext.create(_request())
     tools = ResearchTools(FakeResearch(), context, vision=False)
-    assert {item["name"] for item in tools.schemas()} == {"search", "inspect", "read_text", "locate_page"}
+    assert {item["name"] for item in tools.schemas()} == {"search", "inspect", "read_text", "locate_page", "manage_research_ledger"}
     result = tools.execute("view_page", {"objective": "inspect the figure"})
     assert result["status"] == "blocked"
     assert result["error"]["code"] == "visual_capability_disabled"

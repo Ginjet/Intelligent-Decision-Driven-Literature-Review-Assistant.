@@ -135,13 +135,42 @@ class ScriptedSession:
                 action="tool",
                 tool_calls=[
                     ToolCall(
+                        call_id="ledger_1",
+                        name="manage_research_ledger",
+                        arguments={
+                            "objective": "track the answer",
+                            "action": "create",
+                            "items": [{
+                                "item_id": "research_1",
+                                "kind": "research_item",
+                                "requirement": "find the deadline",
+                                "source_text": None,
+                                "normalized_requirement": None,
+                                "research_question": "What is the deadline?",
+                                "evidence_requirement": "current text observation",
+                                "lifecycle": "pending",
+                                "disposition": None,
+                                "evidence_ids": [],
+                                "missing": "",
+                                "completion_basis": "",
+                            }],
+                            "audit_events": [],
+                        },
+                    )
+                ],
+            )
+        if self.decisions == 2:
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
                         call_id="call_1",
                         name="search",
                         arguments={"objective": "find the deadline", "query": request.question},
                     )
                 ],
             )
-        if self.decisions == 2:
+        if self.decisions == 3:
             return Decision(
                 action="tool",
                 tool_calls=[
@@ -152,11 +181,49 @@ class ScriptedSession:
                     )
                 ],
             )
+        if self.decisions == 4:
+            observation = context["research_state"]["observations"][0]
+            return Decision(
+                action="tool",
+                tool_calls=[
+                    ToolCall(
+                        call_id="ledger_2",
+                        name="manage_research_ledger",
+                        arguments={
+                            "objective": "close the answer",
+                            "action": "revise",
+                            "items": [{
+                                "item_id": "research_1",
+                                "kind": "research_item",
+                                "requirement": "find the deadline",
+                                "source_text": None,
+                                "normalized_requirement": None,
+                                "research_question": "What is the deadline?",
+                                "evidence_requirement": "current text observation",
+                                "lifecycle": "terminal",
+                                "disposition": "supported",
+                                "evidence_ids": [observation["observation_id"]],
+                                "missing": "",
+                                "completion_basis": "The current text observation answers the research question.",
+                            }],
+                            "audit_events": [{
+                                "event_id": "ledger_event_002",
+                                "version": 2,
+                                "operation": "revise",
+                                "affected_item_ids": ["research_1"],
+                                "replacement_item_ids": [],
+                                "note": "close after reading evidence",
+                            }],
+                        },
+                    )
+                ],
+            )
         observation = context["research_state"]["observations"][0]
         return Decision(
             action="answer",
             final_answer=FinalAnswer(
                 status="answered",
+                research_status="complete",
                 answer_blocks=[
                     AnswerBlock(
                         text="The deadline is 30 June.",
@@ -164,6 +231,13 @@ class ScriptedSession:
                         claim_type="direct",
                     )
                 ],
+                research_item_dispositions=[{
+                    "item_id": "research_1",
+                    "disposition": "supported",
+                    "completion_basis": "The current text observation answers the research question.",
+                    "evidence_ids": [observation["observation_id"]],
+                    "missing": "",
+                }],
             ),
         )
 

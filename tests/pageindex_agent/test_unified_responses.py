@@ -9,7 +9,7 @@ from pageindex_agent.domain import DocumentSummary, ResearchLimits, TurnRequest
 from pageindex_agent.infrastructure.model_adapter import ModelTurnSession
 from pageindex_agent.infrastructure.openai_transport import OpenAITransport
 from pageindex_agent.model_contracts import ModelFunctionCall, ModelStep, ModelStepInput, ModelToolOutput, ModelUsage
-from pageindex_agent.research.contracts import SubmitAnswerArguments
+from pageindex_agent.research.contracts import LedgerItemInput, ResearchLedger, SubmitAnswerArguments
 from pageindex_agent.research.state import EvidenceLedger, ResearchContext, ResearchContractError
 from pageindex_agent.research.tools import ResearchTools
 from pageindex_agent.research.graph import ResearchTurnRunner
@@ -128,14 +128,37 @@ def test_visual_finding_citation_resolves_to_its_rendered_source():
         },
     )
     finding_id = finding["observations"][0]["observation_id"]
+    context.control.set_ledger(
+        ResearchLedger(
+            ledger_id="ledger_1",
+            version=1,
+            items=[LedgerItemInput.model_validate({
+                "item_id": "visual_1",
+                "kind": "research_item",
+                "requirement": "describe the chart",
+                "source_text": None,
+                "normalized_requirement": None,
+                "research_question": "What is shown?",
+                "evidence_requirement": "visual finding",
+                "lifecycle": "terminal",
+                "disposition": "supported",
+                "evidence_ids": [finding_id],
+                "missing": "",
+                "completion_basis": "The page was viewed and a visual finding was recorded.",
+            })],
+        )
+    )
 
     result = ResearchTurnRunner._finalize_submission(
         context,
-        SubmitAnswerArguments(
-            research_status="complete",
-            answer_blocks=[{"text": "A chart", "evidence_ids": [finding_id], "claim_type": "direct"}],
-        ),
-    )
+            SubmitAnswerArguments(
+                research_status="complete",
+                answer_blocks=[{"text": "A chart", "evidence_ids": [finding_id], "claim_type": "direct"}],
+                research_item_dispositions=[{"item_id": "visual_1", "disposition": "supported", "completion_basis": "The page was viewed and a visual finding was recorded.", "evidence_ids": [finding_id], "missing": ""}],
+                limitations=[],
+                missing_aspects=[],
+            ),
+        )
 
     assert result.citations[0].source_kind == "rendered_page"
     assert result.citations[0].physical_page == 1
@@ -145,7 +168,13 @@ def test_visual_finding_citation_resolves_to_its_rendered_source():
 def test_terminal_schema_keeps_research_status_separate_from_outcome():
     with pytest.raises(ValueError):
         SubmitAnswerArguments(research_status="partial", answer_blocks=[], missing_aspects=[])
-    valid = SubmitAnswerArguments(research_status="insufficient", limitations=["not found"])
+    valid = SubmitAnswerArguments(
+        research_status="insufficient",
+        answer_blocks=[],
+        research_item_dispositions=[],
+        limitations=["not found"],
+        missing_aspects=[],
+    )
     assert valid.research_status == "insufficient"
 
 
@@ -163,14 +192,24 @@ class NativeScriptedSession:
         self.inputs.append(step_input)
         self.step += 1
         if self.step == 1:
-            return ModelStep(status="completed", function_calls=(ModelFunctionCall(call_id="search_1", name="search", arguments={"objective": "find it", "query": "q", "research_item_ids": []}),))
+            return ModelStep(status="completed", function_calls=(ModelFunctionCall(call_id="ledger_1", name="manage_research_ledger", arguments={"objective": "track", "action": "create", "items": [{"item_id": "research_1", "kind": "research_item", "requirement": "answer q", "source_text": None, "normalized_requirement": None, "research_question": "Answer q", "evidence_requirement": "text", "lifecycle": "pending", "disposition": None, "evidence_ids": [], "missing": "", "completion_basis": ""}], "audit_events": []}),))
         if self.step == 2:
+            return ModelStep(status="completed", function_calls=(ModelFunctionCall(call_id="search_1", name="search", arguments={"objective": "find it", "query": "q", "research_item_ids": []}),))
+        if self.step == 3:
             return ModelStep(status="completed", function_calls=(ModelFunctionCall(call_id="read_1", name="read_text", arguments={"objective": "read it", "handles": ["h_001"], "research_item_ids": []}),))
-        observation_id = self.inputs[-1].tool_outputs[0].result["observations"][0]["observation_id"]
+        if self.step == 4:
+            observation_id = self.inputs[-1].tool_outputs[0].result["observations"][0]["observation_id"]
+            return ModelStep(status="completed", function_calls=(ModelFunctionCall(call_id="ledger_2", name="manage_research_ledger", arguments={"objective": "close", "action": "revise", "items": [{"item_id": "research_1", "kind": "research_item", "requirement": "answer q", "source_text": None, "normalized_requirement": None, "research_question": "Answer q", "evidence_requirement": "text", "lifecycle": "terminal", "disposition": "supported", "evidence_ids": [observation_id], "missing": "", "completion_basis": "read current text"}], "audit_events": [{"event_id": "ledger_2", "version": 2, "operation": "revise", "affected_item_ids": ["research_1"], "replacement_item_ids": [], "note": "close"}]}),))
+        observation_id = next(
+            output.result["observations"][0]["observation_id"]
+            for step_input in reversed(self.inputs)
+            for output in step_input.tool_outputs
+            if output.result.get("observations")
+        )
         return ModelStep(status="completed", function_calls=(ModelFunctionCall(call_id="answer_1", name="submit_answer", arguments={
             "research_status": "complete",
             "answer_blocks": [{"text": "The deadline is 30 June.", "evidence_ids": [observation_id], "history_message_ids": [], "claim_type": "direct"}],
-            "research_item_dispositions": [], "limitations": [], "missing_aspects": [],
+            "research_item_dispositions": [{"item_id": "research_1", "disposition": "supported", "completion_basis": "read current text", "evidence_ids": [observation_id], "missing": ""}], "limitations": [], "missing_aspects": [],
         }),))
 
     def close(self):
@@ -183,7 +222,7 @@ def test_runner_uses_native_function_calls_and_direct_terminal_submission():
     assert result.research_status == "complete"
     assert result.outcome == "answered"
     assert [call.name for call in session.inputs[0].tool_outputs] == []
-    assert len(session.inputs) == 3
+    assert len(session.inputs) == 5
 
 
 class ContextBudgetSession:
@@ -205,23 +244,29 @@ class ContextBudgetSession:
                 status="completed",
                 function_calls=(
                     ModelFunctionCall(
-                        call_id="read_1",
-                        name="read_text",
+                        call_id="ledger_1",
+                        name="manage_research_ledger",
                         arguments={
-                            "objective": "read it",
-                            "doc_id": "doc_1",
-                            "document_revision": REVISION,
-                            "start_line": 1,
-                            "end_line": 1,
-                            "research_item_ids": [],
+                            "objective": "track",
+                            "action": "create",
+                            "items": [{"item_id": "context_item", "kind": "research_item", "requirement": "answer q", "source_text": None, "normalized_requirement": None, "research_question": "Answer q", "evidence_requirement": "text", "lifecycle": "pending", "disposition": None, "evidence_ids": [], "missing": "", "completion_basis": ""}],
+                            "audit_events": [],
                         },
                     ),
                 ),
-                usage=ModelUsage(input_tokens=80 if self.hard else 5, output_tokens=1, total_tokens=81 if self.hard else 6),
+                usage=ModelUsage(input_tokens=80 if self.hard else 1, output_tokens=1, total_tokens=81 if self.hard else 2),
             )
         if self.hard:
             raise AssertionError("the hard context limit must prevent another model request")
-        observation_id = self.inputs[-1].tool_outputs[0].result["observations"][0]["observation_id"]
+        if self.step == 2:
+            return ModelStep(
+                status="completed",
+                function_calls=(ModelFunctionCall(call_id="read_1", name="read_text", arguments={"objective": "read it", "doc_id": "doc_1", "document_revision": REVISION, "start_line": 1, "end_line": 1, "research_item_ids": []}),),
+                usage=ModelUsage(input_tokens=5, output_tokens=1, total_tokens=6),
+            )
+        observation_id = next(output.result["observations"][0]["observation_id"] for item in reversed(self.inputs) for output in item.tool_outputs if output.result.get("observations"))
+        if self.step == 3:
+            return ModelStep(status="completed", function_calls=(ModelFunctionCall(call_id="ledger_2", name="manage_research_ledger", arguments={"objective": "close", "action": "revise", "items": [{"item_id": "context_item", "kind": "research_item", "requirement": "answer q", "source_text": None, "normalized_requirement": None, "research_question": "Answer q", "evidence_requirement": "text", "lifecycle": "terminal", "disposition": "supported", "evidence_ids": [observation_id], "missing": "", "completion_basis": "The text observation answers q."}], "audit_events": [{"event_id": "ledger_2", "version": 2, "operation": "revise", "affected_item_ids": ["context_item"], "replacement_item_ids": [], "note": "close"}]}),))
         return ModelStep(
             status="completed",
             function_calls=(
@@ -231,7 +276,7 @@ class ContextBudgetSession:
                     arguments={
                         "research_status": "complete",
                         "answer_blocks": [{"text": "The deadline is 30 June.", "evidence_ids": [observation_id], "history_message_ids": [], "claim_type": "direct"}],
-                        "research_item_dispositions": [],
+                        "research_item_dispositions": [{"item_id": "context_item", "disposition": "supported", "completion_basis": "The text observation answers q.", "evidence_ids": [observation_id], "missing": ""}],
                         "limitations": [],
                         "missing_aspects": [],
                     },
@@ -262,11 +307,11 @@ def test_context_budget_soft_limit_enters_finalization():
     result = ResearchTurnRunner(FakeResearch(), lambda: session).run(request)
 
     assert result.research_status == "complete"
-    assert session.inputs[1].must_finalize is True
-    assert session.inputs[1].operation == "finalization"
+    assert session.inputs[2].must_finalize is True
+    assert session.inputs[2].operation == "finalization"
 
 
-def test_context_budget_hard_limit_returns_insufficient_without_next_request():
+def test_context_budget_hard_limit_returns_explicit_failure_without_next_request():
     request = _request().model_copy(
         update={
             "limits": ResearchLimits(
@@ -281,11 +326,10 @@ def test_context_budget_hard_limit_returns_insufficient_without_next_request():
     )
     session = ContextBudgetSession(hard=True)
 
-    result = ResearchTurnRunner(FakeResearch(), lambda: session).run(request)
+    with pytest.raises(ResearchContractError, match="context limit") as error:
+        ResearchTurnRunner(FakeResearch(), lambda: session).run(request)
 
-    assert result.outcome == "insufficient_evidence"
-    assert result.research_status == "insufficient"
-    assert result.stop_reason == "context_limit"
+    assert error.value.code == "context_limit"
     assert session.step == 1
 
 
@@ -346,7 +390,7 @@ def test_formal_nested_tool_schemas_are_strict_and_explicit():
     context = ResearchContext.create(_request())
     schemas = {item["name"]: item for item in ResearchTools(FakeResearch(), context, vision=True, formal=True).schemas()}
 
-    checklist_item = schemas["manage_research_checklist"]["parameters"]["properties"]["items"]["items"]
+    checklist_item = schemas["manage_research_ledger"]["parameters"]["properties"]["items"]["items"]
     visual_finding = schemas["record_visual_findings"]["parameters"]["properties"]["findings"]["items"]
 
     assert checklist_item["additionalProperties"] is False

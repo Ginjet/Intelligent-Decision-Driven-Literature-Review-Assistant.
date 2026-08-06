@@ -98,6 +98,27 @@ def test_search_inspect_read_text_closes_handle_chain():
     assert tools.execute("read_text", {"objective": "read deadline", "handles": [node["handle"]]})["observations"]
 
 
+def test_inspect_handle_ignores_echoed_document_locator_metadata():
+    context = ResearchContext.create(_request())
+    tools = ResearchTools(FakeResearch(), context)
+    search = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
+    candidate = search["handles"][0]["handle"]
+
+    result = tools.execute(
+        "inspect",
+        {
+            "objective": "inspect candidate",
+            "handles": [candidate],
+            "doc_id": "doc_1",
+            "document_revision": REVISION,
+            "node_id": None,
+        },
+    )
+
+    assert result["status"] == "progress"
+    assert any(item["kind"] == "node" for item in result["handles"])
+
+
 def test_direct_node_inspect_returns_readable_node_handle():
     context = ResearchContext.create(_request())
     tools = ResearchTools(FakeResearch(), context)
@@ -108,6 +129,50 @@ def test_direct_node_inspect_returns_readable_node_handle():
     result = tools.execute("read_text", {"objective": "read node", "handles": [node["handle"]]})
     assert result["status"] == "progress"
     assert result["observations"][0]["source_kind"] == "markdown_lines"
+
+
+def test_node_read_does_not_add_node_id_to_page_refs():
+    class PageEvidenceResearch(FakeResearch):
+        def __init__(self):
+            super().__init__()
+            self.page_refs = []
+
+        def evidence_refs(self, node_refs):
+            self.calls.append("evidence_refs")
+            return [
+                {
+                    "doc_id": "doc_1",
+                    "node_id": ref["node_id"],
+                    "document_revision": REVISION,
+                    "page_refs": [
+                        {
+                            "doc_id": "doc_1",
+                            "document_revision": REVISION,
+                            "physical_page": 2,
+                        }
+                    ],
+                }
+                for ref in node_refs
+            ]
+
+        def parsed_pages(self, refs, include=("text", "blocks", "assets")):
+            self.page_refs.extend(dict(ref) for ref in refs)
+            return super().parsed_pages(refs, include)
+
+    research = PageEvidenceResearch()
+    context = ResearchContext.create(_request(document_type="pdf", page_count=2))
+    tools = ResearchTools(research, context)
+
+    inspected = tools.execute(
+        "inspect", {"objective": "inspect node", "doc_id": "doc_1", "node_id": "0001"}
+    )
+    node = next(item for item in inspected["handles"] if item["kind"] == "node")
+    result = tools.execute("read_text", {"objective": "read page", "handles": [node["handle"]]})
+
+    assert result["observations"]
+    assert research.page_refs == [
+        {"doc_id": "doc_1", "document_revision": REVISION, "physical_page": 2}
+    ]
 
 
 def test_page_handle_can_read_parsed_pdf_text():
