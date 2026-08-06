@@ -16,7 +16,24 @@ class GatewayRunner:
     def run(self, _request, progress=None):
         if progress:
             progress(ProgressEvent(kind="phase", message="scripted phase"))
-            progress(ProgressEvent(kind="evidence", message="scripted evidence"))
+            progress(
+                ProgressEvent(
+                    kind="action",
+                    message="正在查找：scripted objective",
+                    tool_name="search",
+                    objective="scripted objective",
+                )
+            )
+            progress(
+                ProgressEvent(
+                    kind="evidence",
+                    message="已获得 1 条可引用证据",
+                    tool_name="read_text",
+                    objective="scripted evidence",
+                    locator={"documents": ["notes.md"], "lineRanges": [{"start": 2, "end": 4}]},
+                    observation_count=1,
+                )
+            )
         return TurnResult(outcome="answered", assistant_content="Scripted answer")
 
 
@@ -106,6 +123,8 @@ def test_gateway_bootstrap_scope_and_idempotent_submit(tmp_path):
         ).text
         assert "event: answer" in events
         assert "event: complete" in events
+        assert '"objective": "scripted objective"' in events
+        assert '"lineRanges": [{"start": 2, "end": 4}]' in events
     repository.close()
 
 

@@ -76,7 +76,29 @@ class DemoRunner:
     def run(self, _request, progress=None):
         if progress:
             progress(ProgressEvent(kind="phase", message="Fixture phase"))
-            progress(ProgressEvent(kind="evidence", message="Fixture evidence"))
+            progress(
+                ProgressEvent(
+                    kind="action",
+                    message="正在查找：fixture answer",
+                    tool_name="search",
+                    objective="fixture answer",
+                )
+            )
+            progress(
+                ProgressEvent(
+                    kind="evidence",
+                    message="已获得 1 条可引用证据",
+                    tool_name="read_text",
+                    objective="确认 fixture answer",
+                    locator={
+                        "documents": ["research-notes.md"],
+                        "lineRanges": [{"start": 1, "end": 8}],
+                        "sourceKinds": ["markdown_lines"],
+                    },
+                    effect={"new_observations": 1},
+                    observation_count=1,
+                )
+            )
         return TurnResult(outcome="answered", assistant_content="Fixture answer")
 
 
@@ -162,6 +184,13 @@ def main() -> int:
                 raise
             if "Fixture answer" not in page.locator(".answer-body").inner_text():
                 raise AssertionError("the fixture answer was not rendered")
+            page.locator(".progress-details").first.click()
+            page.get_by_text("正在查找：fixture answer").first.wait_for()
+            page.get_by_text("确认 fixture answer").first.wait_for()
+            page.locator(".segmented-control button[role='tab']").filter(has_text="Trace").click()
+            page.locator(".trace-content").wait_for(timeout=10_000)
+            page.locator(".trace-item").first.wait_for(timeout=10_000)
+            page.get_by_text("正在查找：fixture answer", exact=True).first.wait_for(timeout=10_000)
             for index in range(7):
                 composer = page.locator("textarea[aria-label='研究问题']")
                 expected_turns = index + 2

@@ -218,11 +218,18 @@ class NativeScriptedSession:
 
 def test_runner_uses_native_function_calls_and_direct_terminal_submission():
     session = NativeScriptedSession()
-    result = ResearchTurnRunner(FakeResearch(), lambda: session).run(_request())
+    progress = []
+    result = ResearchTurnRunner(FakeResearch(), lambda: session).run(_request(), progress.append)
     assert result.research_status == "complete"
     assert result.outcome == "answered"
     assert [call.name for call in session.inputs[0].tool_outputs] == []
     assert len(session.inputs) == 5
+    search_action = next(event for event in progress if event.kind == "action" and event.tool_name == "search")
+    assert search_action.message == "正在查找：find it"
+    assert search_action.objective == "find it"
+    read_evidence = next(event for event in progress if event.kind == "evidence" and event.tool_name == "read_text")
+    assert read_evidence.observation_count == 1
+    assert read_evidence.locator == {"documents": ["notes.md"], "lineRanges": [{"start": 2, "end": 4}], "sourceKinds": ["markdown_lines"]}
 
 
 class ContextBudgetSession:
