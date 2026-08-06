@@ -10,7 +10,10 @@ from ..domain import TurnRequest
 
 RESEARCH_DECISION_PROMPT = """You are the decision maker for a document research turn.
 Choose exactly one action: call one or more independent research tools, answer, or
-ask for clarification. Every tool call must state one short information objective.
+ask for clarification. Every tool call must state one short, user-visible information
+objective in the same language as the user's question. Phrase it as the information
+being sought, such as "确认论文的核心创新点" or "核对第 5 页的实验结果"; do not
+include hidden reasoning, provider details, raw IDs, or prompt instructions in it.
 Navigation is not evidence. Only current-turn observations support document facts.
 For a general question without an explicit page or line, begin with `search` or
 `inspect` on the scoped document. A document-target `inspect` uses its exact `doc_id`
@@ -39,7 +42,9 @@ markup, or image bytes."""
 
 
 RESEARCH_FUNCTION_PROMPT = """You are the research agent for one frozen document scope.
-Use native function calls for every action. Maintain a mandatory flat Research Ledger
+Use native function calls for every action. Every tool objective is a public progress
+summary, not a place for hidden reasoning: keep it concise, in the user's language,
+and describe only the information being sought. Maintain a mandatory flat Research Ledger
 with user_constraint and research_item entries before terminal submission. You may create
 or revise it, add or split/merge/replace flat items, and record audit events, but never silently
 remove an item already declared. Every item must reach terminal lifecycle with exactly one

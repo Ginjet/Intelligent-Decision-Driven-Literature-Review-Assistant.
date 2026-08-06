@@ -108,6 +108,21 @@ def _write_sse(event: dict[str, Any]) -> str:
     return f"id: {event['id']}\nevent: {event['event']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
+def _progress_payload(event: Any) -> dict[str, Any]:
+    return {
+        "message": event.message,
+        "toolName": event.tool_name,
+        "objective": event.objective,
+        "locator": dict(event.locator or {}),
+        "effect": dict(event.effect or {}),
+        "handleKinds": list(event.handle_kinds),
+        "observationCount": event.observation_count,
+        "budget": dict(event.budget or {}),
+        "errorCode": event.error_code,
+        "retryable": event.retryable,
+    }
+
+
 def _health(application: AgentApplicationService | None, config: AgentConfig | None, frontend: Path, bootstrap_error: Exception | None) -> dict[str, Any]:
     agent_status = "ready" if application is not None else "failed"
     db_status = "ready" if application is not None else "unavailable"
@@ -174,14 +189,7 @@ def _start_turn(request: Request, conversation_id: str, question: str, *, comman
             attempt_id,
             turn.turn_id,
             event.kind,
-            {
-                "message": event.message,
-                "toolName": event.tool_name,
-                "effect": dict(event.effect or {}),
-                "observationCount": event.observation_count,
-                "budget": dict(event.budget or {}),
-                "errorCode": event.error_code,
-            },
+            _progress_payload(event),
         )
 
     def execute() -> None:
@@ -611,7 +619,7 @@ def _resume_turn(request: Request, service: AgentApplicationService, turn_id: st
 
     def execute() -> None:
         try:
-            result = service.execute_turn(turn_id, lambda event: request.app.state.events.append(attempt_id, turn_id, event.kind, {"message": event.message}), should_pause=pause_event.is_set)
+            result = service.execute_turn(turn_id, lambda event: request.app.state.events.append(attempt_id, turn_id, event.kind, _progress_payload(event)), should_pause=pause_event.is_set)
             if isinstance(result, TurnResult):
                 if callable(set_attempt_status):
                     set_attempt_status(attempt_id, "completed")

@@ -55,6 +55,14 @@ class CitationSnapshot(StrictModel):
 class ProgressRecord(StrictModel):
     kind: Literal["phase", "action", "evidence", "checkpoint", "output", "complete", "error"]
     message: str = Field(min_length=1)
+    tool_name: str | None = None
+    objective: str | None = None
+    locator: dict[str, Any] = Field(default_factory=dict)
+    effect: dict[str, Any] = Field(default_factory=dict)
+    observation_count: int = Field(default=0, ge=0)
+    budget: dict[str, Any] = Field(default_factory=dict)
+    error_code: str | None = None
+    retryable: bool | None = None
 
 
 class TurnRecord(StrictModel):

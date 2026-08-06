@@ -22,6 +22,8 @@ def _emit(
     message: str,
     *,
     tool_name: str | None = None,
+    objective: str | None = None,
+    locator: Mapping[str, Any] | None = None,
     effect: Mapping[str, Any] | None = None,
     handle_kinds: tuple[str, ...] = (),
     observation_count: int = 0,
@@ -34,6 +36,8 @@ def _emit(
             kind=kind,
             message=message,
             tool_name=tool_name,
+            objective=objective,
+            locator=locator,
             effect=effect,
             handle_kinds=handle_kinds,
             observation_count=observation_count,
@@ -44,7 +48,119 @@ def _emit(
     )
 
 
-def _tool_start_message(name: str) -> str:
+def _event_objective(arguments: Mapping[str, Any]) -> str | None:
+    value = arguments.get("objective")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return " ".join(value.split())[:240]
+
+
+def _public_locator(
+    context: ResearchContext,
+    *,
+    arguments: Mapping[str, Any] | None = None,
+    result: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Project document coordinates without exposing handles, node IDs, or text."""
+
+    refs: list[Mapping[str, Any]] = []
+    source_kinds: list[str] = []
+    if arguments is not None:
+        handles = arguments.get("handles")
+        if isinstance(handles, list):
+            try:
+                refs.extend(record.ref for record in context.handles.resolve_many(handles))
+            except Exception:
+                pass
+        direct = {
+            key: arguments[key]
+            for key in ("doc_id", "physical_page", "start_line", "end_line", "asset_id")
+            if arguments.get(key) is not None
+        }
+        if direct:
+            refs.append(direct)
+    if result is not None:
+        observations = result.get("observations")
+        if isinstance(observations, list):
+            for observation in observations[:16]:
+                if not isinstance(observation, Mapping):
+                    continue
+                source_ref = observation.get("source_ref")
+                if isinstance(source_ref, Mapping):
+                    refs.append(source_ref)
+                source_kind = observation.get("source_kind")
+                if isinstance(source_kind, str) and source_kind not in source_kinds:
+                    source_kinds.append(source_kind)
+        handles = result.get("handles")
+        if isinstance(handles, list):
+            for handle in handles[:16]:
+                if isinstance(handle, Mapping) and isinstance(handle.get("ref"), Mapping):
+                    refs.append(handle["ref"])
+
+    documents: list[str] = []
+    pages: list[int] = []
+    line_ranges: list[dict[str, int]] = []
+    for ref in refs:
+        doc_id = ref.get("doc_id")
+        if isinstance(doc_id, str):
+            name = context.document_name(doc_id)
+            if name not in documents:
+                documents.append(name)
+        page = ref.get("physical_page")
+        if isinstance(page, int) and page > 0 and page not in pages:
+            pages.append(page)
+        start_line = ref.get("start_line")
+        end_line = ref.get("end_line")
+        if isinstance(start_line, int) and isinstance(end_line, int) and start_line > 0 and end_line >= start_line:
+            line_range = {"start": start_line, "end": end_line}
+            if line_range not in line_ranges:
+                line_ranges.append(line_range)
+
+    locator: dict[str, Any] = {}
+    if documents:
+        locator["documents"] = documents[:3]
+    if pages:
+        locator["pages"] = sorted(pages)[:8]
+    if line_ranges:
+        locator["lineRanges"] = line_ranges[:8]
+    if source_kinds:
+        locator["sourceKinds"] = source_kinds[:4]
+    return locator or None
+
+
+def _locator_suffix(locator: Mapping[str, Any] | None) -> str:
+    if not locator:
+        return ""
+    parts: list[str] = []
+    documents = locator.get("documents")
+    if isinstance(documents, list) and documents:
+        parts.append(str(documents[0]))
+    pages = locator.get("pages")
+    if isinstance(pages, list) and pages:
+        parts.append("第 " + ", ".join(str(item) for item in pages[:3]) + " 页")
+    ranges = locator.get("lineRanges")
+    if isinstance(ranges, list) and ranges:
+        first = ranges[0]
+        if isinstance(first, Mapping):
+            parts.append(f"第 {first.get('start')}-{first.get('end')} 行")
+    return f"（{' · '.join(parts)}）" if parts else ""
+
+
+def _tool_start_message(name: str, objective: str | None = None, locator: Mapping[str, Any] | None = None) -> str:
+    labels = {
+        "search": "正在查找",
+        "continue_result": "正在展开检索结果",
+        "inspect": "正在梳理文档结构",
+        "read_text": "正在读取原文",
+        "locate_page": "正在定位页面",
+        "view_page": "正在查看页面视觉信息",
+        "view_asset": "正在查看图像或表格",
+        "manage_research_ledger": "正在整理研究问题清单",
+        "record_visual_findings": "正在整理视觉发现",
+    }
+    label = labels.get(name, "正在执行研究步骤")
+    if objective:
+        return f"{label}：{objective}{_locator_suffix(locator)}"
     return {
         "search": "正在发现相关文档位置",
         "inspect": "正在检查文档导航信息",
@@ -53,6 +169,18 @@ def _tool_start_message(name: str) -> str:
         "view_page": "正在读取页面视觉证据",
         "view_asset": "正在读取图像或表格视觉证据",
     }.get(name, "正在执行研究步骤")
+
+
+def _tool_result_message(observation_count: int, effect: Mapping[str, Any], error_code: str | None) -> str:
+    if observation_count:
+        return f"已获得 {observation_count} 条可引用证据"
+    if any(isinstance(effect.get(key), int) and effect.get(key, 0) > 0 for key in ("new_navigation", "new_actionable_handles")):
+        return "已定位到新的文档位置，准备继续读取"
+    if error_code:
+        return "这一步没有成功，研究路径将根据错误调整"
+    if effect:
+        return "研究动作已处理，正在评估下一步"
+    return "这一步没有获得新进展，正在重新判断"
 
 
 def _budget_result(objective: str, code: str, message: str) -> dict[str, Any]:
@@ -180,6 +308,15 @@ class ResearchTurnRunner:
             }
             for call in decision.tool_calls:
                 objective = str(call.arguments.get("objective", "research objective"))
+                locator = _public_locator(context, arguments=call.arguments)
+                _emit(
+                    progress,
+                    "action",
+                    _tool_start_message(call.name, objective, locator),
+                    tool_name=call.name,
+                    objective=objective,
+                    locator=locator,
+                )
                 requested_handles = call.arguments.get("handles")
                 if isinstance(requested_handles, list) and any(
                     isinstance(item, str)
@@ -194,7 +331,15 @@ class ResearchTurnRunner:
                     )
                     context.record_tool_result(result, source_call_id=call.call_id, research_item_ids=call.arguments.get("research_item_ids", []))
                     context.budget.record(result["status"], result.get("effect"))
-                    _emit(progress, "error", "这一步依赖刚获得的定位信息，将在下一轮决策")
+                    _emit(
+                        progress,
+                        "error",
+                        "这一步依赖刚获得的定位信息，将在下一轮决策",
+                        tool_name=call.name,
+                        objective=objective,
+                        locator=locator,
+                        error_code="dependency_requires_next_decision",
+                    )
                     continue
                 logical_key = tools.logical_operation_key(call.name, call.arguments)
                 if not context.budget.try_consume(call.name, logical_key):
@@ -204,9 +349,16 @@ class ResearchTurnRunner:
                         "The research budget does not allow another tool call.",
                     )
                     context.record_tool_result(result, source_call_id=call.call_id, research_item_ids=call.arguments.get("research_item_ids", []))
-                    _emit(progress, "error", "研究预算已达到边界")
+                    _emit(
+                        progress,
+                        "error",
+                        "研究预算已达到边界",
+                        tool_name=call.name,
+                        objective=objective,
+                        locator=locator,
+                        error_code=context.budget.stop_reason,
+                    )
                     break
-                _emit(progress, "action", _tool_start_message(call.name))
                 try:
                     result = tools.execute(call.name, call.arguments)
                 except ResearchContractError as exc:
@@ -218,20 +370,25 @@ class ResearchTurnRunner:
                 self._sync_attachments(context, session)
                 context.mark_visual_source_shown(tuple(context.pending_visual_sources))
                 effect = result.get("effect") if isinstance(result.get("effect"), Mapping) else {}
-                if effect.get("new_observations", 0):
+                observation_count = int(effect.get("new_observations", 0) or 0)
+                locator = _public_locator(context, arguments=call.arguments, result=result)
+                result_error = str(result["error"].get("code")) if isinstance(result.get("error"), Mapping) else None
+                if observation_count:
                     event_kind = "evidence"
-                    event_message = "已获得新的可引用证据"
+                    event_message = _tool_result_message(observation_count, effect, result_error)
                 elif effect.get("new_navigation", 0) or effect.get("new_actionable_handles", 0):
                     event_kind = "checkpoint"
-                    event_message = "已获得新的文档导航信息"
+                    event_message = _tool_result_message(observation_count, effect, result_error)
                 else:
                     event_kind = "error"
-                    event_message = "这一步没有获得新进展，模型将重新判断"
+                    event_message = _tool_result_message(observation_count, effect, result_error)
                 _emit(
                     progress,
                     event_kind,
                     event_message,
                     tool_name=call.name,
+                    objective=objective,
+                    locator=locator,
                     effect={
                         key: value
                         for key, value in effect.items()
@@ -242,9 +399,9 @@ class ResearchTurnRunner:
                         for item in result.get("handles", [])
                         if isinstance(item, Mapping) and isinstance(item.get("kind"), str)
                     ),
-                    observation_count=int(effect.get("new_observations", 0) or 0),
+                    observation_count=observation_count,
                     budget=context.budget.context(),
-                    error_code=str(result["error"].get("code")) if isinstance(result.get("error"), Mapping) else None,
+                    error_code=result_error,
                     retryable=bool(result["error"].get("retryable")) if isinstance(result.get("error"), Mapping) else None,
                 )
                 if context.budget.requires_finalization:
@@ -681,6 +838,16 @@ class ResearchTurnRunner:
     def _execute_function_call(self, tools: ResearchTools, context: ResearchContext, call: Any, progress: ProgressCallback) -> dict[str, Any]:
         arguments = dict(call.arguments)
         arguments["call_id"] = call.call_id
+        objective = _event_objective(arguments)
+        locator = _public_locator(context, arguments=arguments)
+        _emit(
+            progress,
+            "action",
+            _tool_start_message(call.name, objective, locator),
+            tool_name=call.name,
+            objective=objective,
+            locator=locator,
+        )
         logical_key = tools.logical_operation_key(call.name, call.arguments)
         if not context.budget.try_consume(call.name, logical_key):
             result = self._error_result(
@@ -723,7 +890,21 @@ class ResearchTurnRunner:
             context.control.must_finalize = True
             context.control.stop_reason = "no_progress_limit"
         observation_count = int(effect.get("new_observations", 0) or 0)
-        _emit(progress, "evidence" if observation_count else "checkpoint", "已获得新的研究状态" if effect else "研究动作已处理", tool_name=call.name, observation_count=observation_count, budget={"no_progress_streak": context.budget.no_progress_streak}, error_code=str(result.get("error", {}).get("code")) if isinstance(result.get("error"), Mapping) else None)
+        locator = _public_locator(context, arguments=arguments, result=result)
+        error_code = str(result.get("error", {}).get("code")) if isinstance(result.get("error"), Mapping) else None
+        _emit(
+            progress,
+            "evidence" if observation_count else "checkpoint",
+            _tool_result_message(observation_count, effect, error_code),
+            tool_name=call.name,
+            objective=objective,
+            locator=locator,
+            effect={key: value for key, value in effect.items() if key == "kind" or (key.startswith("new_") and isinstance(value, int))},
+            observation_count=observation_count,
+            budget={"no_progress_streak": context.budget.no_progress_streak},
+            error_code=error_code,
+            retryable=bool(result.get("error", {}).get("retryable")) if isinstance(result.get("error"), Mapping) else None,
+        )
         return {**result, "call_id": call.call_id, "tool_name": call.name}
 
     @staticmethod

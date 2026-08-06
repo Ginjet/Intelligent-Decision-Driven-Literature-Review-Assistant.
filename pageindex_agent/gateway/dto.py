@@ -142,6 +142,21 @@ def message_payload(value: Message) -> dict[str, Any]:
 
 
 def turn_payload(value: TurnRecord, messages: list[Message] | None = None) -> dict[str, Any]:
+    progress_events: list[dict[str, Any]] = []
+    for item in value.progress_events:
+        event = {"kind": item.kind, "message": item.message}
+        optional_fields = {
+            "toolName": item.tool_name,
+            "objective": item.objective,
+            "locator": item.locator,
+            "effect": item.effect,
+            "observationCount": item.observation_count or None,
+            "budget": item.budget,
+            "errorCode": item.error_code,
+            "retryable": item.retryable,
+        }
+        event.update({key: field for key, field in optional_fields.items() if field not in (None, {}, [])})
+        progress_events.append(event)
     return {
         "turnId": value.turn_id,
         "conversationId": value.conversation_id,
@@ -153,9 +168,7 @@ def turn_payload(value: TurnRecord, messages: list[Message] | None = None) -> di
         "researchStatus": value.research_status,
         "stopReason": value.stop_reason,
         "observedRevisions": value.observed_revisions,
-        "progressEvents": [
-            {"kind": item.kind, "message": item.message} for item in value.progress_events
-        ],
+        "progressEvents": progress_events,
         "failure": (
             {
                 "failureCode": value.failure.failure_code,

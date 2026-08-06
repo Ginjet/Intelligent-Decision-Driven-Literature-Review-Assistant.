@@ -186,12 +186,38 @@ class AgentApplicationService:
         def capture_progress(event: ProgressEvent) -> None:
             if should_pause is not None and should_pause():
                 raise PauseRequested
-            record = ProgressRecord(kind=event.kind, message=event.message)
+            record = ProgressRecord(
+                kind=event.kind,
+                message=event.message,
+                tool_name=event.tool_name,
+                objective=event.objective,
+                locator=dict(event.locator or {}),
+                effect=dict(event.effect or {}),
+                observation_count=event.observation_count,
+                budget=dict(event.budget or {}),
+                error_code=event.error_code,
+                retryable=event.retryable,
+            )
             if not progress_events or progress_events[-1] != record:
                 progress_events.append(record)
             if progress is not None:
                 progress(event)
-            record_agent_event("agent.progress", payload={"kind": event.kind, "message": event.message, "tool_name": event.tool_name, "error_code": event.error_code})
+            record_agent_event(
+                "agent.progress",
+                payload={
+                    "kind": event.kind,
+                    "message": event.message,
+                    "tool_name": event.tool_name,
+                    "objective": event.objective,
+                    "locator": dict(event.locator or {}),
+                    "effect": dict(event.effect or {}),
+                    "handle_kinds": list(event.handle_kinds),
+                    "observation_count": event.observation_count,
+                    "budget": dict(event.budget or {}),
+                    "error_code": event.error_code,
+                    "retryable": event.retryable,
+                },
+            )
 
         try:
             trace_context = bind_agent_trace(self.trace_store, turn.conversation_id, turn.turn_id) if self.trace_store is not None else nullcontext()

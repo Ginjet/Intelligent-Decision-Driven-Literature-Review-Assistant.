@@ -27,6 +27,8 @@ class ProgressEvent:
     kind: Literal["phase", "action", "evidence", "checkpoint", "output", "complete", "error"]
     message: str
     tool_name: str | None = None
+    objective: str | None = None
+    locator: Mapping[str, Any] | None = None
     effect: Mapping[str, Any] | None = None
     handle_kinds: tuple[str, ...] = ()
     observation_count: int = 0
