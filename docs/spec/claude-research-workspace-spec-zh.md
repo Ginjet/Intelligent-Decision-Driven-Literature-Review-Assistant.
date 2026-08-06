@@ -1,8 +1,8 @@
 # Claude 风格本地研究工作台前端全量重做规格
 
-状态：待实施
+状态：已对齐，待实施
 
-标签：`ready-for-agent`
+标签：`ready-for-implementation`
 
 ## Problem Statement
 
@@ -25,7 +25,7 @@ PageIndex 当前的正式 Agent 界面由 Streamlit 外壳和一个独立的 Rea
 
 研究过程使用 SSE 实时传递阶段、工具动作、证据和 checkpoint 事件；最终答案必须在引用、Research Ledger 和结构全部验证完成后一次性呈现，不做未经验证的 token streaming。
 
-研究生命周期将逻辑问题和执行尝试分开：`Turn` 表示一个用户问题，`Attempt` 表示该问题的一次执行。用户暂停后可以在同一个 attempt 中继续；客观失败后在同一个 turn 下创建新的 attempt，并从持久 checkpoint 继续；用户重写问题时创建新的逻辑 turn，旧问题从公共界面和 Agent 上下文中覆盖掉，但私有诊断日志保留。
+研究生命周期将逻辑问题和执行尝试分开：`Turn` 表示一个用户问题，`Attempt` 表示该问题的一次执行。用户暂停后可以在同一个 attempt 中继续；发生任何错误后，用户都可以在同一个 turn 下创建新的 attempt，并由系统尝试从持久 checkpoint 继续；checkpoint 不可恢复时自动从当前 revision 重新研究。用户重写问题时创建新的逻辑 turn，旧问题从公共界面和 Agent 上下文中覆盖掉，但私有诊断日志保留。
 
 ## User Stories
 
@@ -53,8 +53,8 @@ PageIndex 当前的正式 Agent 界面由 Streamlit 外壳和一个独立的 Rea
 22. 作为本地研究者，我想在研究进行时看到新的证据和 checkpoint 状态，以便判断研究是否持续取得进展。
 23. 作为本地研究者，我想在研究进行时暂停当前工作，以便检查过程或修改问题。
 24. 作为本地研究者，我想从暂停时继续同一个 attempt，以便不重复已经完成的工作。
-25. 作为本地研究者，我想在模型或后端出现可重试的客观失败后继续同一个问题，以便复用已经验证的证据。
-26. 作为本地研究者，我想知道失败是否可重试，以便区分等待、继续、重写和放弃。
+25. 作为本地研究者，我想在模型或后端出现错误后继续同一个问题，以便复用已经验证的证据。
+26. 作为本地研究者，我想看到错误代码、原因和下一步动作，以便选择继续、重试、重写或放弃。
 27. 作为本地研究者，我想在 checkpoint 因 stale revision 失效时得到明确提示，以便理解为什么不能复用旧证据。
 28. 作为本地研究者，我想重写当前暂停或中断的问题，以便用新的输入重新开始研究。
 29. 作为本地研究者，我想让被重写的问题从公共研究日志中消失，以便旧问题不污染新的 Agent 上下文。
@@ -79,6 +79,9 @@ PageIndex 当前的正式 Agent 界面由 Streamlit 外壳和一个独立的 Rea
 48. 作为项目维护者，我想保留 PageIndex 的 identity、navigation、evidence 边界，以便前端重做不会把 Agent 状态或答案生成塞回 backend。
 49. 作为项目维护者，我想用 deterministic scripted model 和 mock transport 测试主路径，以便测试不依赖外部模型、API key、Ollama 或公网。
 50. 作为项目维护者，我想用 Playwright 在受控本地环境验证桌面和移动工作流，以便视觉验收不依赖静态截图。
+51. 作为本地研究者，我想通过轮次导航快速跳转到任意研究轮次，以便在长历史中定位问题。
+52. 作为本地研究者，我想展开结构化研究轨迹，以便阅读 Agent 的工具、证据、checkpoint 和错误过程。
+53. 作为项目维护者，我想导出脱敏的 Interaction Trace，以便排查业务问题而不泄露密钥或隐藏推理。
 
 ## Implementation Decisions
 
@@ -88,6 +91,11 @@ PageIndex 当前的正式 Agent 界面由 Streamlit 外壳和一个独立的 Rea
 - Streamlit 和现有历史组件只作为行为参考和迁移输入，不作为新产品运行时。
 - 研究核心、Application Service、SQLite 事实库和 PageIndex backend 的业务边界保留；为 Agent gateway、checkpoint、Attempt 和证据预览增加必要能力。
 - 新产品仍然是本地单用户应用，默认绑定 localhost，不设计远程多人、登录、租户或公网部署。
+- 保留已经验证的用户可见能力：会话创建/切换/重命名/单个删除/批量删除，文档上传/替换/删除，scope 选择，历史和窗口化历史，提问、研究进度、回答、引用和失败重试。
+- 旧运行时会话和旧 SQLite 数据不属于兼容目标。新架构可以使用全新 schema；发现不兼容数据时必须明确提示并允许显式 reset，不做隐式迁移或静默读取。
+- 删除会话只删除该会话的 Turn、Attempt、Checkpoint、Interaction Trace、消息和 citation snapshot，不删除 PageIndex 文档；含活动 Turn 的会话必须先暂停或结束，并需要显式确认。
+- 研究进行中，当前 Turn scope 内的文档禁止替换或删除；可以上传不在当前 scope 的新文档。文档替换保留 `docId`、生成新 revision，旧引用显示 `stale`；文档删除移除所有 scope 关联但保留历史 citation 快照并显示 `deleted`。
+- 文档上传和替换采用同步事务：只有 PageIndex 解析、revision 和索引准备完成后才返回成功；失败不得留下半成品或破坏旧 revision。
 
 ### 2. 技术栈
 
@@ -146,16 +154,29 @@ Checkpoint = Attempt 在安全边界上的可恢复状态
 - `Attempt`：attempt identity、turn identity、生命周期状态、开始/结束时间、失败、停止原因、checkpoint 引用和公开进度。
 - `Checkpoint`：序号、文档 revisions、成功工具输出、validated observations、handles、continuations、Research Ledger、预算、replay 尾部和恢复所需版本信息。
 
+Attempt 的持久状态为 `running`、`paused`、`completed`、`error` 和 `interrupted`。`interrupted` 主要用于 gateway 重启后的恢复；产品界面将它显示为错误状态。`Turn` 不复制 Attempt 的全部状态，而是根据最新有效 attempt 显示当前公共状态。
+
+正常研究结果与执行错误分开：
+
+- `answered`：形成答案，`research_status` 可以是 `complete` 或 `partial`；
+- `insufficient_evidence`：研究正常结束但证据不足；
+- `clarification_required`：需要用户补充问题；
+- `error`：程序、模型、PageIndex 或取消过程发生异常，并携带错误代码和安全原因。
+
+`success`、`partial`、`failed` 和 `unknown` 只用于 Demo 验收报告，不作为产品运行时状态。
+
 状态规则：
 
-- 用户暂停：当前 attempt 从 running 进入 paused，checkpoint 提交成功后才向前端确认暂停。
+- 用户暂停：立即取消当前 LLM/PageIndex 调用；未提交的调用结果直接丢弃，attempt 回退到最近一次已提交 checkpoint，然后进入 `paused`。迟到的 transport 结果不得再次写入该 attempt。
 - 用户继续：同一个 turn、同一个 attempt 从 paused 恢复 running，不重复问题或创建新逻辑 turn。
-- 客观可重试失败：当前 attempt 进入 failed；同一个 turn 创建新的 attempt，从最后有效 checkpoint 继续。
-- `stale_revision` 或 checkpoint 校验失败：旧 checkpoint 不得复用，新 attempt 从当前 revision 重新研究。
+- 任何错误：当前 attempt 进入 `error`，显示错误代码和原因；用户点击重试后，同一个 turn 创建新的 attempt，并先尝试恢复最后有效 checkpoint。
+- checkpoint schema 不兼容、缺失、损坏或 revision 不匹配时，不复用部分状态；新 attempt 自动从当前 revision 重新研究。
+- gateway 重启：遗留 `running` attempt 标记为 `interrupted`；有有效 checkpoint 时，用户继续可恢复同一个 attempt；checkpoint 无法验证时，重试创建新 attempt 从头研究；不自动继续调用模型或 PageIndex。
 - 用户重写当前 paused/interrupted turn：创建新的逻辑 turn，旧 turn 从公共历史和 Agent 上下文排除。
-- 已完成历史 turn 不允许编辑或重写。
+- `paused` 或 `error` 状态允许重写；`running` 必须先暂停；已完成历史 turn 不允许编辑或重写。
 - 不物理覆盖私有诊断日志；公共研究日志使用 replacement 关系隐藏旧问题，避免上下文污染。
 - 一个工作区同时只允许一个顶层活动 turn；一轮内部多个工具调用仍按 Agent 现有规则串行执行。
+- 一个 workspace 可以浏览和切换会话，但活动 turn 仍在原会话中执行；研究期间不能在其他会话提交第二个顶层问题，也不能删除含活动 turn 的会话。
 
 ### 6. Checkpoint 边界
 
@@ -167,6 +188,12 @@ Checkpoint = Attempt 在安全边界上的可恢复状态
 - `SessionStore` 继续用于 best-effort 诊断和请求关联，不作为 checkpoint 或公共历史来源。
 - checkpoint 需要版本号、schema 校验和不兼容处理；校验失败必须明确降级为全新 attempt，不得静默使用部分状态。
 - 终态结果保存成功后可以按保留策略清理临时 checkpoint，但公开回答、引用快照和失败/尝试摘要必须继续可读。
+- checkpoint、Attempt/Turn 状态和 Interaction Trace 在同一个 Agent SQLite 事务中提交；事务提交成功后才发送对应 SSE。SSE 发送失败不回滚事实，重连时通过公开状态快照恢复。
+- 强制暂停只保留最近一次已提交 checkpoint；当前调用的未提交结果不进入 checkpoint、答案或 Interaction Trace 的业务事实。
+- 正式 Interaction Trace 是可查询的 append-only 业务事实，记录用户问题、命令、phase/action/evidence/checkpoint/error 事件、工具调用摘要、证据引用、状态转换、耗时和模型 profile。它不是 Agent 上下文，也不包含隐藏推理、密钥、完整 provider payload、原始文档或无界二进制。
+- Interaction Trace 默认随 Agent 会话保留，不按错误类型或是否重写自动裁剪；重写隐藏的旧 Turn 仍保留在私有诊断范围内，直到用户删除会话或执行明确的诊断清理。清理不得影响 PageIndex 文档和其他会话事实。
+- 导出只生成用户主动请求的脱敏 JSON 快照，写入 `.local/agent-runs/`，不反向成为运行时事实来源；导出文件可由用户显式清理，不自动上传或复制到正式 workspace。
+- SessionStore 继续保存请求关联和 best-effort 底层诊断，不再作为 Interaction Trace 或 checkpoint 的唯一来源。
 
 ### 7. Agent gateway 和 API
 
@@ -175,7 +202,7 @@ Agent gateway 是独立于 PageIndex backend 的应用边界，但可以在同�
 - 创建、读取、重命名、删除会话；
 - 文档列表、上传、替换、删除和 scope 管理；
 - 获取 turn/attempt/history 摘要和完整公开消息；
-- 提交问题、暂停、继续、客观失败重试和当前问题重写；
+- 提交问题、暂停、继续、错误重试和当前问题重写；
 - 为证据检查器解析 revision-bound citation 并代理证据读取；
 - 提供 SSE 研究事件；
 - 提供健康状态和前端静态构建产物。
@@ -189,15 +216,21 @@ Agent gateway 是独立于 PageIndex backend 的应用边界，但可以在同�
 - 按 turn/attempt 连接 SSE，事件具有单调序列号和可恢复的 event ID；
 - `Last-Event-ID` 断线重连只补发可用事件，无法补发时返回当前公开状态和恢复建议；
 - pause/resume/retry/rewrite 命令具有幂等性和明确冲突错误；
+- submit、pause、resume、retry、rewrite 都带客户端生成的 `commandId`；相同 commandId 重复提交时返回原命令结果，不重复创建 Turn/Attempt。
 - 证据接口始终要求 document revision 和稳定 ref，不接受任意文件路径；
 - 前端使用 gateway 的 OpenAPI schema 生成类型化客户端，SSE 使用单独的事件适配器。
 
-SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer、complete、paused、error 和 retrying。最终 `answer` 事件只在答案完成结构校验、引用校验、持久化成功后发送；不发送未经验证的 token 草稿。
+HTTP 响应统一包含 `conversationId`、`turnId`、`attemptId`、`status`、`data` 和 `error`；错误至少包含稳定 `code` 和安全 `message`。
+
+SSE 每条事件统一包含 `id`、`event`、`turnId`、`attemptId`、`seq`、`createdAt` 和 `data`。事件至少覆盖 phase、action、evidence、checkpoint、state、answer、complete、paused、error 和 retrying。客户端按 event ID 去重；断线重连先读取当前公开状态，再补发仍可用的事件；无法补发时发送 `replay_unavailable`，不得伪造历史事件。终态事件可以重复发送，客户端必须幂等处理。
+
+最终 `answer` 事件只在答案完成结构校验、引用校验、持久化成功后发送；不发送未经验证的 token 草稿。
 
 ### 8. 研究过程和多工具展示
 
 - Agent 可以一次返回多个合法工具调用，但 orchestrator 按返回顺序逐个执行。
 - UI 按真实执行顺序显示每个 action/evidence 事件，不表现为并行任务。
+- 右栏研究轨迹默认显示当前 attempt 的事件；事件可展开查看序号、时间、阶段、工具名、call ID、脱敏参数摘要、结果状态、错误代码、证据引用和 checkpoint。支持按错误、工具、证据和 attempt 筛选，并可导出脱敏 JSON。
 - 单个调用失败不取消同一响应中尚未执行的独立调用；每个调用保留自己的 call ID 和结果。
 - sibling call 不能消费同一响应中前一个调用新产生的 handle、continuation 或 observation；这类依赖交给下一次模型决策。
 - control/terminal call 与其他工具调用继续互斥。
@@ -214,14 +247,16 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - 证据预览失败必须显示 error、retry 和 source locator，不显示空白占位冒充成功。
 - preview 所有请求都使用 revision-bound refs；文档替换/删除后不会静默指向新版本。
 - 证据检查器支持键盘切换引用、关闭抽屉、返回答案位置和移动端底部面板操作。
+- 轮次导航保留现有已验证能力：桌面端在中央章节流旁提供窄的研究节点导航轨，点击轮次后按需加载并定位到稳定 Turn 锚点，当前可见轮次随滚动高亮，并提供跳转到最新；移动端使用顶部入口或底部抽屉。公共导航不显示被 rewrite 隐藏的 Turn，但诊断入口仍可按 ID 跳转。
 
 ### 10. 状态管理和 URL
 
-- React Router 保存当前 conversation、turn 和选中 citation 的可恢复地址状态。
+- React Router 保存当前 conversation、turn、attempt、选中 citation 和检查器模式的可恢复地址状态。
 - TanStack Query 缓存会话、文档、scope、history 和 evidence 读取，并按变更命令失效相关查询。
 - Zustand 保存当前活动 attempt、SSE 事件、检查器模式、选中 citation、抽屉开合和局部 UI 状态。
 - SSE 事件按 attempt 存储；刷新时先读取公开状态，再依据 event ID 恢复连接。
 - URL 不保存密钥、完整文档内容、隐藏推理或大体积证据数据。
+- 浏览器前进/后退只改变阅读位置和检查器选择，不重复提交研究命令；不存在的 conversation/turn/citation 显示明确的 not found、deleted 或 unavailable 状态。
 
 ### 11. 可访问性和内容规则
 
@@ -231,14 +266,29 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - 长文、长文件名、长引用和窄视口不得溢出或遮挡前后内容。
 - 文案使用简洁、确定、帮助用户做下一步判断的中文；错误应说明等待、重试、检查 revision 或重写中的可行动作。
 - 不在界面中显示隐藏推理、完整 provider payload、API key、内部路径或不必要的调试字段。
+- 多行问题输入使用 `Shift+Enter` 换行、`Ctrl+Enter` 提交；`Esc` 关闭抽屉或检查器；会话、轮次和 citation 列表支持键盘导航。
+- 打开检查器时焦点进入检查器，关闭后恢复到触发引用；异步状态使用 `aria-live` 和文字，不依赖颜色或隐藏快捷键。
 
 ### 12. 运行和启动
 
-- 生产式本地运行由一个启动入口管理 PageIndex backend 和 Agent gateway 两个进程。
+- 生产式本地运行由一个启动入口管理 PageIndex backend 和 Agent gateway 两个进程。首次安装执行 `uv sync --frozen --dev` 和前端 `npm ci`；日常运行只需一个 workspace launcher。
 - Agent gateway 提供 React build；开发环境可以使用 Vite dev server，但验证路径必须使用可复现的 production build。
 - 默认只绑定 `127.0.0.1`；不实现远程认证、TLS、多人会话和公网暴露。
 - uv、pytest、Ruff、服务日志和临时输出遵守项目 `.local`/`.scratch` 工作区约定，不新增根目录缓存。
 - 启动时执行 health/preflight；任一核心服务不可用必须显式失败，不显示固定成功页面。
+- launcher 负责两个进程的 health check、端口冲突提示和统一退出；不在每次启动时自动安装依赖或构建前端。缺少 production build 时明确失败并提示构建命令。
+- model profile 从本地配置读取并在创建 Turn 时冻结；profile 缺失、密钥缺失、wire API 或 capability 不匹配时，health/preflight 明确失败。运行中不切换 profile，修改配置后重启 gateway。
+- gateway 复用现有研究预算和超时配置；新增上传、问题长度、预览响应和 SSE replay 限制必须配置化并为有限值。超过限制返回错误，不静默截断。诊断日志只保存脱敏、限长的请求关联、事件类型、错误代码和耗时。
+
+正式数据布局：
+
+- `workspace/`（或 `PAGEINDEX_WORKSPACE` 指定路径）保存 `workspace.json`、用户 PDF/Markdown、PageIndex indexes、staging 和解析检查点；
+- `.local/runtime/agent/agent.db` 保存 Agent 的 conversations、Turn、Attempt、Checkpoint、Interaction Trace、公开消息和 citation snapshot；
+- `.local/runtime/sessions.sqlite3` 保存 PageIndex/Agent 请求关联和 best-effort 诊断；
+- `.local/agent-runs/` 只保存用户主动导出的脱敏诊断 JSON；
+- `.env.local` 保存密钥和本地配置，不写入上述业务数据库。
+
+Demo 使用隔离路径 `.local/runtime/demo` 和 `.local/scratch/agent-demo-inputs`。显式 `-Reset` 只删除这些路径并重新生成 canonical fixtures，不触碰正式 workspace 或 `.env.local`。
 
 ### 13. 真实实现边界
 
@@ -250,6 +300,7 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - 本地 SQLite 事实和 checkpoint 持久化；
 - PageIndex HTTP 的真实文档、搜索和 evidence 读取；
 - PDF/Markdown/asset 预览的真实数据链路。
+- 已验证的会话、文档、scope、历史窗口、轮次导航和引用可用性行为。
 
 允许只在自动化测试中使用：
 
@@ -259,6 +310,10 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - 合成 PDF/Markdown 测试材料。
 
 禁止用静态 JSON、固定答案、截图或假成功状态冒充主路径完成。
+
+自动化主路径必须真实运行 React、Agent gateway、SQLite、Turn/Attempt/Checkpoint、SSE 和浏览器交互；可以使用 scripted model 和 deterministic PageIndex transport。PageIndex HTTP 公共契约使用独立的真实 backend/TestClient 集成测试验证；真实模型、Ollama、公网和真实 PDF 只作为受控人工 live smoke，不是日常自动化前置条件。
+
+canonical deterministic fixture 固定为 `.local/scratch/agent-demo-inputs/reporting-deadlines.md` 和 `.local/scratch/agent-demo-inputs/visual-report.pdf`；前者覆盖 Markdown 行号和 follow-up，后者覆盖 PDF 页面、表格和资产预览。fixture 每次由显式 reset 重新生成，不进入正式 workspace。
 
 ## Testing Decisions
 
@@ -276,18 +331,23 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 8. 合法 research turn 完成后只保存经过 evidence 和 citation 校验的答案。
 9. 失败后的 checkpoint 能在新 attempt 中恢复文档 revision、observations、handles、ledger 和 replay 状态。
 10. checkpoint schema 不兼容或 stale revision 会安全降级为全新 attempt。
-11. 用户 pause/resume 使用同一个 attempt；客观失败 retry 使用同一 Turn 下的新 attempt；rewrite 创建新 Turn。
+11. 用户 pause/resume 使用同一个 attempt；任何 error retry 使用同一 Turn 下的新 attempt；rewrite 创建新 Turn。
 12. rewrite 后旧 Turn 不进入 public history 和 Agent 上下文，但私有诊断日志仍可按 ID 查询。
 13. pause、resume、retry、rewrite 命令幂等，重复命令不会创建重复 attempt 或重复重写。
 14. gateway 的 SSE 事件具有单调序列、attempt 关联和 Last-Event-ID 恢复行为。
 15. SSE 连接丢失后，客户端先恢复公开状态，再补发可用事件或显示明确的无法恢复提示。
 16. 证据检查器能够按 citation 请求 Markdown 行上下文、PDF 页面和资产，并正确显示 stale/deleted/unavailable。
 17. evidence ref 跨 revision 使用时被拒绝，不会静默读取新版本。
-18. React 主路径覆盖空 workspace、无 scope、loading、running、paused、failed、completed、stale、deleted 和 error。
+18. React 主路径覆盖空 workspace、无 scope、loading、running、paused、completed、interrupted、stale、deleted 和 error。
 19. React 主路径覆盖桌面三栏、移动抽屉、右栏模式切换、引用聚焦、重试、继续和重写。
 20. 键盘可以完成会话选择、提交问题、暂停/继续、打开/关闭检查器、切换引用和重试。
 21. API DTO 与 OpenAPI 生成客户端一致，稳定错误码不会被 UI 转换成模糊成功。
 22. 页面预览按需加载且对超大响应有边界，不把无限数据放入前端内存。
+23. 已验证的轮次时间线支持点击跳转、当前轮次高亮、跳转到最新、虚拟化历史和 URL 恢复。
+24. Interaction Trace 能按 session/turn/attempt 查询、展开和导出脱敏 JSON；重写隐藏 Turn 仍可按 ID 诊断，删除会话或明确清理后不可查询，且不显示隐藏推理或敏感 transport payload。
+25. 会话删除只删除 Agent 侧会话事实，不删除 PageIndex 文档；文档替换/删除正确更新 scope 和历史 citation availability；活动 Turn 期间的文档 mutation 被拒绝。
+26. 文档上传/替换只有在解析和索引成功后才提交；失败不会留下半成品或改变旧 revision。
+27. profile/preflight 错误、上传/预览/问题长度限制和诊断日志脱敏规则通过 contract 测试验证。
 
 可复用的测试先例包括现有 `tests/pageindex_agent` 的 workspace flow、research loop、evidence guard、unified response 和 history 测试，以及现有 backend TestClient/observability 测试。新增前端测试应使用 React Testing Library 或 Playwright，优先验证真实用户路径而不是组件内部实现。
 
@@ -299,16 +359,19 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - 得到一次性验证后的带引用答案；
 - 点击引用打开行号上下文或 PDF 页面预览；
 - 暂停后继续同一 attempt；
-- 模拟可重试 LLM 失败，从 checkpoint 开始新 attempt；
+- 模拟 LLM error，点击重试后从 checkpoint 开始新 attempt；
 - 暂停后重写问题，公共日志只显示新问题；
 - 刷新/断线后恢复 URL、历史和可恢复状态；
 - 在桌面和移动 viewport 通过视觉和交互检查。
+- 从轮次导航跳转到历史 Turn，刷新后仍定位到该 Turn，并能从 citation 返回答案位置；
+- 展开当前 attempt 的 Interaction Trace，查看工具、证据、checkpoint 和错误事件，并导出脱敏诊断 JSON。
 
 验证环境必须默认不需要真实模型、Ollama 或公网；真实模型和真实 PDF 作为受控人工验收，不得成为日常自动化测试的唯一证据。成功、部分成功、失败和未知的结论必须分别报告，不能用静态数据掩盖外部服务不可用。
 
 ## Out of Scope
 
 - 不保留 Streamlit 作为新产品的兼容 UI，也不实施渐进式双轨发布。
+- 不迁移旧运行时会话或旧 Agent SQLite 数据；schema 不兼容时允许显式重置本地运行数据。
 - 不把 Agent state、答案生成、checkpoint 或证据充分性决策移入 PageIndex backend。
 - 不实现远程多人、登录、租户、权限、TLS、公网访问或云端部署。
 - 不实现 Agent 工具并行执行、线程池、worker queue、GPU 并发或自动 call coalescing。
@@ -319,6 +382,7 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - 不建设生产级分布式 checkpoint、跨机器恢复、复杂 migration framework 或长期运维监控。
 - 不默认替换已有 PageIndex HTTP schema；需要改变公共 backend contract 时必须另立并确认规范。
 - 不以静态页面、截图、固定答案或假 SSE 事件冒充真实研究路径。
+- 不把 Interaction Trace 当作 Agent 上下文，不保存或展示隐藏推理、API key、完整 provider payload、原始文档副本或无界二进制。
 
 ## Further Notes
 
@@ -326,19 +390,21 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 
 本规格保留现有 Agent 的 domain、research、model adapter、PageIndex HTTP 和 SQLite 责任边界，并把原有 Streamlit MVP 的展示入口替换为 React + Agent gateway。它补充并细化了现有规格没有覆盖的前端、SSE、evidence preview、Turn/Attempt 和 durable checkpoint 行为；如实施需要改变 PageIndex 的 identity/navigation/evidence 公共契约，必须先暂停并重新确认。
 
-现有 SessionStore 仍是诊断系统：它保存请求关联和 best-effort 事件，可能包含未脱敏的本地调试 payload；它不能被解释为 checkpoint，也不能作为用户可见的研究历史。
+现有 SessionStore 仍是诊断系统：它保存经过脱敏和大小限制的请求关联与 best-effort 事件；它不能被解释为 checkpoint，也不能作为用户可见的研究历史。完整可读的业务过程由 Agent SQLite 中的 Interaction Trace 提供。
 
 ### 实施顺序建议
 
 本 spec 是验证契约，不是逐层重构计划。实施时应优先形成可运行的纵向切片：
 
-1. Agent gateway health、静态 React shell、会话/文档/scope 查询。
-2. 提交 turn、单 active turn、SSE progress 和一次性答案。
-3. Turn/Attempt/checkpoint 持久化与 pause/resume/retry/rewrite。
-4. 证据检查器、Markdown 行上下文、PDF 页面和资产预览。
-5. Claude 视觉精修、响应式、键盘无障碍和 Playwright 视觉验收。
+1. Agent gateway health、静态 React shell、会话/文档/scope 查询。完成证据：一条启动命令可打开 production build，空 workspace、读取列表和 scope 状态可用。
+2. 提交 turn、单 active turn、SSE progress 和一次性答案。完成证据：scripted model 主路径产生真实 gateway 请求、顺序事件、持久答案和 citation。
+3. Turn/Attempt/checkpoint 持久化与 pause/resume/retry/rewrite。完成证据：强制暂停、重启恢复、错误重试、checkpoint 降级和公共 rewrite 语义通过 deterministic 测试。
+4. 证据检查器、Markdown 行上下文、PDF 页面和资产预览。完成证据：citation 点击、revision 状态、预览失败重试和移动端抽屉通过 Playwright。
+5. Claude 视觉精修、响应式、键盘无障碍、轮次导航和 Playwright 视觉验收。完成证据：确认的四组 viewport、键盘路径、轮次跳转和截图/交互断言通过。
 
 每个切片都必须能真实启动并完成对应主路径；不得先批量创建空模块再统一接线。达到本 spec 的核心验收后停止扩展，不为远程部署或未来并发预建基础设施。
+
+统一验证入口为 `pwsh -File ./scripts/verify_agent_workspace.ps1`。默认执行 Python 核心测试、gateway contract、SSE reconnect、React typecheck/build 和 Playwright 桌面/移动主路径；使用 `-Reset` 时才重建隔离的 canonical fixture 和 Demo runtime。确定性层任一失败返回非零。真实模型 live smoke 单独运行，不影响日常验证命令。
 
 ### 关键风险与处理
 
@@ -346,7 +412,9 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - 用户重写要求公共上下文过滤与私有诊断保留同时成立；不得用删除日志来解决上下文污染。
 - PDF/asset 预览可能产生大响应；必须按需加载、设定尺寸边界并避免前端无界缓存。
 - SSE 事件和 SQLite 终态写入必须有明确顺序：先持久化可恢复/终态事实，再发送不可逆的 complete/answer 事件。
-- 真实模型或 PageIndex 不可用时，Demo 必须显示 classified failure；不得返回固定成功答案。
+- 真实模型或 PageIndex 不可用时，Demo 必须显示带错误代码的 error；不得返回固定成功答案。验收报告仍需区分 success、partial、failed 和 unknown。
+- 研究轨迹必须同时满足可读性和脱敏：用户可见的工具、证据、checkpoint、错误和状态转换要完整保存，底层 provider payload 和隐藏推理不得进入公开轨迹。
+- 文档修改与活动 Turn 互斥；替换保留 docId 并生成新 revision，删除保留历史 citation 快照并显示 deleted。
 
 ### 完成定义
 
@@ -358,3 +426,5 @@ SSE 事件至少覆盖 phase、action、evidence、checkpoint、state、answer�
 - Playwright 桌面/移动验收确认布局、引用、预览、暂停/继续、重试/重写和错误状态可操作；
 - checkpoint、revision、citation 和公共上下文语义通过 deterministic 测试；
 - 受控环境中可以重复启动，失败能被定位，未验证能力和替代实现已经明确记录。
+- 已验证的轮次跳转、Interaction Trace 展开/导出、正式数据布局和 Demo reset 行为通过自动化或 Playwright 证据确认。
+- Interaction Trace 的会话级保留、明确清理和脱敏导出边界通过 contract 测试确认；导出文件不被运行时重新读取。
