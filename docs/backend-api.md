@@ -136,6 +136,7 @@ active revision.
 | `POST` | `/agent/evidence/pages` | Read parsed PDF page evidence |
 | `POST` | `/agent/evidence/assets` | Read extracted PDF assets as base64 |
 | `POST` | `/agent/evidence/rendered-pages` | Render PDF pages as PNG base64 |
+| `GET` | `/agent/documents/{doc_id}/source` | Read the revision-bound original PDF bytes |
 
 The two document-list endpoints intentionally differ: `/documents` returns
 descriptors for operators, while `/agent/documents` returns only versioned
@@ -574,6 +575,17 @@ workflow, send PageRefs to `POST /agent/evidence/rendered-pages`:
 Rendered pages are PNG at the fixed `png@200dpi` profile and return image bytes
 in `data_base64`. Deciding whether to invoke a VLM, inspect adjacent pages, or
 accept an observation as final evidence remains the Agent's job.
+
+For browser or document-viewer integrations, the original PDF can be read with
+the active document revision in the query string:
+
+```http
+GET /agent/documents/doc_01/source?document_revision=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+The response is `application/pdf` with an inline disposition. The document ID
+and revision are checked against the active workspace before any bytes are
+returned; stale or non-PDF references are rejected.
 
 ## Batch partial success
 

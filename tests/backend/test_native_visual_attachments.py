@@ -722,6 +722,22 @@ def test_native_evidence_pages_and_assets_share_existing_contract(
                 "doc_id": mutation["doc_id"],
                 "document_revision": mutation["document_revision"],
             }
+
+            source = http.get(
+                f"/agent/documents/{document_ref['doc_id']}/source",
+                params={"document_revision": document_ref["document_revision"]},
+            )
+            assert source.status_code == 200, source.text
+            assert source.headers["content-type"].startswith("application/pdf")
+            assert source.content.startswith(b"%PDF")
+
+            stale_source = http.get(
+                f"/agent/documents/{document_ref['doc_id']}/source",
+                params={"document_revision": "sha256:" + "0" * 64},
+            )
+            assert stale_source.status_code == 409, stale_source.text
+            assert stale_source.json()["error"]["code"] == "stale_revision"
+
             node_ref = {**document_ref, "node_id": "0001"}
 
             refs = http.post("/agent/evidence/refs", json={"node_refs": [node_ref]})

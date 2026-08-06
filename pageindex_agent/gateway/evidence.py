@@ -67,14 +67,48 @@ def preview(application: Any, citation_id: str) -> dict[str, Any]:
             {**base, "start_line": citation.start_line, "end_line": citation.end_line}
         ])[0]
         return {"citation": _citation_payload(citation), "status": "current", "source": _unwrap(result)}
-    if citation.source_kind == "pdf_page":
-        result = research.parsed_pages([{**base, "physical_page": citation.physical_page}])[0]
-        return {"citation": _citation_payload(citation), "status": "current", "source": _unwrap(result)}
-    if citation.source_kind == "rendered_page":
-        result = research.rendered_pages([{**base, "physical_page": citation.physical_page}])[0]
-        return {"citation": _citation_payload(citation), "status": "current", "source": _unwrap(result)}
+    if citation.source_kind in {"pdf_page", "rendered_page"}:
+        return {
+            "citation": _citation_payload(citation),
+            "status": "current",
+            "source": {
+                "kind": "pdf",
+                "mediaType": "application/pdf",
+                "url": f"/api/v1/citations/{citation.citation_id}/pdf",
+                "page": citation.physical_page,
+            },
+        }
     result = research.extracted_assets([{**base, "asset_id": citation.asset_id}])[0]
     return {"citation": _citation_payload(citation), "status": "current", "source": _unwrap(result)}
+
+
+def pdf(application: Any, citation_id: str) -> bytes:
+    citation = _citation(application, citation_id)
+    refs = application.management.list_document_refs()
+    current_revision = next(
+        (item.get("document_revision") for item in refs if item.get("doc_id") == citation.doc_id),
+        None,
+    )
+    if current_revision is None:
+        raise EvidenceGatewayError("citation_deleted", "The cited document has been deleted.", status_code=404)
+    if current_revision != citation.document_revision:
+        raise EvidenceGatewayError("stale_revision", "The document has changed since this answer was created.", status_code=409)
+    if citation.source_kind not in {"pdf_page", "rendered_page"}:
+        raise EvidenceGatewayError("source_unavailable", "This citation does not point to a PDF page.", status_code=409)
+    research = getattr(application, "research_view", None) or getattr(application, "research", None)
+    if research is None or not callable(getattr(research, "document_source", None)):
+        raise EvidenceGatewayError("evidence_unavailable", "The evidence service is unavailable.", status_code=503)
+    try:
+        source = research.document_source(
+            {"doc_id": citation.doc_id, "document_revision": citation.document_revision}
+        )
+    except Exception as exc:
+        code = str(getattr(exc, "code", "evidence_unavailable"))
+        status_code = 409 if code == "stale_revision" else 404 if code in {"unknown_document", "source_unavailable"} else 503
+        raise EvidenceGatewayError(code, "The cited PDF is unavailable.", status_code=status_code) from exc
+    if not isinstance(source, bytes) or not source.startswith(b"%PDF"):
+        raise EvidenceGatewayError("evidence_unavailable", "The cited PDF is unavailable.", status_code=503)
+    return source
 
 
 def _citation_payload(value: CitationSnapshot) -> dict[str, Any]:
@@ -92,4 +126,4 @@ def _citation_payload(value: CitationSnapshot) -> dict[str, Any]:
     }
 
 
-__all__ = ["EvidenceGatewayError", "preview"]
+__all__ = ["EvidenceGatewayError", "pdf", "preview"]

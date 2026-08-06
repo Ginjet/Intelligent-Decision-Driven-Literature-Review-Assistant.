@@ -138,6 +138,8 @@ class PageIndexResearchView(Protocol):
 
     def extracted_assets(self, refs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any] | PublicFailure]: ...
 
+    def document_source(self, ref: Mapping[str, str]) -> bytes: ...
+
 
 class ModelTurnSession(Protocol):
     vision: bool

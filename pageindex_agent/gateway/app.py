@@ -10,7 +10,7 @@ from threading import Event, RLock, Thread
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
@@ -31,7 +31,7 @@ from .dto import (
     failure_envelope,
     turn_payload,
 )
-from .evidence import EvidenceGatewayError, preview as evidence_preview
+from .evidence import EvidenceGatewayError, pdf as evidence_pdf, preview as evidence_preview
 from .events import EventStore
 
 
@@ -576,6 +576,18 @@ def create_app(
         if len(json.dumps(value, ensure_ascii=False)) > 5_000_000:
             raise GatewayError("evidence_too_large", "The evidence response exceeds the preview limit.", status_code=413)
         return envelope(status=value.get("status"), data=value)
+
+    @app.get("/api/v1/citations/{citation_id}/pdf", response_class=Response)
+    def citation_pdf(citation_id: str, request: Request) -> Response:
+        service = _require_application(request)
+        return Response(
+            content=evidence_pdf(service, citation_id),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": 'inline; filename="citation.pdf"',
+                "Cache-Control": "private, max-age=60",
+            },
+        )
 
     @app.get("/api/v1/turns/{turn_id}/trace")
     def trace(turn_id: str, request: Request, kind: str | None = None) -> dict[str, Any]:

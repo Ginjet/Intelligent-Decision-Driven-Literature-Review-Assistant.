@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from conftest import REVISION, FakeManagement, FakeResearch, make_repository, make_runtime
 from pageindex_agent.application import AgentApplicationService
-from pageindex_agent.domain import DocumentSummary, TurnResult
+from pageindex_agent.domain import CitationSnapshot, DocumentSummary, TurnResult
 from pageindex_agent.gateway.app import create_app
 from pageindex_agent.ports import ProgressEvent
 
@@ -125,6 +125,72 @@ def test_gateway_bootstrap_scope_and_idempotent_submit(tmp_path):
         assert "event: complete" in events
         assert '"objective": "scripted objective"' in events
         assert '"lineRanges": [{"start": 2, "end": 4}]' in events
+    repository.close()
+
+
+def test_gateway_pdf_citation_embeds_original_revision_bound_source(tmp_path):
+    management = FakeManagement()
+    management.documents = [
+        DocumentSummary(
+            doc_id="doc_1",
+            document_revision=REVISION,
+            document_type="pdf",
+            doc_name="paper.pdf",
+            page_count=12,
+        )
+    ]
+    repository = make_repository(tmp_path)
+    service = AgentApplicationService(
+        repository,
+        management,
+        GatewayRunner(),
+        make_runtime(),
+    )
+
+    class PdfResearch(FakeResearch):
+        def document_source(self, ref):
+            self.calls.append("document_source")
+            assert ref == {"doc_id": "doc_1", "document_revision": REVISION}
+            return b"%PDF-1.7\noriginal source"
+
+    service.research_view = PdfResearch()
+    conversation = repository.create_conversation("PDF citation")
+    turn = repository.begin_turn(conversation.conversation_id, "Inspect page 8", ["doc_1"])
+    repository.complete_turn(
+        turn.turn_id,
+        TurnResult(
+            outcome="answered",
+            assistant_content="See [cite_001]",
+            citations=[
+                CitationSnapshot(
+                    citation_id="cite_001",
+                    doc_id="doc_1",
+                    document_revision=REVISION,
+                    document_name="paper.pdf",
+                    source_kind="pdf_page",
+                    physical_page=8,
+                )
+            ],
+        ),
+    )
+
+    client = TestClient(create_app(application=service))
+    with client:
+        preview = client.get("/api/v1/citations/cite_001/preview")
+        assert preview.status_code == 200, preview.text
+        source = preview.json()["data"]["source"]
+        assert source == {
+            "kind": "pdf",
+            "mediaType": "application/pdf",
+            "url": "/api/v1/citations/cite_001/pdf",
+            "page": 8,
+        }
+
+        pdf = client.get("/api/v1/citations/cite_001/pdf")
+        assert pdf.status_code == 200, pdf.text
+        assert pdf.headers["content-type"].startswith("application/pdf")
+        assert pdf.content == b"%PDF-1.7\noriginal source"
+        assert service.research_view.calls == ["document_source"]
     repository.close()
 
 
