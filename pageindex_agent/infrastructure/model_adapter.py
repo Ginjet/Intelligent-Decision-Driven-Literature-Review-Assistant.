@@ -36,9 +36,13 @@ _ANSWER_BLOCK_SCHEMA = {
     "type": "object",
     "properties": {
         "text": {"type": "string"},
-        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+        "evidence_ids": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Current-turn observation IDs only, such as obs_001; never navigation handles such as h_001.",
+        },
         "history_message_ids": {"type": "array", "items": {"type": "string"}},
-        "claim_type": {"type": "string", "enum": ["direct", "inference", "history_recall"]},
+        "claim_type": {"type": "string", "enum": ["direct", "inference", "history_recall", "context_only"]},
     },
     "required": ["text", "evidence_ids", "history_message_ids", "claim_type"],
     "additionalProperties": False,
@@ -49,10 +53,27 @@ _FINAL_ANSWER_SCHEMA = {
     "properties": {
         "status": {"type": "string", "enum": ["answered", "insufficient_evidence"]},
         "answer_blocks": {"type": "array", "items": _ANSWER_BLOCK_SCHEMA},
+        "research_status": {"type": ["string", "null"], "enum": ["complete", "partial", "insufficient", None]},
+        "research_item_dispositions": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "research_item_id": {"type": "string"},
+                "disposition": {"type": "string", "enum": ["supported", "conflicted", "insufficient", "blocked"]},
+                "completion_basis": {"type": "string", "minLength": 1},
+                "evidence_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Current-turn observation IDs only, such as obs_001; never navigation handles such as h_001.",
+                },
+                "missing": {"type": "string"},
+            },
+            "required": ["research_item_id", "disposition", "completion_basis", "evidence_ids", "missing"],
+            "additionalProperties": False,
+        }},
         "limitations": {"type": "array", "items": {"type": "string"}},
         "missing_aspects": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["status", "answer_blocks", "limitations", "missing_aspects"],
+    "required": ["status", "answer_blocks", "research_status", "research_item_dispositions", "limitations", "missing_aspects"],
     "additionalProperties": False,
 }
 
@@ -170,7 +191,7 @@ class ModelTurnSession:
         self._base_input: list[dict[str, Any]] = []
         self._tool_catalog: list[dict[str, Any]] = []
         self._replay_items: list[dict[str, Any]] = []
-        self._prompt_cache_key = "research-function-loop.v1"
+        self._prompt_cache_key = "research-function-loop.v3"
         self._turn_configured = False
         self._pending_call_ids: set[str] = set()
 
@@ -223,7 +244,7 @@ class ModelTurnSession:
             }
         ]
         self._tool_catalog = [dict(item) for item in tools]
-        self._prompt_cache_key = prompt_cache_key or f"research-function-loop.v1:{self.profile.model}:{self.profile.prompt_version}:{self.profile.tool_schema_version}:{int(self.profile.vision)}"
+        self._prompt_cache_key = prompt_cache_key or f"research-function-loop.v3:{self.profile.model}:{self.profile.prompt_version}:{self.profile.tool_schema_version}:{int(self.profile.vision)}"
         self._turn_configured = True
 
     def next_step(self, step_input: ModelStepInput) -> ModelStep:
@@ -236,12 +257,20 @@ class ModelTurnSession:
         self._pending_call_ids.clear()
         replay = [dict(item) for item in self._replay_items]
         reply = self.transport.responses_step(
-            instructions=self._instructions,
+            instructions=f"{self._instructions}\n\n{FINALIZE_PROMPT}" if step_input.must_finalize else self._instructions,
             base_input=self._base_input,
             replay_items=replay,
             step_input=step_input,
             tools=(
-                [item for item in self._tool_catalog if item.get("name") in {"submit_answer", "request_clarification"}]
+                [
+                    item
+                    for item in self._tool_catalog
+                    if item.get("name") in {
+                        "manage_research_ledger",
+                        "submit_answer",
+                        *({"record_visual_findings"} if step_input.temporary_images else set()),
+                    }
+                ]
                 if step_input.must_finalize
                 else self._tool_catalog
             ),
@@ -362,7 +391,8 @@ class ModelAdapter:
         *,
         client: Any | None = None,
         timeout_seconds: float = 120,
-        retry_attempts: int = 3,
+        retry_attempts: int = 5,
+        max_retries: int | None = None,
         retry_backoff_seconds: float = 1.0,
     ):
         self.profile = profile
@@ -371,7 +401,7 @@ class ModelAdapter:
             api_key,
             client=client,
             timeout_seconds=timeout_seconds,
-            retry_attempts=retry_attempts,
+            max_retries=retry_attempts if max_retries is None else max_retries,
             retry_backoff_seconds=retry_backoff_seconds,
             event_callback=lambda event_type, payload: record_agent_event(event_type, payload=dict(payload)),
         )

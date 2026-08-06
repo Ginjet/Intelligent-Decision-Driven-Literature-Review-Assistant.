@@ -36,7 +36,7 @@ class ProgressEvent:
 
 
 ProgressCallback = Callable[[ProgressEvent], None]
-RetryCallback = Callable[[int, int], None]
+RetryCallback = Callable[..., None]
 
 
 class ConversationRepository(Protocol):

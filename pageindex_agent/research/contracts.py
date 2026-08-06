@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from pydantic import AliasChoices
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -14,7 +16,7 @@ class StrictModel(BaseModel):
 
 class ResearchToolArguments(StrictModel):
     objective: str = Field(min_length=1, max_length=240)
-    research_item_ids: list[str] = Field(default_factory=list, max_length=8)
+    research_item_ids: list[str] = Field(default_factory=list, max_length=256)
 
 
 class SearchArguments(ResearchToolArguments):
@@ -46,24 +48,116 @@ class ViewAssetArguments(ResearchToolArguments):
 
 
 class ResearchItemDisposition(StrictModel):
-    research_item_id: str = Field(min_length=1, max_length=120)
-    disposition: Literal["supported", "conflicted", "insufficient"]
-    evidence_ids: list[str] = Field(default_factory=list)
+    """Closure record for either a user constraint or a research item.
+
+    ``research_item_id`` remains the wire name for compatibility with existing
+    callers.  ``item_id`` is accepted as an input alias because the ledger is
+    intentionally neutral about item kind.
+    """
+
+    research_item_id: str = Field(
+        min_length=1,
+        max_length=120,
+        validation_alias=AliasChoices("research_item_id", "item_id"),
+    )
+    disposition: Literal["supported", "conflicted", "insufficient", "blocked"]
+    completion_basis: str = Field(min_length=1, max_length=1000)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=64)
     missing: str = Field(default="", max_length=1000)
+
+    @property
+    def item_id(self) -> str:
+        return self.research_item_id
 
     @model_validator(mode="after")
     def validate_evidence(self) -> "ResearchItemDisposition":
-        if self.disposition in {"supported", "conflicted"} and not self.evidence_ids:
-            raise ValueError("supported and conflicted items require evidence_ids")
-        if self.disposition == "insufficient" and not self.missing.strip():
-            raise ValueError("insufficient items require missing")
+        if self.disposition in {"insufficient", "blocked"} and not self.missing.strip():
+            raise ValueError("insufficient and blocked items require missing")
         return self
 
 
-class ManageResearchChecklistArguments(ResearchToolArguments):
+class LedgerItemInput(StrictModel):
+    """Model-facing ledger item input.
+
+    Lifecycle and closure fields are accepted so a model can repair a ledger
+    in one response, but the state registry remains the authority for them.
+    """
+
+    item_id: str = Field(min_length=1, max_length=120)
+    kind: Literal["user_constraint", "research_item"]
+    requirement: str = Field(min_length=1, max_length=1000)
+    source_text: str | None = Field(max_length=4000)
+    normalized_requirement: str | None = Field(max_length=1000)
+    research_question: str | None = Field(max_length=1000)
+    evidence_requirement: str | None = Field(max_length=1000)
+    lifecycle: Literal["pending", "in_progress", "terminal"]
+    disposition: Literal["supported", "conflicted", "insufficient", "blocked"] | None
+    evidence_ids: list[str] = Field(max_length=64)
+    missing: str = Field(max_length=1000)
+    completion_basis: str = Field(max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_kind(self) -> "LedgerItemInput":
+        if self.kind == "user_constraint":
+            if not self.source_text or not self.normalized_requirement:
+                raise ValueError("user constraints require source_text and normalized_requirement")
+        elif not self.research_question or not self.evidence_requirement:
+            raise ValueError("research items require research_question and evidence_requirement")
+        if self.lifecycle == "terminal" and (self.disposition is None or not self.completion_basis.strip()):
+            raise ValueError("terminal ledger items require disposition and completion_basis")
+        if self.disposition in {"insufficient", "blocked"} and not self.missing.strip():
+            raise ValueError("insufficient and blocked items require missing")
+        return self
+
+
+class LedgerRevisionEvent(StrictModel):
+    event_id: str = Field(min_length=1, max_length=120)
+    version: int = Field(ge=1)
+    operation: Literal["create", "add", "revise", "split", "merge", "replace"]
+    affected_item_ids: list[str] = Field(default_factory=list, max_length=256)
+    replacement_item_ids: list[str] = Field(default_factory=list, max_length=256)
+    note: str = Field(min_length=1, max_length=1000)
+
+
+class ResearchLedger(StrictModel):
+    ledger_id: str = Field(min_length=1, max_length=120)
+    version: int = Field(ge=1)
+    items: list[LedgerItemInput] = Field(min_length=1, max_length=256)
+    revision_events: list[LedgerRevisionEvent] = Field(default_factory=list, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_unique_items(self) -> "ResearchLedger":
+        ids = [item.item_id for item in self.items]
+        if len(ids) != len(set(ids)):
+            raise ValueError("ledger item IDs must be unique")
+        event_ids = [event.event_id for event in self.revision_events]
+        if len(event_ids) != len(set(event_ids)):
+            raise ValueError("ledger revision event IDs must be unique")
+        return self
+
+
+class ManageResearchLedgerArguments(StrictModel):
+    objective: str = Field(min_length=1, max_length=240)
     action: Literal["create", "revise"]
-    items: list[dict[str, Any]] = Field(min_length=2, max_length=8)
-    supersedes: list[str] = Field(default_factory=list, max_length=8)
+    items: list[LedgerItemInput] = Field(min_length=1, max_length=256)
+    audit_events: list[LedgerRevisionEvent] = Field(default_factory=list, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_unique_ids(self) -> "ManageResearchLedgerArguments":
+        item_ids = [item.item_id for item in self.items]
+        if len(item_ids) != len(set(item_ids)):
+            raise ValueError("ledger item IDs must be unique")
+        event_ids = [event.event_id for event in self.audit_events]
+        if len(event_ids) != len(set(event_ids)):
+            raise ValueError("ledger audit event IDs must be unique")
+        return self
+
+
+# Kept as an import-level compatibility alias.  The old checklist contract is
+# no longer emitted by the tool catalog or used for finalization.
+ManageResearchChecklistArguments = ManageResearchLedgerArguments
+LedgerItem = LedgerItemInput
+ItemDisposition = ResearchItemDisposition
 
 
 class VisualFinding(StrictModel):
@@ -79,10 +173,10 @@ class RecordVisualFindingsArguments(ResearchToolArguments):
 
 class SubmitAnswerArguments(StrictModel):
     research_status: Literal["complete", "partial", "insufficient"]
-    answer_blocks: list["AnswerBlock"] = Field(default_factory=list, max_length=32)
-    research_item_dispositions: list[ResearchItemDisposition] = Field(default_factory=list, max_length=8)
-    limitations: list[str] = Field(default_factory=list, max_length=32)
-    missing_aspects: list[str] = Field(default_factory=list, max_length=32)
+    answer_blocks: list["AnswerBlock"] = Field(max_length=32)
+    research_item_dispositions: list[ResearchItemDisposition] = Field(max_length=256)
+    limitations: list[str] = Field(max_length=32)
+    missing_aspects: list[str] = Field(max_length=32)
 
     @model_validator(mode="after")
     def validate_completion(self) -> "SubmitAnswerArguments":
@@ -148,8 +242,7 @@ class Continuation(StrictModel):
 
 
 class Budget(StrictModel):
-    tool_calls_remaining: int = Field(ge=0)
-    vision_calls_remaining: int = Field(ge=0)
+    evidence_actions_remaining: int = Field(ge=0)
     no_progress_streak: int = Field(ge=0)
     max_no_progress: int = Field(ge=1)
     stop_reason: str | None = None
@@ -178,7 +271,7 @@ class AnswerBlock(StrictModel):
     text: str = Field(min_length=1, max_length=12000)
     evidence_ids: list[str] = Field(default_factory=list)
     history_message_ids: list[str] = Field(default_factory=list)
-    claim_type: Literal["direct", "inference", "history_recall"] = "direct"
+    claim_type: Literal["direct", "inference", "history_recall", "context_only"] = "direct"
 
     @model_validator(mode="after")
     def validate_support(self) -> AnswerBlock:
@@ -187,9 +280,14 @@ class AnswerBlock(StrictModel):
                 raise ValueError(
                     "document claims require evidence_ids and no history_message_ids"
                 )
-        elif self.evidence_ids or not self.history_message_ids:
+        elif self.claim_type == "history_recall":
+            if self.evidence_ids or not self.history_message_ids:
+                raise ValueError(
+                    "history_recall claims require history_message_ids and no evidence_ids"
+                )
+        elif self.evidence_ids or self.history_message_ids:
             raise ValueError(
-                "history_recall claims require history_message_ids and no evidence_ids"
+                "context_only claims cannot carry evidence or history references"
             )
         return self
 
@@ -197,6 +295,8 @@ class AnswerBlock(StrictModel):
 class FinalAnswer(StrictModel):
     status: Literal["answered", "insufficient_evidence"]
     answer_blocks: list[AnswerBlock] = Field(default_factory=list)
+    research_status: Literal["complete", "partial", "insufficient"] | None = None
+    research_item_dispositions: list[ResearchItemDisposition] = Field(default_factory=list, max_length=256)
     limitations: list[str] = Field(default_factory=list)
     missing_aspects: list[str] = Field(default_factory=list)
 
@@ -277,6 +377,11 @@ __all__ = [
     "FinalAnswer",
     "Handle",
     "InspectArguments",
+    "ItemDisposition",
+    "LedgerItem",
+    "LedgerItemInput",
+    "LedgerRevisionEvent",
+    "ManageResearchLedgerArguments",
     "LocatePageArguments",
     "ManageResearchChecklistArguments",
     "Objective",
@@ -284,6 +389,7 @@ __all__ = [
     "RecordVisualFindingsArguments",
     "RequestClarificationArguments",
     "ResearchItemDisposition",
+    "ResearchLedger",
     "ResearchToolArguments",
     "SearchArguments",
     "SubmitAnswerArguments",

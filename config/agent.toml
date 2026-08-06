@@ -10,7 +10,7 @@ sqlite_path = ".local/runtime/agent/agent.db"
 [runtime]
 max_recent_turns = 6
 max_recent_chars = 12000
-max_actions = 12
+max_actions = 24
 max_no_progress_actions = 3
 max_visual_actions = 3
 max_batch_items = 3
@@ -20,7 +20,7 @@ max_attachments = 4
 max_observation_chars = 12000
 allow_degraded_search = false
 model_timeout_seconds = 300
-model_retry_attempts = 3
+model_retry_attempts = 5
 model_retry_backoff_seconds = 1.0
 context_window_tokens = 1000000
 turn_input_soft_limit = 900000

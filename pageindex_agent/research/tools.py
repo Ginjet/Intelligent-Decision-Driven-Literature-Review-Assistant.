@@ -5,12 +5,21 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
 from typing import Any
 
 from ..domain import PublicFailure
 from ..ports import PageIndexResearchView
-from .contracts import Continuation, ToolEffect, ToolResult, as_tool_result
-from .state import HandleRecord, ObservationAdd, ResearchChecklist, ResearchContext, ResearchContractError, ResearchItem, SearchResultSet
+from .contracts import (
+    Continuation,
+    LedgerRevisionEvent,
+    ManageResearchLedgerArguments,
+    ResearchLedger,
+    ToolEffect,
+    ToolResult,
+    as_tool_result,
+)
+from .state import HandleRecord, ObservationAdd, ResearchContext, ResearchContractError, SearchResultSet
 
 
 _VISUAL_TOOL_NAMES = frozenset({"view_page", "view_asset"})
@@ -120,7 +129,7 @@ class ResearchTools:
         self.vision = vision
         self.formal = formal
 
-    def schemas(self) -> list[dict[str, Any]]:
+    def schemas(self, *, finalization: bool = False) -> list[dict[str, Any]]:
         batch_limit = min(_MAX_BATCH_ITEMS, self.context.request.limits.max_batch_items)
         nullable_string = {"type": ["string", "null"]}
         nullable_integer = {"type": ["integer", "null"]}
@@ -129,22 +138,65 @@ class ResearchTools:
             "items": {"type": "string"},
             "maxItems": batch_limit,
         }
-        checklist_item = {
+        ledger_item = {
             "type": "object",
             "properties": {
-                "research_item_id": {"type": "string", "minLength": 1, "maxLength": 120},
-                "question": {"type": "string", "minLength": 1, "maxLength": 1000},
-                "priority": {"type": "string", "enum": ["required", "supporting"]},
-                "evidence_requirement": {"type": "string", "minLength": 1, "maxLength": 1000},
-                "supersedes": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                "item_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                "kind": {
+                    "type": "string",
+                    "enum": ["user_constraint", "research_item"],
+                    "description": "Use user_constraint for the user's original requirement and research_item for a document question.",
+                },
+                "requirement": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "source_text": {
+                    "type": ["string", "null"],
+                    "maxLength": 4000,
+                    "description": "Required non-empty copy of the user's original wording for user_constraint; null for research_item.",
+                },
+                "normalized_requirement": {
+                    "type": ["string", "null"],
+                    "maxLength": 1000,
+                    "description": "Required non-empty normalized user requirement for user_constraint; null for research_item.",
+                },
+                "research_question": {
+                    "type": ["string", "null"],
+                    "maxLength": 1000,
+                    "description": "Required non-empty document question for research_item; null for user_constraint.",
+                },
+                "evidence_requirement": {
+                    "type": ["string", "null"],
+                    "maxLength": 1000,
+                    "description": "Required evidence description for research_item; null for user_constraint.",
+                },
+                "lifecycle": {"type": "string", "enum": ["pending", "in_progress", "terminal"]},
+                "disposition": {"type": ["string", "null"], "enum": ["supported", "conflicted", "insufficient", "blocked", None]},
+                "evidence_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 64,
+                    "description": "Observation IDs such as obs_001 from read_text or visual findings; never navigation handles such as h_001.",
+                },
+                "missing": {"type": "string", "maxLength": 1000},
+                "completion_basis": {"type": "string", "maxLength": 1000},
             },
             "required": [
-                "research_item_id",
-                "question",
-                "priority",
-                "evidence_requirement",
-                "supersedes",
+                "item_id", "kind", "requirement", "source_text", "normalized_requirement",
+                "research_question", "evidence_requirement", "lifecycle", "disposition",
+                "evidence_ids", "missing", "completion_basis",
             ],
+            "additionalProperties": False,
+        }
+        revision_event = {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                "version": {"type": "integer", "minimum": 1},
+                "operation": {"type": "string", "enum": ["create", "add", "revise", "split", "merge", "replace"]},
+                "affected_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
+                "replacement_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
+                "note": {"type": "string", "minLength": 1, "maxLength": 1000},
+            },
+            "required": ["event_id", "version", "operation", "affected_item_ids", "replacement_item_ids", "note"],
             "additionalProperties": False,
         }
         visual_finding = {
@@ -166,7 +218,7 @@ class ResearchTools:
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "query": {"type": "string", "minLength": 1},
-                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
                     },
                     "required": ["objective", "query", "research_item_ids"],
                     "additionalProperties": False,
@@ -180,7 +232,7 @@ class ResearchTools:
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "continuation_id": {"type": "string", "minLength": 1, "maxLength": 160},
-                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
                     },
                     "required": ["objective", "continuation_id", "research_item_ids"],
                     "additionalProperties": False,
@@ -241,18 +293,20 @@ class ResearchTools:
                 },
             },
             {
-                "name": "manage_research_checklist",
-                "description": "Create or revise an answer coverage checklist. It contains questions only, never execution steps.",
+                "name": "manage_research_ledger",
+                "description": "Create or revise the mandatory flat Research Ledger. It records user constraints and research items; declared items cannot be silently removed.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["create", "revise"]},
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
-                        "items": {"type": "array", "minItems": 2, "maxItems": 8, "items": checklist_item},
-                        "supersedes": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
-                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                        "items": {"type": "array", "minItems": 1, "maxItems": 256, "items": ledger_item},
+                        "audit_events": {"type": "array", "maxItems": 256, "items": revision_event},
                     },
-                    "required": ["action", "objective", "items", "supersedes", "research_item_ids"],
+                    # OpenAI-compatible strict schemas require every declared
+                    # property to be present in ``required``.  Callers send
+                    # an empty list when there are no explicit audit events.
+                    "required": ["action", "objective", "items", "audit_events"],
                     "additionalProperties": False,
                 },
             },
@@ -269,7 +323,7 @@ class ResearchTools:
                                 "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                                 "source_observation_id": {"type": "string", "minLength": 1},
                                 "findings": {"type": "array", "minItems": 1, "maxItems": 32, "items": visual_finding},
-                                "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                                "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
                             },
                             "required": ["objective", "source_observation_id", "findings", "research_item_ids"],
                             "additionalProperties": False,
@@ -309,8 +363,16 @@ class ResearchTools:
                     },
                 ]
             )
-        if not self.formal:
-            schemas = [item for item in schemas if item["name"] not in {"continue_result", "manage_research_checklist", "record_visual_findings"}]
+        if finalization:
+            allowed = {"manage_research_ledger"}
+            pending_visual = self.context.pending_visual_sources or (
+                self.context.shown_visual_sources - self.context.visual_finding_sources
+            )
+            if pending_visual and self.vision:
+                allowed.add("record_visual_findings")
+            schemas = [item for item in schemas if item["name"] in allowed]
+        elif not self.formal:
+            schemas = [item for item in schemas if item["name"] not in {"continue_result", "record_visual_findings"}]
         return schemas
 
     def execute(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -525,7 +587,11 @@ class ResearchTools:
         if name == "inspect":
             natural = [
                 arguments.get("node_id") is not None,
-                arguments.get("node_id") is None and (arguments.get("doc_id") is not None or not handles_provided),
+                # ``doc_id`` and ``document_revision`` are required nullable
+                # schema fields. Providers sometimes echo them alongside an
+                # opaque handle; they are metadata in that form, not a second
+                # locator. Only treat them as a natural locator without handles.
+                arguments.get("node_id") is None and (not handles_provided),
             ]
         elif name == "read_text":
             natural = [arguments.get("node_id") is not None, arguments.get("physical_page") is not None, arguments.get("start_line") is not None or arguments.get("end_line") is not None]
@@ -574,6 +640,13 @@ class ResearchTools:
             return (name, tuple(sorted(_model_ref(ref).items())))
         except ResearchContractError:
             return None
+
+    def logical_operation_key(self, name: str, arguments: Mapping[str, Any]) -> str | None:
+        """Return a transport-independent key for evidence budget accounting."""
+        canonical = self._canonical_action(name, arguments)
+        if canonical is None:
+            return None
+        return json.dumps(canonical, ensure_ascii=True, sort_keys=True, separators=(",", ":"), default=str)
 
     def search(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         objective = self._objective(arguments)
@@ -679,46 +752,107 @@ class ResearchTools:
             raise ResearchContractError("invalid_continuation", "The source result set is unavailable.")
         return self._expose_result_page(result_set, objective=objective, start=record.next_position)
 
-    def manage_research_checklist(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def manage_research_ledger(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         objective = self._objective(arguments)
-        action = arguments.get("action")
-        if action not in {"create", "revise"}:
-            raise ResearchContractError("invalid_model_output", "Checklist action must be create or revise.", status="error")
-        raw_items = arguments.get("items")
-        if not isinstance(raw_items, list) or not 2 <= len(raw_items) <= 8:
-            raise ResearchContractError("invalid_model_output", "A checklist must contain two to eight items.", status="error")
         try:
-            items = tuple(ResearchItem.model_validate(item) for item in raw_items)
+            payload_data = dict(arguments)
+            payload_data.pop("call_id", None)
+            payload = ManageResearchLedgerArguments.model_validate(payload_data)
         except Exception as exc:
-            raise ResearchContractError("invalid_model_output", "Checklist items must contain questions and evidence requirements only.", status="error") from exc
-        if len({item.research_item_id for item in items}) != len(items):
-            raise ResearchContractError("invalid_model_output", "Checklist item IDs must be unique.", status="error")
-        current = self.context.control.checklist
-        if action == "create":
+            raise ResearchContractError(
+                "invalid_model_output",
+                "Ledger items are invalid: user_constraint needs non-empty source_text and normalized_requirement; research_item needs non-empty research_question and evidence_requirement. Set the other kind-specific fields to null.",
+                status="error",
+            ) from exc
+        current = self.context.control.ledger
+        if payload.action == "create":
             if current is not None:
-                raise ResearchContractError("duplicate_without_progress", "A research checklist already exists.")
-            checklist_id = "checklist_001"
+                raise ResearchContractError("duplicate_without_progress", "A Research Ledger already exists.")
             version = 1
+            ledger_id = "ledger_001"
+            items = list(payload.items)
+            operation = "create"
         else:
             if current is None:
-                raise ResearchContractError("invalid_model_output", "A checklist must be created before it can be revised.", status="error")
-            if self.context.checklist_trigger_count == 0:
-                raise ResearchContractError("duplicate_without_progress", "Checklist revision requires a new result, observation, scope change, or capability block.")
-            if tuple(items) == current.items:
-                raise ResearchContractError("duplicate_without_progress", "Checklist revision must change its structure.")
-            checklist_id = current.checklist_id
+                raise ResearchContractError("ledger_required", "A ledger must be created before it can be revised.", status="error")
             version = current.version + 1
-        checklist = ResearchChecklist(checklist_id=checklist_id, version=version, items=items)
-        self.context.control.set_checklist(checklist)
-        event_kind = "ChecklistCreated" if action == "create" else "ChecklistRevised"
-        event = self.context.replay.append(event_kind, checklist_id=checklist.checklist_id, version=checklist.version)
+            ledger_id = current.ledger_id
+            existing_ids = {item.item_id for item in current.items}
+            supplied_ids = {item.item_id for item in payload.items}
+            if not existing_ids.issubset(supplied_ids):
+                raise ResearchContractError(
+                    "invalid_ledger_revision",
+                    "A ledger revision cannot silently remove an existing item.",
+                    status="error",
+                )
+            if list(payload.items) == list(current.items):
+                raise ResearchContractError("duplicate_without_progress", "Ledger revision must change its structure.")
+            items = list(payload.items)
+            operation = "revise"
+        events = list(payload.audit_events)
+        if not events:
+            events = [
+                LedgerRevisionEvent(
+                    event_id=f"ledger_event_{version:03d}",
+                    version=version,
+                    operation=operation,
+                    affected_item_ids=[item.item_id for item in items],
+                    note="Ledger created" if operation == "create" else "Ledger revised",
+                )
+            ]
+        event_ids = [event.event_id for event in events]
+        if len(event_ids) != len(set(event_ids)):
+            raise ResearchContractError("invalid_ledger_revision", "Ledger audit event IDs must be unique.", status="error")
+        if current is not None and set(event_ids) & {event.event_id for event in current.revision_events}:
+            raise ResearchContractError("invalid_ledger_revision", "Ledger audit event IDs must remain append-only.", status="error")
+        known_ids = {item.item_id for item in items}
+        if current is not None:
+            known_ids.update(item.item_id for item in current.items)
+        for event in events:
+            if not set(event.affected_item_ids).issubset(known_ids) or not set(event.replacement_item_ids).issubset(known_ids):
+                raise ResearchContractError("invalid_ledger_revision", "Ledger audit events reference unknown item IDs.", status="error")
+        for event in events:
+            if event.version != version:
+                raise ResearchContractError("invalid_ledger_revision", "Ledger audit events must use the new version.", status="error")
+        ledger = ResearchLedger(
+            ledger_id=ledger_id,
+            version=version,
+            items=items,
+            revision_events=[*(current.revision_events if current is not None else []), *events],
+        )
+        self.context.control.set_ledger(ledger, events=events)
+        replay_event = self.context.replay.append(
+            "ResearchLedgerCreated" if operation == "create" else "ResearchLedgerRevised",
+            ledger_id=ledger.ledger_id,
+            version=ledger.version,
+            item_ids=[item.item_id for item in ledger.items],
+            revision_events=[event.model_dump(mode="json") for event in events],
+        )
         return ToolResult(
             objective=objective,
             status="progress",
             state_changed=True,
-            state_events=[event],
-            navigation=[{"kind": "checklist", "checklist_id": checklist.checklist_id, "version": checklist.version}],
+            state_events=[replay_event],
+            navigation=[
+                {
+                    "kind": "research_ledger",
+                    "ledger_id": ledger.ledger_id,
+                    "version": ledger.version,
+                    "item_ids": [item.item_id for item in ledger.items],
+                }
+            ],
         ).model_dump(mode="json")
+
+    # Old callers get a structured protocol error through ``execute`` instead
+    # of silently reinterpreting checklist fields as ledger items.
+    def manage_research_checklist(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        objective = self._objective(arguments)
+        return _error_result(
+            objective,
+            "invalid_model_output",
+            "manage_research_checklist is retired; use manage_research_ledger.",
+            status="error",
+        )
 
     def _guide_options(self, arguments: Mapping[str, Any]) -> tuple[str | None, int]:
         cursor = arguments.get("cursor")
@@ -1041,7 +1175,9 @@ class ResearchTools:
                     continuation = line_continuation
             pages = evidence.get("page_refs")
             if isinstance(pages, list):
-                page_refs = [{**base, **dict(page)} for page in pages if isinstance(page, Mapping)]
+                # Node evidence returns complete PageRefs. Do not merge the
+                # node ref into them: /agent/evidence/pages rejects node_id.
+                page_refs = [dict(page) for page in pages if isinstance(page, Mapping)]
                 page_refs = list(dict.fromkeys(tuple(sorted(ref.items())) for ref in page_refs))
                 page_refs = [dict(item) for item in page_refs]
                 page_obs, page_warnings, page_items, page_continuation, _page_outcomes = self._read_page_refs(page_refs[:_MAX_BATCH_ITEMS], objective, continuation=page_refs[_MAX_BATCH_ITEMS:])
@@ -1211,6 +1347,7 @@ class ResearchTools:
                     "parent_observation_id": source_id,
                     "metadata": observation.metadata,
                 })
+        self.context.visual_finding_sources.add(source_id)
         return ToolResult(
             objective=objective,
             status="progress" if observations else "no_match",

@@ -31,26 +31,47 @@ When a tool returns an error, follow its error code and change the locator or to
 never repeat the same invalid call. If no evidence was obtained, do not answer a
 document fact.
 Use history_recall only for what a listed history message already said, and cite its
-history_message_ids instead of PageIndex evidence. Use natural coordinates directly
-when the question identifies one document and page or line. Do not expose hidden reasoning,
-paths, provider markup, or image bytes."""
+history_message_ids instead of PageIndex evidence. Use context_only only for a direct
+answer supported by the current question or public context; it must not claim a document,
+page, line, figure, table, or asset fact. Use natural coordinates directly when the question
+identifies one document and page or line. Do not expose hidden reasoning, paths, provider
+markup, or image bytes."""
 
 
 RESEARCH_FUNCTION_PROMPT = """You are the research agent for one frozen document scope.
-Use native function calls for every action. Research calls are navigation unless they
-create text observations; visual sources require record_visual_findings before they
-can support a document claim. Keep calls independent within one response, cite only
-current-turn evidence or public history message IDs, and never invent handles,
-revisions, pages, lines, or facts. Use submit_answer or request_clarification as the
-only terminal action. A checklist describes answer coverage only: it must not contain
-queries, tools, execution order, handles, or proposed answers. If evidence is missing,
-state what is missing instead of claiming the document did not disclose it."""
+Use native function calls for every action. Maintain a mandatory flat Research Ledger
+with user_constraint and research_item entries before terminal submission. You may create
+or revise it, add or split/merge/replace flat items, and record audit events, but never silently
+remove an item already declared. Every item must reach terminal lifecycle with exactly one
+supported, conflicted, insufficient, or blocked disposition and a short completion_basis.
+For every user_constraint item, copy the original user wording into a non-empty
+source_text and provide a non-empty normalized_requirement; set research_question
+and evidence_requirement to null. For every research_item, provide non-empty
+research_question and evidence_requirement; set source_text and normalized_requirement
+to null. Pending items may leave disposition and completion_basis empty.
+In submit_answer, evidence_ids may contain only observation IDs returned by a
+completed read_text or visual finding call (for example obs_001); never put
+navigation handles such as h_001 in evidence_ids. If a restricted item is not
+yet at a hard research boundary, keep researching instead of submitting it.
+Research calls are navigation unless they create text observations; visual sources require
+record_visual_findings before they can support a document claim. Keep calls independent within
+one response, cite only current-turn evidence or public history message IDs, and never invent
+handles, revisions, pages, lines, or facts. Use submit_answer or request_clarification as the
+only terminal action. no_match while budget remains is not terminal. Distinguish evidence_ids
+(what was observed), missing (what is unavailable), and completion_basis (why the item is closed).
+Use context_only only for non-document facts directly supported by the current question or
+public context; it cannot claim any paper, page, line, figure, table, or asset content. Do not
+expose hidden reasoning, paths, provider markup, or image bytes."""
 
 
-FINALIZE_PROMPT = """The research budget or no-progress boundary requires convergence.
-Do not call tools. Return an answer only if every document claim has current-turn
-observations or the block is an explicitly supported history_recall; otherwise
-return insufficient_evidence with missing aspects and limitations."""
+FINALIZE_PROMPT = """The research budget, tool failure, or context boundary requires convergence.
+Do not call tools to acquire new evidence. You may revise or close the Research Ledger, record findings
+for an already displayed visual source, and submit the terminal answer. Every declared item
+must explicitly include lifecycle, disposition, completion_basis, evidence_ids, and missing.
+If submit_answer is rejected, repair the specific structured error and try again; do not ask
+for clarification. Return an answer only if every document claim has current-turn
+observations or the block is an explicitly supported history_recall; context_only cannot
+claim document facts. The final research_status must match code-derived ledger aggregation."""
 
 
 def decision_prompt(request: TurnRequest, context: dict[str, Any], *, must_finalize: bool) -> str:

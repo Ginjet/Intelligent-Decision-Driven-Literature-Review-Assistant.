@@ -235,7 +235,14 @@ class AgentApplicationService:
     @staticmethod
     def _failure(error: Exception) -> PublicFailure:
         code = getattr(error, "code", "internal_error")
-        if code not in {"pageindex_unavailable", "provider_unavailable", "model_unavailable", "stale_revision", "invalid_model_output", "context_capacity_exhausted", "context_limit", "internal_error"}:
+        if code not in {
+            "pageindex_unavailable", "provider_unavailable", "model_unavailable", "stale_revision",
+            "invalid_model_output", "invalid_terminal_submission", "context_capacity_exhausted", "context_limit", "ledger_required",
+            "ledger_item_coverage_mismatch", "completion_basis_required", "item_still_open",
+            "invalid_item_disposition", "invalid_ledger_revision", "context_only_document_claim",
+            "invalid_evidence_reference", "scope_violation", "no_progress_limit", "tool_call_limit",
+            "internal_error",
+        }:
             code = "internal_error"
         message = getattr(error, "public_message", None)
         messages = {
@@ -244,8 +251,20 @@ class AgentApplicationService:
             "model_unavailable": "The model provider returned a failed response. The turn can be retried.",
             "context_capacity_exhausted": "The complete conversation history exceeds the active model context window.",
             "context_limit": "The active research turn reached its model context limit.",
+            "ledger_required": "The research turn must create a Research Ledger before answering.",
+            "ledger_item_coverage_mismatch": "Every declared Research Ledger item needs exactly one disposition.",
+            "completion_basis_required": "Every Research Ledger item needs a completion basis.",
+            "item_still_open": "All Research Ledger items must be closed before answering.",
+            "invalid_item_disposition": "A Research Ledger disposition is invalid for the current boundary.",
+            "invalid_ledger_revision": "The Research Ledger revision is invalid or removes a declared item.",
+            "context_only_document_claim": "Context-only answers cannot claim document facts.",
+            "invalid_evidence_reference": "The answer cited invalid current-turn evidence.",
+            "scope_violation": "The research reference is outside the frozen scope.",
+            "no_progress_limit": "The research turn reached its no-progress limit.",
+            "tool_call_limit": "The research turn reached its tool-call limit.",
             "stale_revision": "A selected document changed during the turn. Retry to read one revision.",
             "invalid_model_output": "The model returned an unusable research result. The turn can be retried.",
+            "invalid_terminal_submission": "The model returned an invalid terminal research submission.",
             "internal_error": "The turn could not be completed.",
         }
         safe_message = messages[code]

@@ -105,11 +105,12 @@ def _as_provider_error(error: BaseException) -> ProviderError:
 def _log_provider_error(error: ProviderError, attempt: int, total: int) -> None:
     logger.warning(
         "provider_request_failed error_type=%s status_code=%s request_id=%s "
-        "error_name=%s retryable=%s attempt=%s/%s",
+        "error_name=%s retry_class=%s retryable=%s retry=%s/%s",
         error.source_type,
         error.status_code,
         error.request_id,
         error.error_name,
+        "transient" if error.retryable else "non_retryable",
         error.retryable,
         attempt,
         total,
@@ -178,12 +179,17 @@ class OpenAITransport:
         *,
         client: Any | None = None,
         timeout_seconds: float = 120,
-        retry_attempts: int = 3,
+        max_retries: int = 5,
+        retry_attempts: int | None = None,
         retry_backoff_seconds: float = 1.0,
         event_callback: Callable[[str, Mapping[str, Any]], Any] | None = None,
     ):
         self.profile = profile
-        self.retry_attempts = max(1, retry_attempts)
+        # ``retry_attempts`` is the compatibility spelling for max retries,
+        # not the total request count. The first request is always additional.
+        selected_retries = max_retries if retry_attempts is None else retry_attempts
+        self.max_retries = max(0, selected_retries)
+        self.retry_attempts = self.max_retries
         self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
         self.event_callback = event_callback
         self._client = client or OpenAI(
@@ -208,7 +214,7 @@ class OpenAITransport:
         if images and not self.profile.vision:
             raise ProviderError("The active model profile does not support images.")
         last_error: ProviderError | None = None
-        for attempt in range(1, self.retry_attempts + 1):
+        for attempt in range(0, self.max_retries + 1):
             try:
                 return self._complete_once(
                     system_prompt,
@@ -220,16 +226,17 @@ class OpenAITransport:
                 )
             except Exception as exc:
                 last_error = _as_provider_error(exc)
-                _log_provider_error(last_error, attempt, self.retry_attempts)
+                retry_number = attempt + 1
+                _log_provider_error(last_error, retry_number, self.max_retries)
             if (
                 last_error is None
                 or not last_error.retryable
-                or attempt == self.retry_attempts
+                or retry_number > self.max_retries
             ):
                 break
             if retry_callback is not None:
-                retry_callback(attempt + 1, self.retry_attempts)
-            delay = self.retry_backoff_seconds * (2 ** (attempt - 1))
+                self._notify_retry(retry_callback, retry_number, self.max_retries, last_error)
+            delay = self.retry_backoff_seconds * (2 ** attempt)
             if delay > 0:
                 time.sleep(delay)
         assert last_error is not None
@@ -249,7 +256,7 @@ class OpenAITransport:
         """Send one Responses step with provider-owned replay projection."""
 
         last_error: ProviderError | None = None
-        for attempt in range(1, self.retry_attempts + 1):
+        for attempt in range(0, self.max_retries + 1):
             try:
                 return self._responses_step_once(
                     instructions=instructions,
@@ -261,16 +268,33 @@ class OpenAITransport:
                 )
             except Exception as exc:
                 last_error = _as_provider_error(exc)
-                _log_provider_error(last_error, attempt, self.retry_attempts)
-            if last_error is None or not last_error.retryable or attempt == self.retry_attempts:
+                retry_number = attempt + 1
+                _log_provider_error(last_error, retry_number, self.max_retries)
+            if last_error is None or not last_error.retryable or retry_number > self.max_retries:
                 break
             if retry_callback is not None:
-                retry_callback(attempt + 1, self.retry_attempts)
-            delay = self.retry_backoff_seconds * (2 ** (attempt - 1))
+                self._notify_retry(retry_callback, retry_number, self.max_retries, last_error)
+            delay = self.retry_backoff_seconds * (2 ** attempt)
             if delay > 0:
                 time.sleep(delay)
         assert last_error is not None
         raise last_error
+
+    def _notify_retry(self, callback: RetryCallback, retry_number: int, max_retries: int, error: ProviderError) -> None:
+        classification = "transient" if error.retryable else "non_retryable"
+        self._record_event(
+            "agent.provider.retry",
+            {
+                "retry_number": retry_number,
+                "max_retries": max_retries,
+                "classification": classification,
+            },
+        )
+        try:
+            callback(retry_number, max_retries, classification)
+        except TypeError:
+            # Existing integrations accepted the original two-argument hook.
+            callback(retry_number, max_retries)
 
     def _responses_step_once(
         self,
@@ -516,13 +540,13 @@ class OpenAITransport:
         if not text.strip() and not tool_calls and status == "completed":
             if provider_step:
                 raise ProviderError("The model provider returned no executable output.", retryable=False)
-            raise ProviderError("The model provider returned no usable output.")
+            raise ProviderError("The model provider returned no usable output.", retryable=False)
         return ProviderReply(text=text, parsed=_json_value(text), tool_calls=tool_calls, usage=_usage(response), status=status, request_id=request_id, output_items=output_items, incomplete_reason=incomplete_reason)
 
     def _normalize_chat(self, response: Any) -> ProviderReply:
         choices = getattr(response, "choices", None) or []
         if not choices:
-            raise ProviderError("The model provider returned no choices.")
+            raise ProviderError("The model provider returned no choices.", retryable=False)
         message = getattr(choices[0], "message", None)
         text = getattr(message, "content", None)
         tool_calls: list[dict[str, Any]] = []
@@ -533,7 +557,7 @@ class OpenAITransport:
         if (not isinstance(text, str) or not text.strip()) and tool_calls:
             text = "{}"
         if not isinstance(text, str) or not text.strip():
-            raise ProviderError("The model provider returned no usable output.")
+            raise ProviderError("The model provider returned no usable output.", retryable=False)
         return ProviderReply(text=text, parsed=_json_value(text), tool_calls=tool_calls, usage=_usage(response))
 
 
