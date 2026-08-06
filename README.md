@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | PageIndex Backend | `index_tree/` | 文档管理、解析、检索、目录树导航、文本/页面/资产证据 |
 | Local Research Agent | `pageindex_agent/` | 会话、研究轮次、工具调用、证据充分性、重试、引用和最终回答 |
-| Agent 环境入口 | `pageindex_environment/` | 统一加载配置并启动 Backend 或 Streamlit Agent |
+| Agent 环境入口 | `pageindex_environment/` | 统一加载配置并启动 Backend 或独立 workspace gateway |
 
 Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带版本的引用保证文档更新后
 的身份一致性；是否继续检索、是否读取页面或图片、是否调用 VLM，以及如何组织答案，
@@ -28,6 +28,7 @@ Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带�
 - 完成 Backend、RAG、Agent 的环境配置隔离，统一本地运行状态和测试工作区的位置。
 - 修复 Streamlit 重载场景下的 SQLite 线程访问问题，改善本地 Agent 的稳定性和可读性。
 - 优化研究工作区界面，并提供仅捕获 Agent 页面、支持本机 Chrome CDP 的 UI 截图工具。
+- 新增 React 19 + Vite 研究工作台、同源 Agent gateway、SSE 进度流和 revision-bound 证据检查器；旧 Streamlit 入口仅保留给兼容测试。
 - 移除已被正式 Agent 替代的旧 `examples/react_agent` 示例及其专用测试。
 
 ## 主要能力
@@ -58,7 +59,7 @@ Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带�
 - Windows 或 Linux；
 - Python 3.12；
 - [uv](https://docs.astral.sh/uv/)；
-- Node.js 与 npm（首次启动 Agent 时构建历史虚拟列表组件）；
+- Node.js 与 npm（首次构建 React workspace）；
 - 使用 Semantic 检索时，需要可用的 embedding provider；
 - 使用本地 reranker 或 MinerU 时，需要对应模型和运行环境。
 
@@ -131,30 +132,38 @@ pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
 本次自动启动的 Ollama 日志写入 `.local/runtime/ollama/serve.log`，Ollama 默认不会
 随着 Backend 退出而关闭。
 
-### 2. 启动 Local Research Agent
+### 2. 构建 React workspace
+
+在首次启动或前端源码更新后执行：
+
+```powershell
+pwsh -File .\scripts\build_agent_workspace.ps1
+```
+
+构建产物写入 `.local/artifacts/agent-workspace/`，依赖缓存写入 `.local/runtime/npm-cache/`。
+
+### 3. 启动 Local Research Agent workspace
 
 在第二个终端执行：
 
 ```powershell
-pwsh -File .\scripts\start_pageindex_agent.ps1
+pwsh -File .\scripts\start_agent_workspace.ps1
 ```
 
 然后打开 `http://127.0.0.1:8501`。
 
-Agent 启动脚本会检查 `pageindex_agent/ui/history_component_frontend/dist/`。首次启动或
-前端源码更新后，会自动使用 npm 构建历史虚拟列表组件；npm 的依赖缓存放在
-`.local/runtime/npm-cache/`，构建产物和 `node_modules/` 不提交到 Git。默认使用国内 npm
-镜像，也可以通过 `PAGEINDEX_NPM_REGISTRY` 指定其他 registry。若组件尚未构建或构建失败，
-页面会回退到原有的窗口化历史实现。
+workspace launcher 会统一启动 PageIndex backend 和 Agent gateway，检查端口和两个 health
+端点，并把日志写入 `.local/runtime/workspace/`。缺少 production build 时会明确失败，
+不会显示固定成功页面。旧的 `start_pageindex_agent.ps1` 仅用于兼容 Streamlit 测试路径。
 
-### 3. 使用网页研究
+### 4. 使用网页研究
 
 1. 在左侧文档库上传 PDF 或 Markdown，或选择已有文档。
 2. 设置当前会话的 Research Scope。
-3. 点击 `New conversation` 创建会话。
+3. 点击“新建会话”创建会话。
 4. 输入问题并提交，观察搜索、阅读、视觉证据和整理答案等研究阶段。
-5. 在回答下展开引用，核对文档、页码、行范围或页面资产。
-6. 研究失败时，先展开失败记录查看过程，再使用 Retry 创建新的研究尝试。
+5. 点击回答脚注，在右侧检查文档、页码、行范围或页面资产。
+6. 研究失败时，在同一轮执行重试；暂停、继续和重写不会重复提交 command。
 
 现有测试工作区和 Agent 数据库可以复用，避免在不需要时重复解析文档：
 
@@ -192,7 +201,7 @@ pwsh -File .\scripts\start_pageindex_agent.ps1 -EnvFile .env.local
 
 ## 验证与 UI 截图
 
-运行全量静态检查和测试：
+运行统一 workspace 检查：
 
 ```powershell
 $env:UV_CACHE_DIR = ".local/runtime/uv-cache"
@@ -200,7 +209,7 @@ $env:RUFF_CACHE_DIR = ".local/runtime/ruff-cache"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 uv run --frozen --no-sync ruff check .
 uv run --frozen --no-sync pytest tests/
-pwsh -File .\scripts\build_agent_history_component.ps1
+pwsh -File .\scripts\verify_agent_workspace.ps1 -Reset
 ```
 
 准备可重复的 Demo 输入：

@@ -49,6 +49,8 @@ class FakeManagement:
         return next(item for item in self.documents if item.doc_id == doc_id)
 
     def delete_document(self, doc_id: str) -> dict[str, object]:
+        if not any(item.doc_id == doc_id for item in self.documents):
+            raise KeyError(doc_id)
         self.deleted.append(doc_id)
         self.documents = [item for item in self.documents if item.doc_id != doc_id]
         return {"action": "delete", "doc_id": doc_id}

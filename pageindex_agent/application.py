@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .domain import Conversation, DocumentSummary, Message, ProgressRecord, PublicFailure, ResearchLimits, TurnRecord, TurnRequest, TurnResult, TurnSummary
@@ -10,6 +10,10 @@ from .ports import ConversationRepository, PageIndexManagementView, ProgressCall
 from contextlib import nullcontext
 
 from .trace import bind_agent_trace, bind_backend_trace, record_agent_event
+
+
+class PauseRequested(RuntimeError):
+    """Internal control flow used to stop a cooperative research run."""
 
 
 class AgentApplicationService:
@@ -79,10 +83,18 @@ class AgentApplicationService:
         self.repository.remove_doc_from_scopes(doc_id)
         return payload
 
+    def delete_documents(self, doc_ids: Sequence[str]) -> int:
+        deleted = 0
+        for doc_id in dict.fromkeys(doc_ids):
+            self.delete_document(doc_id)
+            deleted += 1
+        return deleted
+
     def history(self, conversation_id: str) -> tuple[list[TurnRecord], list[Message]]:
         self.get_conversation(conversation_id)
-        turns = self.repository.list_turns(conversation_id)
-        messages = self.repository.list_messages(conversation_id)
+        turns = [item for item in self.repository.list_turns(conversation_id) if item.public_visibility]
+        visible_turn_ids = {item.turn_id for item in turns}
+        messages = [item for item in self.repository.list_messages(conversation_id) if item.turn_id in visible_turn_ids]
         return turns, self._annotate_citations(messages)
 
     def turn_summaries(self, conversation_id: str) -> list[TurnSummary]:
@@ -98,8 +110,9 @@ class AgentApplicationService:
         document_revisions: Mapping[str, str] | None = None,
     ) -> tuple[list[TurnRecord], list[Message]]:
         self.get_conversation(conversation_id)
-        turns = self.repository.list_turns_window(conversation_id, offset, limit)
-        messages = self.repository.list_messages_window(conversation_id, offset, limit)
+        turns = [item for item in self.repository.list_turns_window(conversation_id, offset, limit) if item.public_visibility]
+        visible_turn_ids = {item.turn_id for item in turns}
+        messages = [item for item in self.repository.list_messages_window(conversation_id, offset, limit) if item.turn_id in visible_turn_ids]
         return turns, self._annotate_citations(messages, document_revisions=document_revisions)
 
     def _annotate_citations(
@@ -131,8 +144,27 @@ class AgentApplicationService:
             raise ValueError("Question cannot be empty")
         if not conversation.scope_doc_ids:
             raise ValueError("Select at least one document before asking a question.")
+        turn = self.repository.begin_turn(conversation_id, question, conversation.scope_doc_ids, retry_of_turn_id)
+        return self.execute_turn(turn.turn_id, progress)
+
+    def execute_turn(
+        self,
+        turn_id: str,
+        progress: ProgressCallback | None = None,
+        *,
+        should_pause: Callable[[], bool] | None = None,
+    ) -> TurnResult | PublicFailure:
+        """Execute an already persisted turn, allowing gateway-side async work."""
+
+        turn = self.repository.get_turn(turn_id)
+        if turn is None:
+            raise KeyError(turn_id)
+        self.get_conversation(turn.conversation_id)
+        message = self.repository.get_user_message(turn_id)
+        if message is None:
+            raise ValueError("The original question is unavailable.")
         history_reader = getattr(self.repository, "public_history", None)
-        public_history = history_reader(conversation_id) if callable(history_reader) else self.repository.recent_completed_turns(conversation_id, 1_000_000, 1_000_000_000)
+        public_history = history_reader(turn.conversation_id) if callable(history_reader) else self.repository.recent_completed_turns(turn.conversation_id, 1_000_000, 1_000_000_000)
         context_window = int(getattr(self.model_profile, "context_window_tokens", getattr(self.runtime, "context_window_tokens", 1_000_000)))
         max_output_tokens = int(getattr(self.model_profile, "max_output_tokens", getattr(self.runtime, "max_output_tokens", 8_192)))
         protocol_margin = int(getattr(self.runtime, "protocol_margin_tokens", 8_192))
@@ -140,17 +172,20 @@ class AgentApplicationService:
         estimated_input_tokens = sum(
             len(item.user_content) + len(item.assistant_content)
             for item in public_history
-        ) // 4 + len(question) // 4 + len(conversation.scope_doc_ids) * 32
+        ) // 4 + len(message.content) // 4 + len(turn.scope_doc_ids) * 32
         if estimated_input_tokens > context_window - max_output_tokens - protocol_margin:
-            return PublicFailure(
+            failure = PublicFailure(
                 failure_code="context_capacity_exhausted",
                 retryable=False,
                 public_message="The complete public conversation history no longer fits the active model context window.",
             )
-        turn = self.repository.begin_turn(conversation_id, question, conversation.scope_doc_ids, retry_of_turn_id)
+            self.repository.fail_turn(turn_id, failure)
+            return failure
         progress_events: list[ProgressRecord] = []
 
         def capture_progress(event: ProgressEvent) -> None:
+            if should_pause is not None and should_pause():
+                raise PauseRequested
             record = ProgressRecord(kind=event.kind, message=event.message)
             if not progress_events or progress_events[-1] != record:
                 progress_events.append(record)
@@ -159,15 +194,15 @@ class AgentApplicationService:
             record_agent_event("agent.progress", payload={"kind": event.kind, "message": event.message, "tool_name": event.tool_name, "error_code": event.error_code})
 
         try:
-            trace_context = bind_agent_trace(self.trace_store, conversation_id, turn.turn_id) if self.trace_store is not None else nullcontext()
-            with bind_backend_trace(conversation_id, turn.turn_id), trace_context:
-                record_agent_event("agent.turn.started", payload={"question_chars": len(question), "scope_count": len(turn.scope_doc_ids)})
-                documents = self._scope_documents(conversation.scope_doc_ids)
+            trace_context = bind_agent_trace(self.trace_store, turn.conversation_id, turn.turn_id) if self.trace_store is not None else nullcontext()
+            with bind_backend_trace(turn.conversation_id, turn.turn_id), trace_context:
+                record_agent_event("agent.turn.started", payload={"question_chars": len(message.content), "scope_count": len(turn.scope_doc_ids)})
+                documents = self._scope_documents(turn.scope_doc_ids)
                 recent = public_history
                 request = TurnRequest(
                     turn_id=turn.turn_id,
-                    conversation_id=conversation_id,
-                    question=question,
+                    conversation_id=turn.conversation_id,
+                    question=message.content,
                     scope_doc_ids=list(turn.scope_doc_ids),
                     recent_turns=recent,
                     public_history=recent,
@@ -192,6 +227,11 @@ class AgentApplicationService:
                     ),
                 )
                 result = self.runner.run(request, capture_progress)
+        except PauseRequested:
+            pause = getattr(self.repository, "pause_turn", None)
+            if callable(pause):
+                pause(turn_id, progress_events)
+            raise
         except Exception as exc:
             failure = self._failure(exc)
             self.repository.fail_turn(turn.turn_id, failure, progress_events)
@@ -273,4 +313,4 @@ class AgentApplicationService:
         return PublicFailure(failure_code=code, retryable=bool(getattr(error, "retryable", True)), public_message=safe_message)
 
 
-__all__ = ["AgentApplicationService"]
+__all__ = ["AgentApplicationService", "PauseRequested"]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import wraps
 from pathlib import Path
 from threading import RLock
@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS turns (
     failure_code TEXT,
     retryable INTEGER,
     public_message TEXT,
+    public_visibility INTEGER NOT NULL DEFAULT 1,
+    replacement_turn_id TEXT,
     started_at TEXT NOT NULL,
     finished_at TEXT,
     UNIQUE (conversation_id, turn_number)
@@ -59,6 +61,58 @@ CREATE TABLE IF NOT EXISTS messages (
     citations_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     UNIQUE (turn_id, role)
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    profile_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    checkpoint_ref TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    revision_fingerprint TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (attempt_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS interaction_trace_events (
+    event_id TEXT PRIMARY KEY,
+    turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    attempt_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (attempt_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_turns_conversation_status ON turns(conversation_id, status);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_attempt_sequence ON checkpoints(attempt_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_trace_turn_attempt_seq ON interaction_trace_events(turn_id, attempt_id, seq);
+CREATE TABLE IF NOT EXISTS sse_events (
+    event_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    UNIQUE (attempt_id, seq)
+);
+CREATE TABLE IF NOT EXISTS command_receipts (
+    command_id TEXT PRIMARY KEY,
+    command_name TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    response_json TEXT,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -91,6 +145,14 @@ class SQLiteConversationRepository:
             )
         if "research_status" not in columns:
             self._connection.execute("ALTER TABLE turns ADD COLUMN research_status TEXT")
+        if "public_visibility" not in columns:
+            self._connection.execute(
+                "ALTER TABLE turns ADD COLUMN public_visibility INTEGER NOT NULL DEFAULT 1"
+            )
+        if "replacement_turn_id" not in columns:
+            self._connection.execute(
+                "ALTER TABLE turns ADD COLUMN replacement_turn_id TEXT"
+            )
         self._connection.commit()
 
     @_database_locked
@@ -263,6 +325,8 @@ class SQLiteConversationRepository:
                 for item in json.loads(row["progress_events_json"] or "[]")
             ],
             failure=failure,
+            public_visibility=bool(row["public_visibility"]),
+            replacement_turn_id=row["replacement_turn_id"],
             started_at=row["started_at"],
             finished_at=row["finished_at"],
         )
@@ -325,6 +389,74 @@ class SQLiteConversationRepository:
             if result.rowcount != 1:
                 raise KeyError(turn_id)
         return self.get_turn(turn_id)  # type: ignore[return-value]
+
+    @_database_locked
+    def pause_turn(
+        self,
+        turn_id: str,
+        progress_events: Sequence[ProgressRecord] = (),
+    ) -> TurnRecord:
+        """Persist a cooperative pause without creating a new public turn."""
+
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE turns SET status='paused', progress_events_json=? WHERE turn_id=? AND status='running'",
+                (json.dumps([event.model_dump(mode="json") for event in progress_events]), turn_id),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Only a running turn can be paused.")
+        return self.get_turn(turn_id)  # type: ignore[return-value]
+
+    @_database_locked
+    def resume_turn(self, turn_id: str) -> TurnRecord:
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE turns SET status='running', failure_code=NULL, retryable=NULL, public_message=NULL, finished_at=NULL WHERE turn_id=? AND status='paused'",
+                (turn_id,),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Only a paused turn can be resumed.")
+        return self.get_turn(turn_id)  # type: ignore[return-value]
+
+    @_database_locked
+    def mark_turn_rewritten(self, turn_id: str, replacement_turn_id: str) -> None:
+        with self._connection:
+            result = self._connection.execute(
+                "UPDATE turns SET public_visibility=0, replacement_turn_id=? WHERE turn_id=?",
+                (replacement_turn_id, turn_id),
+            )
+            if result.rowcount != 1:
+                raise KeyError(turn_id)
+
+    @_database_locked
+    def create_attempt(
+        self,
+        attempt_id: str,
+        turn_id: str,
+        *,
+        profile_snapshot: Mapping[str, object] | None = None,
+    ) -> None:
+        with self._connection:
+            self._connection.execute(
+                "INSERT OR IGNORE INTO attempts(attempt_id, turn_id, status, profile_snapshot_json, started_at) VALUES (?, ?, 'running', ?, ?)",
+                (attempt_id, turn_id, json.dumps(dict(profile_snapshot or {})), utc_now()),
+            )
+
+    @_database_locked
+    def set_attempt_status(
+        self,
+        attempt_id: str,
+        status: str,
+        *,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        finished = utc_now() if status in {"paused", "completed", "error", "interrupted"} else None
+        with self._connection:
+            self._connection.execute(
+                "UPDATE attempts SET status=?, error_code=?, error_message=?, finished_at=? WHERE attempt_id=?",
+                (status, error_code, error_message, finished, attempt_id),
+            )
 
     @_database_locked
     def mark_running_interrupted(self) -> int:
@@ -426,7 +558,7 @@ class SQLiteConversationRepository:
     @_database_locked
     def recent_completed_turns(self, conversation_id: str, max_turns: int, max_chars: int) -> list[RecentTurn]:
         rows = self._connection.execute(
-            "SELECT * FROM turns WHERE conversation_id=? AND status='completed' ORDER BY turn_number DESC LIMIT ?",
+            "SELECT * FROM turns WHERE conversation_id=? AND status='completed' AND public_visibility=1 ORDER BY turn_number DESC LIMIT ?",
             (conversation_id, max_turns),
         ).fetchall()
         selected: list[RecentTurn] = []
@@ -458,7 +590,7 @@ class SQLiteConversationRepository:
         """Return the complete ordered public history without an N-turn window."""
 
         rows = self._connection.execute(
-            "SELECT * FROM turns WHERE conversation_id=? AND status='completed' ORDER BY turn_number",
+            "SELECT * FROM turns WHERE conversation_id=? AND status='completed' AND public_visibility=1 ORDER BY turn_number",
             (conversation_id,),
         ).fetchall()
         history: list[RecentTurn] = []

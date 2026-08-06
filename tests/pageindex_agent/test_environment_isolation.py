@@ -55,6 +55,22 @@ def test_launcher_removes_inherited_project_conflicts(tmp_path: Path) -> None:
     assert child["PAGEINDEX_ENV_FILE"] == str(env_file.resolve())
 
 
+def test_launcher_preserves_workspace_frontend_build_override(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env.pageindex"
+    env_file.write_text("PAGEINDEX_WORKSPACE=selected-workspace\n", encoding="utf-8")
+
+    child = build_isolated_environment(
+        env_file,
+        inherited={
+            "PAGEINDEX_AGENT_FRONTEND_DIR": str(tmp_path / "frontend-build"),
+            "PAGEINDEX_SENTINEL": "legacy",
+        },
+    )
+
+    assert child["PAGEINDEX_AGENT_FRONTEND_DIR"] == str(tmp_path / "frontend-build")
+    assert "PAGEINDEX_SENTINEL" not in child
+
+
 def test_launcher_returns_child_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env_file = tmp_path / ".env.pageindex"
     env_file.write_text("PAGEINDEX_WORKSPACE=selected-workspace\n", encoding="utf-8")

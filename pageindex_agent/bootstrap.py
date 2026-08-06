@@ -72,6 +72,9 @@ def build_application(
         trace_store=trace_store,
         model_profile=profile,
     )
+    # The gateway uses this public research view for revision-bound evidence
+    # previews; it never receives the PageIndex client or filesystem paths.
+    application.research_view = research
     application.startup()
     return application
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -62,7 +62,7 @@ class TurnRecord(StrictModel):
     conversation_id: str = Field(min_length=1)
     turn_number: int = Field(ge=1)
     retry_of_turn_id: str | None = None
-    status: Literal["running", "completed", "failed", "interrupted"]
+    status: Literal["running", "paused", "completed", "failed", "interrupted"]
     scope_doc_ids: list[str]
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
     research_status: Literal["complete", "partial", "insufficient"] | None = None
@@ -70,6 +70,8 @@ class TurnRecord(StrictModel):
     observed_revisions: dict[str, str] = Field(default_factory=dict)
     progress_events: list[ProgressRecord] = Field(default_factory=list)
     failure: PublicFailure | None = None
+    public_visibility: bool = True
+    replacement_turn_id: str | None = None
     started_at: str
     finished_at: str | None = None
 
@@ -197,7 +199,7 @@ class TurnSummary(StrictModel):
     conversation_id: str = Field(min_length=1)
     turn_number: int = Field(ge=1)
     retry_of_turn_id: str | None = None
-    status: Literal["running", "completed", "failed", "interrupted"]
+    status: Literal["running", "paused", "completed", "failed", "interrupted"]
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
     research_status: Literal["complete", "partial", "insufficient"] | None = None
     failure: PublicFailure | None = None
@@ -206,10 +208,45 @@ class TurnSummary(StrictModel):
     finished_at: str | None = None
 
 
+class Attempt(StrictModel):
+    attempt_id: str = Field(min_length=1)
+    turn_id: str = Field(min_length=1)
+    status: Literal["running", "paused", "completed", "error", "interrupted"]
+    profile_snapshot: dict[str, Any] = Field(default_factory=dict)
+    checkpoint_ref: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: str
+    finished_at: str | None = None
+
+
+class Checkpoint(StrictModel):
+    checkpoint_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    sequence: int = Field(ge=1)
+    schema_version: int = Field(ge=1)
+    revision_fingerprint: str = Field(min_length=1)
+    state: dict[str, Any] = Field(default_factory=dict)
+    digest: str = Field(min_length=1)
+    created_at: str
+
+
+class TraceEvent(StrictModel):
+    event_id: str = Field(min_length=1)
+    seq: int = Field(ge=1)
+    turn_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    kind: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
 TurnRecord.model_rebuild()
 
 
 __all__ = [
+    "Attempt",
+    "Checkpoint",
     "CitationSnapshot",
     "Conversation",
     "DocumentSummary",
@@ -222,5 +259,6 @@ __all__ = [
     "TurnRequest",
     "TurnResult",
     "TurnSummary",
+    "TraceEvent",
     "utc_now",
 ]
