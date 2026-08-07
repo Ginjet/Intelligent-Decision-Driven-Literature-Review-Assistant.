@@ -154,7 +154,8 @@ pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
 随着后端退出而关闭。
 
 构建产物写入 `.local/artifacts/agent-workspace/`，依赖缓存写入 `.local/runtime/npm-cache/`。
-工作区启动器会检查两个端口和健康端点，并把日志写入 `.local/runtime/workspace/`。
+两个启动脚本都会在启动前清理对应端口的监听进程并等待端口释放；工作区启动器会分别处理
+后端和 Agent 网关端口，然后检查健康端点，并把日志写入 `.local/runtime/workspace/`。
 该命令会持续运行；按 `Ctrl+C` 时启动器会停止 Agent 网关和本次启动的后端。
 
 ### 使用网页研究
