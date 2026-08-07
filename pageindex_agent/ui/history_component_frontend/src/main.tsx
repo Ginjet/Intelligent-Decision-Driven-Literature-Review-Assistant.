@@ -128,6 +128,15 @@ function WorkspaceApp() {
     const active = turns.data?.items.findLast((turn) => turn.execution.publicStatus === "running");
     if (active?.execution.attemptId && (activeTurnId !== active.turnId || activeAttemptId !== active.execution.attemptId)) {
       setActive(active.turnId, active.execution.attemptId);
+      return;
+    }
+    if (
+      activeTurnId &&
+      turns.data?.items.some(
+        (turn) => turn.turnId === activeTurnId && turn.execution.publicStatus !== "running",
+      )
+    ) {
+      setActive(null, null);
     }
   }, [activeAttemptId, activeTurnId, setActive, turns.data?.items]);
 
