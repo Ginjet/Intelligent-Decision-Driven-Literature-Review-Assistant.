@@ -20,7 +20,6 @@ dependencies = [
     "numpy>=2.0,<3",
     "openai==2.46.0",
     "httpx>=0.28,<1",
-    "langgraph>=0.2,<1",
     "pydantic>=2.8,<3",
     "pymupdf==1.26.4",
     "PyPDF2==3.0.1",

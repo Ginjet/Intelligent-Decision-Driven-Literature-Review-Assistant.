@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..domain import TurnRequest
 from ..model_contracts import ModelContextBudget
-from .contracts import LedgerRevisionEvent, ResearchLedger
+from .contracts import LedgerAuditEvent, ResearchLedger
 from .state import (
     ContinuationRecord,
     ContinuationRegistry,
@@ -24,7 +24,7 @@ from .state import (
 )
 
 
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2
 DEFAULT_MAX_CHECKPOINT_BYTES = 1_000_000
 _SENSITIVE_KEYS = frozenset(
     {
@@ -129,7 +129,7 @@ def research_protocol_fingerprint(
     *,
     prompt: str = "",
     tools: Sequence[Mapping[str, Any]] = (),
-    protocol_version: str = "research-function-loop.v2",
+    protocol_version: str = "research-function-loop.v3",
 ) -> str:
     """Hash only stable protocol inputs, never question or research state."""
 
@@ -225,18 +225,24 @@ def _context_state(context: ResearchContext) -> dict[str, Any]:
         "control": {
             "ledger": control.ledger.model_dump(mode="json") if control.ledger else None,
             "ledger_history": [item.model_dump(mode="json") for item in control.ledger_history],
-            "revision_events": [item.model_dump(mode="json") for item in control.revision_events],
+            "audit_events": [item.model_dump(mode="json") for item in control.audit_events],
             "declared_item_ids": sorted(control.declared_item_ids),
+            "ledger_sequence": control.ledger_sequence,
+            "response_requirement_sequence": control.response_requirement_sequence,
+            "evidence_task_sequence": control.evidence_task_sequence,
+            "audit_sequence": control.audit_sequence,
             "must_finalize": control.must_finalize,
             "stop_reason": control.stop_reason,
             "finalization_entered": control.finalization_entered,
             "terminal_submission_rejections": control.terminal_submission_rejections,
             "terminal_submission_failed": control.terminal_submission_failed,
+            "terminal_attempts": list(control.terminal_attempts),
         },
         "pending_visual_sources": sorted(context.pending_visual_sources),
         "shown_visual_sources": sorted(context.shown_visual_sources),
         "visual_finding_sources": sorted(context.visual_finding_sources),
         "ledger_trigger_count": context.ledger_trigger_count,
+        "research_action_links": context.research_action_links,
         "evidence_links": context.evidence_links,
         "next_result_set_id": context._next_result_set_id,
     }
@@ -422,18 +428,24 @@ def restore_context(
     context.control = ControlState(
         ledger=ResearchLedger.model_validate(control["ledger"]) if control.get("ledger") else None,
         ledger_history=[ResearchLedger.model_validate(item) for item in control.get("ledger_history", [])],
-        revision_events=[LedgerRevisionEvent.model_validate(item) for item in control.get("revision_events", [])],
+        audit_events=[LedgerAuditEvent.model_validate(item) for item in control.get("audit_events", control.get("revision_events", []))],
         declared_item_ids={str(item) for item in control.get("declared_item_ids", [])},
+        ledger_sequence=int(control.get("ledger_sequence", 0)),
+        response_requirement_sequence=int(control.get("response_requirement_sequence", 0)),
+        evidence_task_sequence=int(control.get("evidence_task_sequence", 0)),
+        audit_sequence=int(control.get("audit_sequence", len(control.get("audit_events", [])))),
         must_finalize=bool(control.get("must_finalize", False)),
         stop_reason=control.get("stop_reason"),
         finalization_entered=bool(control.get("finalization_entered", False)),
         terminal_submission_rejections=int(control.get("terminal_submission_rejections", 0)),
         terminal_submission_failed=bool(control.get("terminal_submission_failed", False)),
+        terminal_attempts=[dict(item) for item in control.get("terminal_attempts", [])],
     )
     context.pending_visual_sources = {str(item) for item in state.get("pending_visual_sources", [])}
     context.shown_visual_sources = {str(item) for item in state.get("shown_visual_sources", [])}
     context.visual_finding_sources = {str(item) for item in state.get("visual_finding_sources", [])}
     context.ledger_trigger_count = int(state.get("ledger_trigger_count", 0))
+    context.research_action_links = [dict(item) for item in state.get("research_action_links", [])]
     context.evidence_links = [dict(item) for item in state.get("evidence_links", [])]
     context._next_result_set_id = int(state.get("next_result_set_id", len(context.result_sets) + 1))
 

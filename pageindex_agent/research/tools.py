@@ -12,9 +12,8 @@ from ..domain import PublicFailure
 from ..ports import PageIndexResearchView
 from .contracts import (
     Continuation,
-    LedgerRevisionEvent,
     ManageResearchLedgerArguments,
-    ResearchLedger,
+    LedgerUpdate,
     ToolEffect,
     ToolResult,
     as_tool_result,
@@ -131,72 +130,49 @@ class ResearchTools:
 
     def schemas(self, *, finalization: bool = False) -> list[dict[str, Any]]:
         batch_limit = min(_MAX_BATCH_ITEMS, self.context.request.limits.max_batch_items)
-        nullable_string = {"type": ["string", "null"]}
-        nullable_integer = {"type": ["integer", "null"]}
+        nullable_string = {
+            "type": ["string", "null"],
+            "description": "Set to null when this field is not part of the selected locator.",
+        }
+        nullable_integer = {
+            "type": ["integer", "null"],
+            "description": "Set to null when this field is not part of the selected locator.",
+        }
         nullable_handles = {
             "type": ["array", "null"],
             "items": {"type": "string"},
+            "minItems": 1,
             "maxItems": batch_limit,
+            "description": "Use this locator form by itself; set all natural locator fields to null.",
         }
         ledger_item = {
             "type": "object",
             "properties": {
-                "item_id": {"type": "string", "minLength": 1, "maxLength": 120},
                 "kind": {
                     "type": "string",
-                    "enum": ["user_constraint", "research_item"],
-                    "description": "Use user_constraint for the user's original requirement and research_item for a document question.",
+                    "enum": ["response_requirement", "evidence_task"],
+                    "description": "response_requirement tracks the answer obligation; evidence_task tracks document evidence needed to support it.",
                 },
-                "requirement": {"type": "string", "minLength": 1, "maxLength": 1000},
-                "source_text": {
-                    "type": ["string", "null"],
-                    "maxLength": 4000,
-                    "description": "Required non-empty copy of the user's original wording for user_constraint; null for research_item.",
-                },
-                "normalized_requirement": {
-                    "type": ["string", "null"],
-                    "maxLength": 1000,
-                    "description": "Required non-empty normalized user requirement for user_constraint; null for research_item.",
-                },
-                "research_question": {
-                    "type": ["string", "null"],
-                    "maxLength": 1000,
-                    "description": "Required non-empty document question for research_item; null for user_constraint.",
-                },
-                "evidence_requirement": {
-                    "type": ["string", "null"],
-                    "maxLength": 1000,
-                    "description": "Required evidence description for research_item; null for user_constraint.",
-                },
-                "lifecycle": {"type": "string", "enum": ["pending", "in_progress", "terminal"]},
-                "disposition": {"type": ["string", "null"], "enum": ["supported", "conflicted", "insufficient", "blocked", None]},
-                "evidence_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "maxItems": 64,
-                    "description": "Observation IDs such as obs_001 from read_text or visual findings; never navigation handles such as h_001.",
-                },
-                "missing": {"type": "string", "maxLength": 1000},
-                "completion_basis": {"type": "string", "maxLength": 1000},
+                "text": {"type": "string", "minLength": 1, "maxLength": 2000},
             },
-            "required": [
-                "item_id", "kind", "requirement", "source_text", "normalized_requirement",
-                "research_question", "evidence_requirement", "lifecycle", "disposition",
-                "evidence_ids", "missing", "completion_basis",
-            ],
+            "required": ["kind", "text"],
             "additionalProperties": False,
         }
-        revision_event = {
+        ledger_update = {
             "type": "object",
             "properties": {
-                "event_id": {"type": "string", "minLength": 1, "maxLength": 120},
-                "version": {"type": "integer", "minimum": 1},
-                "operation": {"type": "string", "enum": ["create", "add", "revise", "split", "merge", "replace"]},
-                "affected_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
-                "replacement_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
-                "note": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "item_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                "status": {
+                    "type": "string",
+                    "enum": ["satisfied", "unsatisfied", "supported", "conflicted", "insufficient", "blocked", "cancelled"],
+                    "description": "For rr_* use satisfied/unsatisfied/cancelled. For et_* use supported/conflicted/insufficient/blocked/cancelled.",
+                },
+                "resolution": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "reason": {"type": "string", "maxLength": 2000, "description": "Required for unsatisfied, insufficient, blocked, or cancelled; empty for satisfied response requirements."},
+                "evidence_ids": {"type": "array", "items": {"type": "string", "pattern": "^obs_[0-9]{3,}$"}, "maxItems": 64, "description": "Use only for evidence tasks; each observation must already be linked to that task."},
+                "history_citation_refs": {"type": "array", "items": {"type": "object", "properties": {"source_turn_id": {"type": "string"}, "citation_id": {"type": "string", "pattern": "^cite_[0-9]{3,}$"}}, "required": ["source_turn_id", "citation_id"], "additionalProperties": False}, "maxItems": 64, "description": "Use only for evidence tasks when citing an earlier public turn."},
             },
-            "required": ["event_id", "version", "operation", "affected_item_ids", "replacement_item_ids", "note"],
+            "required": ["item_id", "status", "resolution", "reason", "evidence_ids", "history_citation_refs"],
             "additionalProperties": False,
         }
         visual_finding = {
@@ -212,35 +188,35 @@ class ResearchTools:
         schemas = [
             {
                 "name": "search",
-                "description": "Find bounded document, node, and navigation handles. Results are navigation, never evidence.",
+                "description": "Find bounded navigation handles, never evidence. Include one or more open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "query": {"type": "string", "minLength": 1},
-                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
+                        "evidence_task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
                     },
-                    "required": ["objective", "query", "research_item_ids"],
+                    "required": ["objective", "query", "evidence_task_ids"],
                     "additionalProperties": False,
                 },
             },
             {
                 "name": "continue_result",
-                "description": "Expand a previously exposed result using a one-shot continuation. The result remains navigation, never evidence.",
+                "description": "Expand one previously exposed continuation. The continuation remains navigation, never evidence; include open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "continuation_id": {"type": "string", "minLength": 1, "maxLength": 160},
-                        "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
+                        "evidence_task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
                     },
-                    "required": ["objective", "continuation_id", "research_item_ids"],
+                    "required": ["objective", "continuation_id", "evidence_task_ids"],
                     "additionalProperties": False,
                 },
             },
             {
                 "name": "inspect",
-                "description": "Inspect one or more document/node handles, a doc_id+node_id, or a document target. Returns navigation and readable node handles; navigation is not evidence.",
+                "description": "Inspect handles or one natural target. Choose exactly one locator form: handles, doc_id+node_id, or a document target; set unused locator fields to null. cursor is a decimal string or null and limit is an integer or null for the default. Navigation is not evidence; include open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -249,8 +225,8 @@ class ResearchTools:
                         "doc_id": nullable_string,
                         "node_id": nullable_string,
                         "document_revision": nullable_string,
-                        "cursor": nullable_string,
-                        "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": _MAX_GUIDE_LIMIT},
+                        "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+$", "description": "Decimal child cursor, or null for the first page."},
+                        "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": _MAX_GUIDE_LIMIT, "description": "Number of children to expose; null uses the bounded default."},
                         "token_budget": {"type": "integer", "minimum": 1, "maximum": _MAX_TREE_TOKEN_BUDGET},
                     },
                     "required": ["objective", "handles", "doc_id", "node_id", "document_revision", "cursor", "limit", "token_budget"],
@@ -259,7 +235,7 @@ class ResearchTools:
             },
             {
                 "name": "read_text",
-                "description": "Read citable text from document/node/page/line_range handles or exactly one natural node, PDF page, or complete Markdown line range.",
+                "description": "Read citable text. Choose exactly one locator form: handles, doc_id+node_id, doc_id+physical_page, or doc_id+start_line+end_line; set unused fields to null. Include open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -278,7 +254,7 @@ class ResearchTools:
             },
             {
                 "name": "locate_page",
-                "description": "Resolve candidate/node handles or one natural doc_id+physical_page into bounded page handles.",
+                "description": "Resolve exactly one locator form: handles or doc_id+physical_page. Do not send handles together with physical_page; set unused fields to null. Include open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -294,19 +270,19 @@ class ResearchTools:
             },
             {
                 "name": "manage_research_ledger",
-                "description": "Create or revise the mandatory flat Research Ledger. It records user constraints and research items; declared items cannot be silently removed.",
+                "description": "Create or revise the flat Research Ledger. rr_* are answer requirements and may close only as satisfied, unsatisfied, or cancelled; et_* are evidence tasks and may close as supported, conflicted, insufficient, blocked, or cancelled. Response requirements never carry evidence or history references. For create/add use non-empty new_items and updates=[]; for update use new_items=[] and non-empty updates. Declared items cannot be removed or reopened.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["create", "revise"]},
+                        "action": {"type": "string", "enum": ["create", "add", "update"]},
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
-                        "items": {"type": "array", "minItems": 1, "maxItems": 256, "items": ledger_item},
-                        "audit_events": {"type": "array", "maxItems": 256, "items": revision_event},
+                        "new_items": {"type": "array", "maxItems": 32, "items": ledger_item},
+                        "updates": {"type": "array", "maxItems": 64, "items": ledger_update},
                     },
                     # OpenAI-compatible strict schemas require every declared
                     # property to be present in ``required``.  Callers send
                     # an empty list when there are no explicit audit events.
-                    "required": ["action", "objective", "items", "audit_events"],
+                    "required": ["action", "objective", "new_items", "updates"],
                     "additionalProperties": False,
                 },
             },
@@ -316,22 +292,22 @@ class ResearchTools:
                 [
                     {
                         "name": "record_visual_findings",
-                        "description": "Turn a displayed visual source into structured, citable findings.",
+                        "description": "Turn a visual source already shown to the model into citable findings. Use only its observation ID and include open et_* evidence_task_ids.",
                         "parameters": {
                             "type": "object",
                             "properties": {
                                 "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                                 "source_observation_id": {"type": "string", "minLength": 1},
                                 "findings": {"type": "array", "minItems": 1, "maxItems": 32, "items": visual_finding},
-                                "research_item_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
+                                "evidence_task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
                             },
-                            "required": ["objective", "source_observation_id", "findings", "research_item_ids"],
+                            "required": ["objective", "source_observation_id", "findings", "evidence_task_ids"],
                             "additionalProperties": False,
                         },
                     },
                     {
                         "name": "view_page",
-                        "description": "View visual evidence from page handles or one natural doc_id+physical_page.",
+                        "description": "View visual evidence using exactly one locator form: page handles or doc_id+physical_page. Set unused fields to null and include open et_* evidence_task_ids.",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -347,7 +323,7 @@ class ResearchTools:
                     },
                     {
                         "name": "view_asset",
-                        "description": "View visual evidence from asset handles or one natural doc_id+asset_id.",
+                        "description": "View visual evidence using exactly one locator form: asset handles or doc_id+asset_id. Set unused fields to null and include open et_* evidence_task_ids.",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -363,6 +339,14 @@ class ResearchTools:
                     },
                 ]
             )
+        research_names = {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}
+        for schema in schemas:
+            if schema["name"] not in research_names:
+                continue
+            properties = schema["parameters"]["properties"]
+            properties["evidence_task_ids"] = {"type": "array", "items": {"type": "string", "pattern": "^et_[0-9]{3,}$"}, "minItems": 1, "maxItems": 16, "description": "Open evidence task IDs that justify this research action."}
+            if "evidence_task_ids" not in schema["parameters"]["required"]:
+                schema["parameters"]["required"].append("evidence_task_ids")
         if finalization:
             allowed = {"manage_research_ledger"}
             pending_visual = self.context.pending_visual_sources or (
@@ -375,6 +359,29 @@ class ResearchTools:
             schemas = [item for item in schemas if item["name"] not in {"continue_result", "record_visual_findings"}]
         return schemas
 
+    def validate_evidence_tasks(self, arguments: Mapping[str, Any]) -> tuple[str, ...]:
+        """Validate research intent before a budget reservation or PageIndex call."""
+
+        raw = arguments.get("evidence_task_ids")
+        if not isinstance(raw, list) or not raw:
+            raise ResearchContractError("evidence_task_required", "Research calls require at least one open evidence task.")
+        if len(raw) > 16 or any(not isinstance(item, str) or not item.strip() for item in raw):
+            raise ResearchContractError("evidence_task_required", "evidence_task_ids must contain 1 to 16 non-empty IDs.")
+        ids = tuple(item.strip() for item in raw)
+        if len(ids) != len(set(ids)):
+            raise ResearchContractError("evidence_task_required", "evidence_task_ids must not contain duplicates.")
+        ledger = self.context.control.ledger
+        if ledger is None:
+            raise ResearchContractError("evidence_task_required", "Create an evidence task before researching.")
+        by_id = {item.item_id: item for item in ledger.items}
+        for item_id in ids:
+            item = by_id.get(item_id)
+            if item is None:
+                raise ResearchContractError("evidence_task_unknown", f"The evidence task {item_id} is unknown.")
+            if item.kind != "evidence_task" or item.status != "open":
+                raise ResearchContractError("evidence_task_not_open", f"The evidence task {item_id} is not open.")
+        return ids
+
     def execute(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         if name in _VISUAL_TOOL_NAMES | {"record_visual_findings"} and not self.vision:
             raw_objective = arguments.get("objective")
@@ -382,6 +389,11 @@ class ResearchTools:
             code = "visual_capability_disabled" if name in _VISUAL_TOOL_NAMES else "capability_not_available"
             return _error_result(objective, code, "Visual research tools are disabled for the active model profile.")
         objective = self._objective(arguments)
+        if name in {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}:
+            try:
+                self.validate_evidence_tasks(arguments)
+            except ResearchContractError as exc:
+                return _error_result(objective, exc.code, exc.public_message, status=exc.status, retryable=exc.retryable)
         method = getattr(self, name, None)
         if method is None or not callable(method):
             return _error_result(objective, "invalid_model_output", f"Unknown research tool: {name}.", status="error")
@@ -411,6 +423,10 @@ class ResearchTools:
                 "continuation_consumed",
                 "duplicate_without_progress",
                 "invalid_evidence_reference",
+                "evidence_task_required",
+                "evidence_task_unknown",
+                "evidence_task_not_open",
+                "evidence_task_link_missing",
                 "scope_violation",
                 "capability_not_available",
             }:
@@ -589,6 +605,7 @@ class ResearchTools:
         handles_provided = arguments.get("handles") is not None
         handles = self._handles(arguments) if handles_provided else []
         natural: list[bool]
+        natural_names: list[str]
         if name == "inspect":
             natural = [
                 arguments.get("node_id") is not None,
@@ -598,20 +615,35 @@ class ResearchTools:
                 # locator. Only treat them as a natural locator without handles.
                 arguments.get("node_id") is None and (not handles_provided),
             ]
+            natural_names = ["doc_id+node_id", "document target"]
         elif name == "read_text":
             natural = [arguments.get("node_id") is not None, arguments.get("physical_page") is not None, arguments.get("start_line") is not None or arguments.get("end_line") is not None]
+            natural_names = ["doc_id+node_id", "doc_id+physical_page", "doc_id+start_line+end_line"]
             if natural[2] and not (arguments.get("start_line") is not None and arguments.get("end_line") is not None):
                 raise ResearchContractError("invalid_model_output", "read_text requires both start_line and end_line.", status="error")
         elif name in {"locate_page", "view_page"}:
             natural = [arguments.get("physical_page") is not None]
+            natural_names = ["doc_id+physical_page"]
         elif name == "view_asset":
             natural = [arguments.get("asset_id") is not None]
+            natural_names = ["doc_id+asset_id"]
         else:
             natural = []
+            natural_names = []
         if handles_provided and (not handles or any(natural)):
-            raise ResearchContractError("invalid_model_output", f"{name} requires exactly one locator form.", status="error")
+            supplied = ["handles"]
+            supplied.extend(label for flag, label in zip(natural, natural_names, strict=True) if flag)
+            raise ResearchContractError(
+                "invalid_model_output",
+                f"{name} requires exactly one locator form; received {', '.join(supplied)}. Use handles alone or one natural form ({'; '.join(natural_names)}), and set unused fields to null.",
+                status="error",
+            )
         if not handles_provided and sum(natural) != 1:
-            raise ResearchContractError("invalid_model_output", f"{name} requires exactly one locator form.", status="error")
+            raise ResearchContractError(
+                "invalid_model_output",
+                f"{name} requires exactly one natural locator form: {', '.join(natural_names)}.",
+                status="error",
+            )
         return handles
 
     def _canonical_action(self, name: str, arguments: Mapping[str, Any]) -> tuple[object, ...] | None:
@@ -766,78 +798,30 @@ class ResearchTools:
         except Exception as exc:
             raise ResearchContractError(
                 "invalid_model_output",
-                "Ledger items are invalid: user_constraint needs non-empty source_text and normalized_requirement; research_item needs non-empty research_question and evidence_requirement. Set the other kind-specific fields to null.",
+                "Ledger operations require action, new_items and updates with the unused collection set to an empty array.",
                 status="error",
             ) from exc
-        current = self.context.control.ledger
+        for update in payload.updates:
+            self._validate_ledger_update(update)
         if payload.action == "create":
-            if current is not None:
-                raise ResearchContractError("duplicate_without_progress", "A Research Ledger already exists.")
-            version = 1
-            ledger_id = "ledger_001"
-            items = list(payload.items)
-            operation = "create"
+            ledger = self.context.control.create_ledger(payload.new_items)
+        elif payload.action == "add":
+            ledger = self.context.control.add_items(payload.new_items)
         else:
-            if current is None:
-                raise ResearchContractError("ledger_required", "A ledger must be created before it can be revised.", status="error")
-            version = current.version + 1
-            ledger_id = current.ledger_id
-            existing_ids = {item.item_id for item in current.items}
-            supplied_ids = {item.item_id for item in payload.items}
-            if not existing_ids.issubset(supplied_ids):
-                raise ResearchContractError(
-                    "invalid_ledger_revision",
-                    "A ledger revision cannot silently remove an existing item.",
-                    status="error",
-                )
-            if list(payload.items) == list(current.items):
-                raise ResearchContractError("duplicate_without_progress", "Ledger revision must change its structure.")
-            items = list(payload.items)
-            operation = "revise"
-        events = list(payload.audit_events)
-        if not events:
-            events = [
-                LedgerRevisionEvent(
-                    event_id=f"ledger_event_{version:03d}",
-                    version=version,
-                    operation=operation,
-                    affected_item_ids=[item.item_id for item in items],
-                    note="Ledger created" if operation == "create" else "Ledger revised",
-                )
-            ]
-        event_ids = [event.event_id for event in events]
-        if len(event_ids) != len(set(event_ids)):
-            raise ResearchContractError("invalid_ledger_revision", "Ledger audit event IDs must be unique.", status="error")
-        if current is not None and set(event_ids) & {event.event_id for event in current.revision_events}:
-            raise ResearchContractError("invalid_ledger_revision", "Ledger audit event IDs must remain append-only.", status="error")
-        known_ids = {item.item_id for item in items}
-        if current is not None:
-            known_ids.update(item.item_id for item in current.items)
-        for event in events:
-            if not set(event.affected_item_ids).issubset(known_ids) or not set(event.replacement_item_ids).issubset(known_ids):
-                raise ResearchContractError("invalid_ledger_revision", "Ledger audit events reference unknown item IDs.", status="error")
-        for event in events:
-            if event.version != version:
-                raise ResearchContractError("invalid_ledger_revision", "Ledger audit events must use the new version.", status="error")
-        ledger = ResearchLedger(
-            ledger_id=ledger_id,
-            version=version,
-            items=items,
-            revision_events=[*(current.revision_events if current is not None else []), *events],
-        )
-        self.context.control.set_ledger(ledger, events=events)
+            ledger = self.context.control.update_items(payload.updates)
+        event = ledger.audit_events[-1]
         replay_event = self.context.replay.append(
-            "ResearchLedgerCreated" if operation == "create" else "ResearchLedgerRevised",
+            "ResearchLedgerUpdated",
             ledger_id=ledger.ledger_id,
             version=ledger.version,
             item_ids=[item.item_id for item in ledger.items],
-            revision_events=[event.model_dump(mode="json") for event in events],
+            audit_event=event.model_dump(mode="json"),
         )
         return ToolResult(
             objective=objective,
             status="progress",
             state_changed=True,
-            state_events=[replay_event],
+            state_events=[replay_event, {"kind": "authoritative_ledger", "ledger": ledger.model_dump(mode="json")}],
             navigation=[
                 {
                     "kind": "research_ledger",
@@ -848,22 +832,52 @@ class ResearchTools:
             ],
         ).model_dump(mode="json")
 
-    # Old callers get a structured protocol error through ``execute`` instead
-    # of silently reinterpreting checklist fields as ledger items.
-    def manage_research_checklist(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        objective = self._objective(arguments)
-        return _error_result(
-            objective,
-            "invalid_model_output",
-            "manage_research_checklist is retired; use manage_research_ledger.",
-            status="error",
+    def _validate_ledger_update(self, update: LedgerUpdate) -> None:
+        ledger = self.context.control.ledger
+        if ledger is None:
+            raise ResearchContractError("ledger_required", "Create a Ledger before updating an item.", status="error")
+        item = next((value for value in ledger.items if value.item_id == update.item_id), None)
+        if item is None:
+            raise ResearchContractError("evidence_task_unknown", "The Ledger item is unknown.", status="error")
+        allowed_statuses = (
+            ("satisfied", "unsatisfied", "cancelled")
+            if item.kind == "response_requirement"
+            else ("supported", "conflicted", "insufficient", "blocked", "cancelled")
         )
+        if update.status not in allowed_statuses:
+            allowed = ", ".join(allowed_statuses)
+            raise ResearchContractError(
+                "invalid_ledger_revision",
+                f"{item.item_id} is a {item.kind}; status {update.status!r} is invalid. Allowed statuses: {allowed}.",
+                status="error",
+            )
+        if item.kind == "response_requirement" and (update.evidence_ids or update.history_citation_refs):
+            raise ResearchContractError("invalid_evidence_reference", "Response requirements cannot carry evidence references.", status="error")
+        if item.kind == "response_requirement" and update.status == "satisfied" and update.reason.strip():
+            raise ResearchContractError("invalid_ledger_revision", "Satisfied response requirements must leave reason empty.", status="error")
+        if update.status in {"unsatisfied", "insufficient", "blocked", "cancelled"} and not update.reason.strip():
+            raise ResearchContractError("invalid_ledger_revision", f"{item.item_id} status {update.status!r} requires a non-empty reason.", status="error")
+        if item.kind == "evidence_task" and update.status in {"supported", "conflicted"} and not (update.evidence_ids or update.history_citation_refs):
+            raise ResearchContractError("invalid_evidence_reference", "Supported and conflicted evidence tasks require evidence.", status="error")
+        for evidence_id in update.evidence_ids:
+            observation = self.context.observations.items.get(evidence_id)
+            if observation is None:
+                raise ResearchContractError("invalid_evidence_reference", "The Observation does not exist.", status="error")
+            if observation.source_kind not in {"markdown_lines", "pdf_page", "visual_finding"}:
+                raise ResearchContractError("invalid_evidence_reference", "Only text or visual findings can be linked as evidence.", status="error")
+            if not any(link.get("observation_id") == evidence_id and link.get("evidence_task_id") == update.item_id for link in self.context.evidence_links):
+                raise ResearchContractError("evidence_task_link_missing", "The Observation is not linked to this evidence task.", status="error")
+            self.context.refs.accept(observation.source_ref)
+        for reference in update.history_citation_refs:
+            self.context.history_citation(reference.source_turn_id, reference.citation_id)
 
     def _guide_options(self, arguments: Mapping[str, Any]) -> tuple[str | None, int]:
         cursor = arguments.get("cursor")
-        if cursor is not None and (not isinstance(cursor, str) or (cursor and not cursor.isdecimal())):
+        if cursor is not None and (not isinstance(cursor, str) or not cursor.isdecimal()):
             raise ResearchContractError("invalid_model_output", "inspect cursor must be a decimal string or null.", status="error")
-        limit = arguments.get("limit", min(_MAX_GUIDE_LIMIT, self.context.request.limits.max_batch_items))
+        limit = arguments.get("limit")
+        if limit is None:
+            limit = min(_MAX_GUIDE_LIMIT, self.context.request.limits.max_batch_items)
         if not isinstance(limit, int) or not 1 <= limit <= _MAX_GUIDE_LIMIT:
             raise ResearchContractError("invalid_model_output", "inspect limit is invalid.", status="error")
         return cursor, limit

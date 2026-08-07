@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from typing import Any, NotRequired, TypedDict
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
-from langgraph.graph import END, StateGraph
 from pydantic import ValidationError
 
-from ..domain import CitationSnapshot, TurnRequest, TurnResult
+from ..domain import AnswerBlockRecord, CitationSnapshot, TurnRequest, TurnResult
 from ..model_contracts import ModelStepInput, ModelToolOutput
 from ..ports import ModelTurnSession, PageIndexResearchView, ProgressCallback, ProgressEvent
 from ..trace import record_agent_event
-from ..diagnostics import log_exception
-from .contracts import Clarification, Decision, FinalAnswer, RequestClarificationArguments, SubmitAnswerArguments, ToolResult
+from ..diagnostics import log_exception, log_terminal_submission
+from .contracts import RequestClarificationArguments, SubmitAnswerArguments, ToolResult
 from .checkpoint import RecoveryContext
-from .state import CitationRegistry, ResearchContext, ResearchContractError, derive_research_status, normalize_answer_evidence
+from .state import (
+    CitationRegistry,
+    ResearchContext,
+    ResearchContractError,
+    TerminalSubmissionExhausted,
+    TerminalValidationError,
+    derive_research_status,
+    normalize_answer_evidence,
+)
 from .tools import ResearchTools
 
 
@@ -25,7 +32,7 @@ def _safe_validation_details(error: ValidationError, *, stage: str) -> dict[str,
     errors: list[dict[str, Any]] = []
     for item in error.errors(include_input=False, include_context=False, include_url=False):
         location = item.get("loc", ())
-        path = [str(part) for part in location] if isinstance(location, tuple) else []
+        path = [part if isinstance(part, (str, int)) else str(part) for part in location] if isinstance(location, tuple) else []
         errors.append(
             {
                 "type": str(item.get("type", "validation_error")),
@@ -223,13 +230,6 @@ def _budget_result(objective: str, code: str, message: str) -> dict[str, Any]:
     ).model_dump(mode="json")
 
 
-class _GraphState(TypedDict):
-    context: ResearchContext
-    decision: NotRequired[Decision | None]
-    clarification: NotRequired[Clarification | None]
-    result: NotRequired[TurnResult]
-
-
 class ResearchTurnRunner:
     def __init__(
         self,
@@ -268,13 +268,10 @@ class ResearchTurnRunner:
                     recovery_context=recovery_context,
                     hooks=hooks,
                 )
-            return self._run_legacy(
-                request,
-                progress,
-                session,
-                restored_context=restored_context,
-                recovery_context=recovery_context,
-                hooks=hooks,
+            raise ResearchContractError(
+                "invalid_model_output",
+                "The active model session must implement the native function-call protocol.",
+                status="error",
             )
         except Exception as exc:
             log_exception("pageindex_agent.research", "research runner failed", exc, turn_id=request.turn_id)
@@ -298,285 +295,6 @@ class ResearchTurnRunner:
         if callable(callback):
             callback(kind, metadata)
 
-    def _run_legacy(
-        self,
-        request: TurnRequest,
-        progress: ProgressCallback | None,
-        session: ModelTurnSession,
-        *,
-        restored_context: ResearchContext | None = None,
-        recovery_context: RecoveryContext | Mapping[str, Any] | None = None,
-        hooks: Any | None = None,
-    ) -> TurnResult:
-        context = restored_context or ResearchContext.create(request)
-        if self.max_actions is not None:
-            context.budget.max_evidence_actions = self.max_actions
-        if self.max_no_progress_actions is not None:
-            context.budget.max_no_progress = self.max_no_progress_actions
-        tools = ResearchTools(self.view, context, vision=bool(getattr(session, "vision", False)))
-        context.vision_enabled = tools.vision
-        self._commit_checkpoint(hooks, "initial", context)
-        progress = progress or (lambda _event: None)
-        set_retry_callback = getattr(session, "set_retry_callback", None)
-        if callable(set_retry_callback):
-            set_retry_callback(
-                lambda attempt, total, classification="transient": _emit(
-                    progress,
-                    "action",
-                    f"模型调用失败，正在重试（第 {attempt}/{total} 次）",
-                )
-            )
-
-        def decide_node(_state: _GraphState) -> dict[str, Any]:
-            must_finalize = context.budget.requires_finalization
-            if must_finalize:
-                context.control.enter_finalization(context.budget.stop_reason)
-            _emit(progress, "phase", "正在判断下一项研究动作" if not must_finalize else "正在收敛研究结果")
-            try:
-                decision = session.decide(
-                    request,
-                    context.model_context(),
-                    tools=tools.schemas(finalization=must_finalize),
-                    must_finalize=must_finalize,
-                )
-            except Exception as exc:
-                if getattr(exc, "code", None) in {"provider_unavailable", "pageindex_unavailable", "stale_revision"}:
-                    raise
-                decision = self._repair(session, "decision", exc)
-            if not isinstance(decision, Decision):
-                raise ResearchContractError("invalid_model_output", "The model returned an invalid decision.", status="error")
-            if decision.action == "tool":
-                _emit(progress, "checkpoint", "模型选择继续获取证据")
-            elif decision.action == "clarify":
-                _emit(progress, "checkpoint", "问题需要补充澄清")
-            elif decision.final_answer and decision.final_answer.status == "answered":
-                _emit(progress, "checkpoint", "模型选择基于当前证据回答")
-            else:
-                _emit(progress, "checkpoint", "模型选择说明证据限制")
-            return {"decision": decision}
-
-        def execute_node(state: _GraphState) -> dict[str, Any]:
-            decision = state.get("decision")
-            if decision is None or decision.action != "tool":
-                return {}
-            if context.control.finalization_entered:
-                invalid_calls = [
-                    call
-                    for call in decision.tool_calls
-                    if call.name not in {"manage_research_ledger", "record_visual_findings"}
-                ]
-                if invalid_calls:
-                    raise ResearchContractError(
-                        "invalid_model_output",
-                        "Finalization only permits Research Ledger control calls before answer submission.",
-                        status="error",
-                    )
-            control_calls = [
-                call for call in decision.tool_calls
-                if call.name in {"manage_research_ledger", "record_visual_findings"}
-            ]
-            if control_calls and len(decision.tool_calls) != 1:
-                for call in decision.tool_calls:
-                    result = _budget_result(
-                        str(call.arguments.get("objective", "research objective")),
-                        "control_call_must_be_exclusive",
-                        "A ledger or visual control call must be the only call in a response.",
-                    )
-                    context.record_tool_result(result, source_call_id=call.call_id, research_item_ids=call.arguments.get("research_item_ids", []))
-                    context.budget.record(result["status"], result.get("effect"))
-                return {}
-            # Handles returned by this response are intentionally unavailable to
-            # later calls in the same response; the next Decision sees them.
-            available_handles = {
-                item["handle"]
-                for item in context.model_context()["research_state"]["handles"]
-                if isinstance(item, Mapping) and isinstance(item.get("handle"), str)
-            }
-            for call in decision.tool_calls:
-                objective = str(call.arguments.get("objective", "research objective"))
-                locator = _public_locator(context, arguments=call.arguments)
-                _emit(
-                    progress,
-                    "action",
-                    _tool_start_message(call.name, objective, locator),
-                    tool_name=call.name,
-                    objective=objective,
-                    locator=locator,
-                )
-                requested_handles = call.arguments.get("handles")
-                if isinstance(requested_handles, list) and any(
-                    isinstance(item, str)
-                    and item not in available_handles
-                    and context.handles.has(item)
-                    for item in requested_handles
-                ):
-                    result = _budget_result(
-                        objective,
-                        "dependency_requires_next_decision",
-                        "A handle created by another call must be used in the next decision.",
-                    )
-                    context.record_tool_result(result, source_call_id=call.call_id, research_item_ids=call.arguments.get("research_item_ids", []))
-                    context.budget.record(result["status"], result.get("effect"))
-                    _emit(
-                        progress,
-                        "error",
-                        "这一步依赖刚获得的定位信息，将在下一轮决策",
-                        tool_name=call.name,
-                        objective=objective,
-                        locator=locator,
-                        error_code="dependency_requires_next_decision",
-                    )
-                    continue
-                logical_key = tools.logical_operation_key(call.name, call.arguments)
-                if not context.budget.try_consume(call.name, logical_key):
-                    result = _budget_result(
-                        objective,
-                        context.budget.stop_reason or "budget_exhausted",
-                        "The research budget does not allow another tool call.",
-                    )
-                    context.record_tool_result(result, source_call_id=call.call_id, research_item_ids=call.arguments.get("research_item_ids", []))
-                    _emit(
-                        progress,
-                        "error",
-                        "研究预算已达到边界",
-                        tool_name=call.name,
-                        objective=objective,
-                        locator=locator,
-                        error_code=context.budget.stop_reason,
-                    )
-                    break
-                try:
-                    result = tools.execute(call.name, call.arguments)
-                except ResearchContractError as exc:
-                    if exc.code == "stale_revision":
-                        raise
-                    result = _budget_result(objective, exc.code, exc.public_message)
-                context.record_tool_result(result, source_call_id=call.call_id, research_item_ids=call.arguments.get("research_item_ids", []))
-                context.budget.record(str(result.get("status", "error")), result.get("effect"))
-                self._sync_attachments(context, session)
-                context.mark_visual_source_shown(tuple(context.pending_visual_sources))
-                effect = result.get("effect") if isinstance(result.get("effect"), Mapping) else {}
-                observation_count = int(effect.get("new_observations", 0) or 0)
-                locator = _public_locator(context, arguments=call.arguments, result=result)
-                result_error = str(result["error"].get("code")) if isinstance(result.get("error"), Mapping) else None
-                if observation_count:
-                    event_kind = "evidence"
-                    event_message = _tool_result_message(observation_count, effect, result_error)
-                elif effect.get("new_navigation", 0) or effect.get("new_actionable_handles", 0):
-                    event_kind = "checkpoint"
-                    event_message = _tool_result_message(observation_count, effect, result_error)
-                else:
-                    event_kind = "error"
-                    event_message = _tool_result_message(observation_count, effect, result_error)
-                _emit(
-                    progress,
-                    event_kind,
-                    event_message,
-                    tool_name=call.name,
-                    objective=objective,
-                    locator=locator,
-                    effect={
-                        key: value
-                        for key, value in effect.items()
-                        if key == "kind" or (key.startswith("new_") and isinstance(value, int))
-                    },
-                    handle_kinds=tuple(
-                        str(item.get("kind"))
-                        for item in result.get("handles", [])
-                        if isinstance(item, Mapping) and isinstance(item.get("kind"), str)
-                    ),
-                    observation_count=observation_count,
-                    budget=context.budget.context(),
-                    error_code=result_error,
-                    retryable=bool(result["error"].get("retryable")) if isinstance(result.get("error"), Mapping) else None,
-                )
-                if context.budget.requires_finalization:
-                    break
-            return {}
-
-        def validate_node(state: _GraphState) -> dict[str, Any]:
-            decision = state.get("decision")
-            if decision is None:
-                raise ResearchContractError("invalid_model_output", "The research graph returned no decision.", status="error")
-            if decision.action == "clarify":
-                clarification = decision.clarification
-                assert clarification is not None
-                return {
-                    "result": TurnResult(
-                        outcome="clarification_required",
-                        assistant_content=clarification.question,
-                        stop_reason="clarification_required",
-                        observed_revisions=context.refs.pinned_revisions,
-                    )
-                }
-            answer = decision.final_answer
-            if answer is None:
-                raise ResearchContractError("invalid_model_output", "The model did not return a final answer.", status="error")
-            _emit(progress, "output", "现在输出结果")
-            try:
-                submission = self._submission_from_legacy(answer)
-                return {"result": self._finalize_submission(context, submission)}
-            except ResearchContractError as exc:
-                if context.control.finalization_entered or context.budget.requires_finalization:
-                    self._record_terminal_failure(
-                        context,
-                        call_id="legacy_answer",
-                        code=exc.code,
-                        message=exc.public_message,
-                        research_item_ids=[item.item_id for item in context.control.all_items()],
-                    )
-                    return {}
-                raise
-
-        def after_decide(state: _GraphState) -> str:
-            decision = state.get("decision")
-            if decision is not None and decision.action == "tool":
-                return "execute"
-            if decision is not None and decision.action == "clarify" and context.control.terminal_submission_failed:
-                self._record_terminal_failure(
-                    context,
-                    call_id="legacy_clarification",
-                    code="invalid_terminal_submission",
-                    message="Clarification cannot replace a rejected terminal submission.",
-                    research_item_ids=[item.item_id for item in context.control.all_items()],
-                )
-                return "decide"
-            if decision is not None and decision.action == "clarify" and context.control.finalization_entered:
-                self._record_terminal_failure(
-                    context,
-                    call_id="legacy_clarification",
-                    code="invalid_terminal_submission",
-                    message="Clarification is unavailable during finalization.",
-                    research_item_ids=[item.item_id for item in context.control.all_items()],
-                )
-                return "decide"
-            return "validate"
-
-        graph = StateGraph(_GraphState)
-        graph.add_node("decide", decide_node)
-        graph.add_node("execute_tools_serially", execute_node)
-        graph.add_node("validate_result", validate_node)
-        graph.set_entry_point("decide")
-        graph.add_conditional_edges("decide", after_decide, {"execute": "execute_tools_serially", "validate": "validate_result"})
-        graph.add_edge("execute_tools_serially", "decide")
-        graph.add_conditional_edges(
-            "validate_result",
-            lambda state: "decide" if "result" not in state else END,
-            {"decide": "decide", END: END},
-        )
-        try:
-            final_state = graph.compile().invoke({"context": context})
-            result = final_state.get("result")
-            if not isinstance(result, TurnResult):
-                raise ResearchContractError("invalid_model_output", "The research graph returned no result.", status="error")
-            _emit(progress, "complete", "研究完成")
-            return result
-        finally:
-            context.attachments.clear()
-            close = getattr(session, "close", None)
-            if callable(close):
-                close()
-
     def _run_function_loop(
         self,
         request: TurnRequest,
@@ -591,8 +309,7 @@ class ResearchTurnRunner:
 
         progress = progress or (lambda _event: None)
         context = restored_context or ResearchContext.create(request)
-        # Formal and legacy loops share the request's hard action boundaries.
-        # Reaching the boundary switches the model to finalization, where
+        # Reaching a hard action boundary switches the model to finalization, where
         # insufficient/blocked items can be closed with an explicit missing
         # explanation instead of retrying forever.
         if self.max_actions is not None:
@@ -761,6 +478,21 @@ class ResearchTurnRunner:
                             )
                         )
                         continue
+                    except TerminalValidationError as exc:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                exc.code,
+                                exc.public_message,
+                                issues=exc.issues,
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
+                        continue
+                    except TerminalSubmissionExhausted:
+                        raise
                     except ResearchContractError as exc:
                         pending_outputs.append(
                             self._terminal_error_output(
@@ -824,42 +556,37 @@ class ResearchTurnRunner:
 
     @staticmethod
     def _submit_schema() -> dict[str, Any]:
+        history_citation_reference = {
+            "type": "object",
+            "properties": {
+                "source_turn_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                "citation_id": {"type": "string", "pattern": "^cite_[0-9]{3,}$"},
+            },
+            "required": ["source_turn_id", "citation_id"],
+            "additionalProperties": False,
+        }
         answer_block = {
             "type": "object",
             "properties": {
                 "text": {"type": "string", "minLength": 1, "maxLength": 12000},
-                "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
-                "history_message_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
-                "claim_type": {"type": "string", "enum": ["direct", "inference", "history_recall", "context_only"]},
+                "source": {"type": "string", "enum": ["current_evidence", "history_evidence", "history_recall", "model_judgment"], "description": "current_evidence uses evidence_ids only; history_evidence uses history_citation_refs only; history_recall uses history_message_ids only; model_judgment uses no references."},
+                "evidence_ids": {"type": "array", "items": {"type": "string", "pattern": "^obs_[0-9]{3,}$"}, "maxItems": 64, "description": "Populate only when source is current_evidence."},
+                "history_message_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Populate only when source is history_recall."},
+                "history_citation_refs": {"type": "array", "items": history_citation_reference, "maxItems": 64, "description": "Populate only when source is history_evidence."},
             },
-            "required": ["text", "evidence_ids", "history_message_ids", "claim_type"],
+            "required": ["text", "source", "evidence_ids", "history_message_ids", "history_citation_refs"],
             "additionalProperties": False,
         }
-        research_item_disposition = {
-            "type": "object",
-            "properties": {
-                "research_item_id": {"type": "string", "minLength": 1, "maxLength": 120},
-                "disposition": {"type": "string", "enum": ["supported", "conflicted", "insufficient", "blocked"]},
-                "completion_basis": {"type": "string", "minLength": 1, "maxLength": 1000},
-                "evidence_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
-                "missing": {"type": "string", "maxLength": 1000},
-            },
-            "required": ["research_item_id", "disposition", "completion_basis", "evidence_ids", "missing"],
-            "additionalProperties": False,
-        }
-        return {"name": "submit_answer", "description": "Submit the validated research answer and finish the turn.", "parameters": {
+        return {"name": "submit_answer", "description": "Submit the answer and finish the turn. All Ledger items must already be terminal; repair structured rejection issues instead of asking for clarification.", "parameters": {
             "type": "object", "properties": {
-                "research_status": {"type": "string", "enum": ["complete", "partial", "insufficient"]},
-                "answer_blocks": {"type": "array", "maxItems": 32, "items": answer_block},
-                "research_item_dispositions": {"type": "array", "description": "One disposition for every user_constraint and research_item in the current Research Ledger.", "items": research_item_disposition},
-                "limitations": {"type": "array", "items": {"type": "string"}},
-                "missing_aspects": {"type": "array", "items": {"type": "string"}},
-            }, "required": ["research_status", "answer_blocks", "research_item_dispositions", "limitations", "missing_aspects"], "additionalProperties": False,
+                "answer_blocks": {"type": "array", "minItems": 1, "maxItems": 32, "items": answer_block},
+                "limitations": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+            }, "required": ["answer_blocks", "limitations"], "additionalProperties": False,
         }}
 
     @staticmethod
     def _clarification_schema() -> dict[str, Any]:
-        return {"name": "request_clarification", "description": "Ask the user for the missing scope detail and finish the turn.", "parameters": {
+        return {"name": "request_clarification", "description": "Ask the user for missing scope detail before terminal submission. Do not use after a terminal submission has been rejected.", "parameters": {
             "type": "object", "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 1000}}, "required": ["question"], "additionalProperties": False,
         }}
 
@@ -879,15 +606,18 @@ class ResearchTurnRunner:
         message: str,
         *,
         details: Mapping[str, Any] | None = None,
+        issues: Sequence[Mapping[str, Any]] = (),
         progress: ProgressCallback | None = None,
         hooks: Any | None = None,
     ) -> ModelToolOutput:
+        raw_issues = [dict(item) for item in issues]
+        if not raw_issues:
+            raw_issues = self._issues_from_details(code, message, details)
         attempt = self._record_terminal_failure(
             context,
             call_id=call.call_id,
-            code=code,
-            message=message,
-            research_item_ids=self._terminal_item_ids(call),
+            issues=raw_issues,
+            submission=call.arguments,
         )
         self._commit_checkpoint(hooks, "terminal_rejected", context)
         if progress is not None:
@@ -897,75 +627,76 @@ class ResearchTurnRunner:
                 "终态提交被拒绝，需要修正后重新提交",
                 error_code=code,
             )
-        safe_details = dict(details or _safe_contract_details(code, message, stage="terminal_validation"))
-        safe_details.update({"attempt": attempt, "max_attempts": 2})
+        safe_details = {
+            "attempt": attempt,
+            "max_attempts": 3,
+            "issues": list(context.control.terminal_attempts[-1].get("issues", [])),
+        }
         return self._error_output(
             call,
-            code,
-            message,
+            "terminal_submission_rejected",
+            "The terminal submission was rejected. Repair the listed issues and submit again.",
             details=safe_details,
         )
 
     @staticmethod
-    def _terminal_item_ids(call: Any) -> list[str]:
-        values = call.arguments.get("research_item_dispositions", [])
-        if not isinstance(values, list):
-            return []
-        item_ids: list[str] = []
-        for value in values:
-            if not isinstance(value, Mapping):
-                continue
-            item_id = value.get("research_item_id", value.get("item_id"))
-            if isinstance(item_id, str) and item_id not in item_ids:
-                item_ids.append(item_id)
-        return item_ids[:256]
+    def _issues_from_details(code: str, message: str, details: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+        if details and isinstance(details.get("issues"), list):
+            return [dict(item) for item in details["issues"] if isinstance(item, Mapping)][:32]
+        if details and isinstance(details.get("errors"), list):
+            result = []
+            for item in details["errors"][:32]:
+                if not isinstance(item, Mapping):
+                    continue
+                result.append({
+                    "code": code if code != "invalid_terminal_submission" else "terminal_schema_invalid",
+                    "stage": "terminal_schema",
+                    "path": list(item.get("path", [])),
+                    "message": str(item.get("message", message))[:500],
+                    "item_ids": [],
+                    "evidence_ids": [],
+                })
+            if result:
+                return result
+        return [{"code": code, "stage": "terminal_schema" if code == "invalid_terminal_submission" else "reference_validation", "path": [], "message": message[:500], "item_ids": [], "evidence_ids": []}]
 
     @staticmethod
     def _record_terminal_failure(
         context: ResearchContext,
         *,
         call_id: str,
-        code: str,
-        message: str,
-        research_item_ids: list[str],
+        issues: Sequence[Mapping[str, Any]] = (),
+        submission: object | None = None,
+        code: str | None = None,
+        message: str | None = None,
     ) -> int:
+        if not issues:
+            issues = ({
+                "code": code or "invalid_terminal_submission",
+                "stage": "terminal_schema",
+                "path": [],
+                "message": message or "Terminal submission is invalid.",
+                "item_ids": [],
+                "evidence_ids": [],
+            },)
         attempt = context.control.reject_terminal_submission()
-        safe_code = code if code in {
-            "item_still_open",
-            "ledger_item_coverage_mismatch",
-            "completion_basis_required",
-            "invalid_evidence_reference",
-            "invalid_terminal_submission",
-        } else "invalid_terminal_submission"
-        if attempt > 2:
-            context.replay.append(
-                "TerminalSubmissionFailed",
-                code="invalid_terminal_submission",
-                call_id=call_id,
-                research_item_ids=research_item_ids[:256],
-                attempt=attempt,
-            )
-            record_agent_event(
-                "agent.terminal_submission.failed",
-                payload={"code": "invalid_terminal_submission", "call_id": call_id, "research_item_ids": research_item_ids[:256], "attempt": attempt},
-            )
-            raise ResearchContractError(
-                "invalid_terminal_submission",
-                "Terminal submission repair attempts are exhausted.",
-                status="error",
-                retryable=False,
-            )
-        context.replay.append(
-            "TerminalSubmissionRejected",
-            code=safe_code,
-            call_id=call_id,
-            research_item_ids=research_item_ids[:256],
-            attempt=attempt,
+        bounded = [dict(item) for item in issues[:32]]
+        if len(issues) > 32:
+            bounded.append({"code": "validation_errors_truncated", "stage": "terminal_schema", "path": [], "message": "Validation issues were truncated at 32 entries.", "item_ids": [], "evidence_ids": []})
+        entry = {"attempt": attempt, "issues": bounded}
+        context.control.terminal_attempts.append(entry)
+        context.control.terminal_attempts[:] = context.control.terminal_attempts[-3:]
+        log_terminal_submission(
+            attempt_id=str(getattr(context.request, "turn_id", "turn")),
+            submission=submission if submission is not None else {"call_id": call_id},
+            issues=bounded,
         )
-        record_agent_event(
-            "agent.terminal_submission.rejected",
-            payload={"code": safe_code, "call_id": call_id, "research_item_ids": research_item_ids[:256], "attempt": attempt},
-        )
+        context.replay.append("TerminalSubmissionRejected", call_id=call_id, attempt=attempt, issues=bounded)
+        record_agent_event("agent.terminal_submission.rejected", payload={"call_id": call_id, **entry})
+        if attempt >= 3:
+            context.replay.append("TerminalSubmissionFailed", call_id=call_id, attempt=attempt, issues=bounded)
+            record_agent_event("agent.terminal_submission.failed", payload={"call_id": call_id, **entry})
+            raise TerminalSubmissionExhausted(context.control.terminal_attempts)
         return attempt
 
     @classmethod
@@ -1020,6 +751,19 @@ class ResearchTurnRunner:
             objective=objective,
             locator=locator,
         )
+        evidence_task_ids: list[str] = []
+        if call.name in {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}:
+            try:
+                evidence_task_ids = list(tools.validate_evidence_tasks(call.arguments))
+            except ResearchContractError as exc:
+                result = self._error_result(call, exc.code, exc.public_message)
+                context.record_tool_result(result, source_call_id=call.call_id, evidence_task_ids=())
+                return {**result, "call_id": call.call_id, "tool_name": call.name}
+            for evidence_task_id in evidence_task_ids:
+                link = {"call_id": call.call_id, "tool_name": call.name, "evidence_task_id": evidence_task_id}
+                if link not in context.research_action_links:
+                    context.research_action_links.append(link)
+                    context.replay.append("ResearchActionLinked", **link)
         logical_key = tools.logical_operation_key(call.name, call.arguments)
         self._assert_attempt_active(hooks, "before_budget_reservation")
         if not context.budget.try_consume(call.name, logical_key):
@@ -1037,26 +781,23 @@ class ResearchTurnRunner:
                     raise
                 result = self._error_result(call, exc.code, exc.public_message)
             self._assert_attempt_active(hooks, "after_tool_result")
-        research_item_ids = call.arguments.get("research_item_ids", [])
         context.record_tool_result(
             result,
             source_call_id=call.call_id,
-            research_item_ids=research_item_ids if isinstance(research_item_ids, list) else (),
+            evidence_task_ids=evidence_task_ids,
         )
         observation_ids = [
             item.get("observation_id")
             for item in result.get("observations", [])
             if isinstance(item, Mapping) and isinstance(item.get("observation_id"), str)
         ]
-        if isinstance(research_item_ids, list):
+        if evidence_task_ids:
             for observation_id in observation_ids:
-                for research_item_id in research_item_ids:
-                    if not isinstance(research_item_id, str):
-                        continue
-                    link = {"observation_id": observation_id, "research_item_id": research_item_id, "source_call_id": call.call_id}
+                for evidence_task_id in evidence_task_ids:
+                    link = {"observation_id": observation_id, "evidence_task_id": evidence_task_id, "source_call_id": call.call_id}
                     if link not in context.evidence_links:
                         context.evidence_links.append(link)
-                        context.replay.append("EvidenceLinked", **link)
+                        context.replay.append("EvidenceLinkCreated", **link)
         context.replay.append("ToolResult", call_id=call.call_id, tool_name=call.name, status=result.get("status"))
         self._commit_checkpoint(hooks, "tool_result", context)
         record_agent_event("agent.tool.result", payload={"call_id": call.call_id, "tool_name": call.name, "result": result})
@@ -1084,146 +825,100 @@ class ResearchTurnRunner:
         return {**result, "call_id": call.call_id, "tool_name": call.name}
 
     @staticmethod
-    def _submission_from_legacy(answer: FinalAnswer) -> SubmitAnswerArguments:
-        status = answer.research_status
-        if status is None:
-            status = "complete" if answer.status == "answered" else "insufficient"
-        if (status in {"complete", "partial"} and answer.status != "answered") or (
-            status == "insufficient" and answer.status != "insufficient_evidence"
-        ):
-            raise ResearchContractError(
-                "invalid_terminal_submission",
-                "The legacy answer outcome does not match its research status.",
-                status="error",
-            )
-        return SubmitAnswerArguments(
-            research_status=status,
-            answer_blocks=answer.answer_blocks,
-            research_item_dispositions=answer.research_item_dispositions,
-            limitations=answer.limitations,
-            missing_aspects=answer.missing_aspects,
-        )
-
-    @staticmethod
     def _finalize_submission(context: ResearchContext, answer: SubmitAnswerArguments) -> TurnResult:
-        ledger = context.control.ledger
-        if ledger is None or not ledger.items:
-            raise ResearchContractError("ledger_required", "A non-empty Research Ledger is required before submission.", status="error")
-        expected_ids = set(context.control.declared_item_ids) or {item.item_id for item in ledger.items}
-        submitted = {item.research_item_id: item for item in answer.research_item_dispositions}
-        if len(submitted) != len(answer.research_item_dispositions):
-            raise ResearchContractError("ledger_item_coverage_mismatch", "Each ledger item must have exactly one disposition.", status="error")
-        submitted_ids = set(submitted)
-        if submitted_ids != expected_ids:
-            missing = sorted(expected_ids - submitted_ids)
-            unknown = sorted(submitted_ids - expected_ids)
-            detail = f"missing={missing}" if missing else f"unknown={unknown}"
-            raise ResearchContractError("ledger_item_coverage_mismatch", f"Ledger disposition coverage mismatch ({detail}).", status="error")
+        """Validate a model answer without letting it restate Ledger state."""
 
-        item_by_id = {item.item_id: item for item in ledger.items}
-        has_document_claim = any(
-            block.claim_type in {"direct", "inference"}
-            for block in answer.answer_blocks
-        )
-        for item_id in sorted(expected_ids):
-            ledger_item = item_by_id.get(item_id)
-            disposition = submitted[item_id]
-            if ledger_item is None:
-                raise ResearchContractError("ledger_item_coverage_mismatch", "The submitted ledger item is unknown.", status="error")
-            if ledger_item.lifecycle != "terminal":
-                raise ResearchContractError("item_still_open", "Every Research Ledger item must be terminal before submission.", status="error")
-            if not disposition.completion_basis.strip():
-                raise ResearchContractError("completion_basis_required", "Every disposition requires a completion_basis.", status="error")
-            if ledger_item.disposition and ledger_item.disposition != disposition.disposition:
-                raise ResearchContractError("invalid_item_disposition", "The submitted disposition does not match the ledger state.", status="error")
-            if disposition.disposition in {"insufficient", "blocked"} and not disposition.missing.strip():
-                raise ResearchContractError("invalid_item_disposition", "Restricted dispositions require missing information.", status="error")
-            if ledger_item.kind == "research_item" and disposition.disposition in {"supported", "conflicted"} and not disposition.evidence_ids and has_document_claim:
-                raise ResearchContractError("invalid_evidence_reference", "Research item conclusions require current-turn evidence.", status="error")
-            if disposition.disposition in {"insufficient", "blocked"} and not (
-                context.control.stop_reason
-                or context.budget.requires_finalization
-            ):
-                raise ResearchContractError(
-                    "invalid_item_disposition",
-                    "Restricted closure requires an explicit research boundary; continue researching instead of submitting yet.",
-                    status="error",
-                )
-            for evidence_id in disposition.evidence_ids:
-                observation = context.observations.items.get(evidence_id)
-                if observation is None or observation.source_kind not in {"markdown_lines", "pdf_page", "visual_finding"}:
-                    raise ResearchContractError("invalid_evidence_reference", "Only current-turn text or visual findings can support a disposition.", status="error")
-                try:
-                    context.refs.accept(observation.source_ref)
-                except ResearchContractError as exc:
-                    raise ResearchContractError(exc.code, exc.public_message, status="error") from exc
+        issues: list[dict[str, Any]] = []
+        ledger = context.control.ledger
+        if ledger is not None:
+            open_items = [item.item_id for item in context.control.open_items()]
+            if open_items:
+                issues.append({"code": "item_still_open", "stage": "ledger_closure", "path": ["ledger"], "message": "All Ledger items must be closed before submitting an answer.", "item_ids": open_items, "evidence_ids": []})
+
+        def issue(code: str, stage: str, path: list[str | int], message: str, *, item_ids: Sequence[str] = (), evidence_ids: Sequence[str] = ()) -> None:
+            issues.append({"code": code, "stage": stage, "path": path, "message": message, "item_ids": list(item_ids)[:64], "evidence_ids": list(evidence_ids)[:64]})
+
+        historical: dict[tuple[str, str], CitationSnapshot] = {}
+        for index, block in enumerate(answer.answer_blocks):
+            if block.source == "current_evidence":
+                linked_ids: list[str] = []
+                for evidence_id in block.evidence_ids:
+                    observation = context.observations.items.get(evidence_id)
+                    if observation is None:
+                        issue("invalid_evidence_reference", "reference_validation", ["answer_blocks", index, "evidence_ids"], "The Observation does not exist.", evidence_ids=[evidence_id])
+                        continue
+                    if observation.source_kind not in {"markdown_lines", "pdf_page", "visual_finding"}:
+                        issue("invalid_evidence_reference", "reference_validation", ["answer_blocks", index, "evidence_ids"], "Only text and visual findings are citable.", evidence_ids=[evidence_id])
+                        continue
+                    if not any(link.get("observation_id") == evidence_id for link in context.evidence_links):
+                        issue("evidence_task_link_missing", "reference_validation", ["answer_blocks", index, "evidence_ids"], "The Observation is not associated with an evidence task.", evidence_ids=[evidence_id])
+                        continue
+                    try:
+                        context.refs.accept(observation.source_ref)
+                        linked_ids.append(evidence_id)
+                    except ResearchContractError as exc:
+                        issue(exc.code if exc.code in {"scope_violation", "stale_revision"} else "invalid_evidence_reference", "reference_validation", ["answer_blocks", index, "evidence_ids"], exc.public_message, evidence_ids=[evidence_id])
+                if linked_ids:
+                    try:
+                        CitationRegistry(context.observations).citations_for(linked_ids)
+                    except ResearchContractError as exc:
+                        issue("citation_generation_failed", "citation_generation", ["answer_blocks", index], exc.public_message, evidence_ids=linked_ids)
+            elif block.source == "history_evidence":
+                for ref in block.history_citation_refs:
+                    try:
+                        source = context.history_citation(ref.source_turn_id, ref.citation_id)
+                        historical[(ref.source_turn_id, ref.citation_id)] = source.model_copy(update={
+                            "citation_id": f"cite_{len(historical) + 1:03d}",
+                            "provenance": "history_turn",
+                            "source_turn_id": ref.source_turn_id,
+                            "source_citation_id": ref.citation_id,
+                        })
+                    except ResearchContractError as exc:
+                        issue("history_reference_invalid", "reference_validation", ["answer_blocks", index, "history_citation_refs"], exc.public_message)
+            elif block.source == "history_recall":
+                invalid = [value for value in block.history_message_ids if value not in context.history_message_ids]
+                if invalid:
+                    issue("history_reference_invalid", "reference_validation", ["answer_blocks", index, "history_message_ids"], "The history message is not public in this conversation.")
+        if issues:
+            raise TerminalValidationError(issues[:32])
 
         citations: list[CitationSnapshot] = []
+        records: list[AnswerBlockRecord] = []
         rendered: list[str] = []
-        registry = CitationRegistry(context.observations)
+        registry = CitationRegistry(context.observations, citation_offset=len(historical))
         seen: set[str] = set()
         for block in answer.answer_blocks:
-            if block.claim_type == "history_recall":
-                if any(message_id not in context.history_message_ids for message_id in block.history_message_ids):
-                    raise ResearchContractError("invalid_terminal_submission", "The answer cited a history message outside this turn.", status="error")
-                rendered.append(block.text.strip())
-                continue
-            if block.claim_type == "context_only":
-                if any(
-                    marker in block.text.casefold()
-                    for marker in (
-                        "document", "paper", "pdf", "page", "line", "figure", "table", "asset",
-                        "论文", "文档", "页面", "图", "表", "行",
-                    )
-                ):
-                    raise ResearchContractError(
-                        "context_only_document_claim",
-                        "Context-only claims cannot assert document facts.",
-                        status="error",
-                    )
-                rendered.append(block.text.strip())
-                continue
-            for evidence_id in block.evidence_ids:
-                observation = context.observations.items.get(evidence_id)
-                if observation is None or observation.source_kind not in {"markdown_lines", "pdf_page", "visual_finding"}:
-                    raise ResearchContractError("invalid_evidence_reference", "Only text or visual findings can support a document claim.", status="error")
-                try:
-                    context.refs.accept(observation.source_ref)
-                except ResearchContractError as exc:
-                    raise ResearchContractError(exc.code, exc.public_message, status="error") from exc
-            text, evidence_ids = normalize_answer_evidence(block.text, block.evidence_ids, context.observations)
-            block_citations = registry.citations_for(evidence_ids)
+            text = block.text.strip()
+            block_citations: list[CitationSnapshot] = []
+            source = block.source
+            if source == "current_evidence":
+                text, evidence_ids = normalize_answer_evidence(text, block.evidence_ids, context.observations)
+                block_citations = registry.citations_for(evidence_ids)
+            elif source == "history_evidence":
+                block_citations = [historical[(ref.source_turn_id, ref.citation_id)] for ref in block.history_citation_refs]
             for citation in block_citations:
                 if citation.citation_id not in seen:
                     seen.add(citation.citation_id)
                     citations.append(citation)
             rendered.append(f"{text} {' '.join(f'[{item.citation_id}]' for item in block_citations)}".strip())
+            records.append(AnswerBlockRecord(text=text, source=source, citation_ids=[item.citation_id for item in block_citations]))
 
-        derived_status = derive_research_status([submitted[item_id] for item_id in sorted(expected_ids)])
-        if answer.research_status != derived_status:
-            raise ResearchContractError("invalid_terminal_submission", "research_status must match the derived ledger status.", status="error")
-        if derived_status in {"complete", "partial"} and not rendered:
-            raise ResearchContractError("invalid_terminal_submission", "An answered result requires an answer block.", status="error")
-        if derived_status == "partial" and not answer.missing_aspects:
-            raise ResearchContractError("invalid_terminal_submission", "Partial answers require missing aspects.", status="error")
-        stop_reason = context.control.stop_reason or context.budget.stop_reason or ("insufficient_evidence" if derived_status == "insufficient" else "research_complete")
-        if derived_status == "insufficient":
-            context.replay.append(
-                "ResearchLedgerFinalized",
-                status=derived_status,
-                item_ids=sorted(expected_ids),
-            )
-            content = "Evidence was not sufficient to answer this question."
-            details = [*answer.limitations, *answer.missing_aspects]
-            if details:
-                content += "\n\n" + " ".join(details)
-            return TurnResult(outcome="insufficient_evidence", research_status="insufficient", assistant_content=content, limitations=answer.limitations, stop_reason=stop_reason, observed_revisions=context.refs.pinned_revisions)
-        context.replay.append(
-            "ResearchLedgerFinalized",
-            status=derived_status,
-            item_ids=sorted(expected_ids),
+        status = "complete" if ledger is None else derive_research_status(context.control.all_items())
+        outcome = "insufficient_evidence" if status == "insufficient" else "answered"
+        context.replay.append("ResearchLedgerFinalized", status=status, item_ids=[item.item_id for item in context.control.all_items()])
+        content = "\n\n".join(rendered)
+        if answer.limitations:
+            content = f"{content}\n\n限制：{'；'.join(answer.limitations)}"
+        return TurnResult(
+            outcome=outcome,
+            research_status=status,
+            assistant_content=content,
+            citations=citations,
+            answer_blocks=records,
+            limitations=answer.limitations,
+            stop_reason=context.control.stop_reason or context.budget.stop_reason or ("insufficient_evidence" if status == "insufficient" else "research_complete"),
+            observed_revisions=context.refs.pinned_revisions,
         )
-        return TurnResult(outcome="answered", research_status=derived_status, assistant_content="\n\n".join(rendered), citations=citations, limitations=answer.limitations, stop_reason=stop_reason, observed_revisions=context.refs.pinned_revisions)
 
     @classmethod
     def _context_limit_result(cls, context: ResearchContext) -> TurnResult:
@@ -1234,25 +929,5 @@ class ResearchTurnRunner:
             status="error",
             retryable=False,
         )
-
-    @staticmethod
-    def _sync_attachments(context: ResearchContext, session: ModelTurnSession) -> None:
-        add_attachment = getattr(session, "add_attachment", None)
-        if not callable(add_attachment):
-            return
-        for item in context.attachments.items.values():
-            add_attachment(item.attachment_ref, item.media_type, item.data_base64)
-
-    @staticmethod
-    def _repair(session: ModelTurnSession, operation: str, error: Exception) -> Any:
-        repair = getattr(session, "repair_structured_output", None)
-        if not callable(repair):
-            raise ResearchContractError("invalid_model_output", "The model returned invalid structured output.", status="error") from error
-        raw_output = getattr(error, "raw_output", None)
-        try:
-            return repair(operation, raw_output if raw_output is not None else str(error))
-        except Exception as repair_error:
-            raise ResearchContractError("invalid_model_output", "The model returned invalid structured output.", status="error") from repair_error
-
 
 __all__ = ["ResearchTurnRunner"]

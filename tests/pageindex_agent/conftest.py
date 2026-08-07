@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from pageindex_agent.config import RuntimeConfig
 from pageindex_agent.domain import DocumentSummary
 from pageindex_agent.infrastructure.sqlite_repository import SQLiteConversationRepository
-from pageindex_agent.research.contracts import AnswerBlock, Decision, FinalAnswer, ToolCall
+from pageindex_agent.model_contracts import ModelFunctionCall, ModelStep
 
 
 REVISION = "sha256:" + "a" * 64
@@ -122,129 +122,83 @@ class FakeResearch:
 
 
 class ScriptedSession:
+    """Deterministic native function-call session for application tests."""
+
     vision = False
 
     def __init__(self):
-        self.decisions = 0
+        self.step = 0
         self.closed = False
         self.requests = []
 
-    def decide(self, request, context, *, tools=(), must_finalize=False):
-        self.requests.append((request, context))
-        self.decisions += 1
-        if self.decisions == 1:
-            return Decision(
-                action="tool",
-                tool_calls=[
-                    ToolCall(
-                        call_id="ledger_1",
-                        name="manage_research_ledger",
-                        arguments={
-                            "objective": "track the answer",
-                            "action": "create",
-                            "items": [{
-                                "item_id": "research_1",
-                                "kind": "research_item",
-                                "requirement": "find the deadline",
-                                "source_text": None,
-                                "normalized_requirement": None,
-                                "research_question": "What is the deadline?",
-                                "evidence_requirement": "current text observation",
-                                "lifecycle": "pending",
-                                "disposition": None,
-                                "evidence_ids": [],
-                                "missing": "",
-                                "completion_basis": "",
-                            }],
-                            "audit_events": [],
-                        },
-                    )
-                ],
-            )
-        if self.decisions == 2:
-            return Decision(
-                action="tool",
-                tool_calls=[
-                    ToolCall(
-                        call_id="call_1",
-                        name="search",
-                        arguments={"objective": "find the deadline", "query": request.question},
-                    )
-                ],
-            )
-        if self.decisions == 3:
-            return Decision(
-                action="tool",
-                tool_calls=[
-                    ToolCall(
-                        call_id="call_2",
-                        name="read_text",
-                        arguments={"objective": "confirm the deadline", "handles": ["h_001"]},
-                    )
-                ],
-            )
-        if self.decisions == 4:
-            observation = context["research_state"]["observations"][0]
-            return Decision(
-                action="tool",
-                tool_calls=[
-                    ToolCall(
-                        call_id="ledger_2",
-                        name="manage_research_ledger",
-                        arguments={
-                            "objective": "close the answer",
-                            "action": "revise",
-                            "items": [{
-                                "item_id": "research_1",
-                                "kind": "research_item",
-                                "requirement": "find the deadline",
-                                "source_text": None,
-                                "normalized_requirement": None,
-                                "research_question": "What is the deadline?",
-                                "evidence_requirement": "current text observation",
-                                "lifecycle": "terminal",
-                                "disposition": "supported",
-                                "evidence_ids": [observation["observation_id"]],
-                                "missing": "",
-                                "completion_basis": "The current text observation answers the research question.",
-                            }],
-                            "audit_events": [{
-                                "event_id": "ledger_event_002",
-                                "version": 2,
-                                "operation": "revise",
-                                "affected_item_ids": ["research_1"],
-                                "replacement_item_ids": [],
-                                "note": "close after reading evidence",
-                            }],
-                        },
-                    )
-                ],
-            )
-        observation = context["research_state"]["observations"][0]
-        return Decision(
-            action="answer",
-            final_answer=FinalAnswer(
-                status="answered",
-                research_status="complete",
-                answer_blocks=[
-                    AnswerBlock(
-                        text="The deadline is 30 June.",
-                        evidence_ids=[observation["observation_id"]],
-                        claim_type="direct",
-                    )
-                ],
-                research_item_dispositions=[{
-                    "item_id": "research_1",
-                    "disposition": "supported",
-                    "completion_basis": "The current text observation answers the research question.",
-                    "evidence_ids": [observation["observation_id"]],
-                    "missing": "",
-                }],
-            ),
+    def configure_turn(self, request, context, *, tools=()):
+        self.tools = tools
+
+    @staticmethod
+    def _step(call):
+        return ModelStep(
+            status="completed",
+            function_calls=(ModelFunctionCall.model_validate(call),),
         )
 
-    def repair_structured_output(self, operation, raw_output):
-        raise AssertionError("scripted output should not need repair")
+    def next_step(self, step_input):
+        self.requests.append(step_input)
+        self.step += 1
+        if self.step == 1:
+            return self._step({
+                "call_id": "ledger_1",
+                "name": "manage_research_ledger",
+                "arguments": {
+                    "objective": "track the answer",
+                    "action": "create",
+                    "new_items": [{"kind": "evidence_task", "text": "find the reporting deadline"}],
+                    "updates": [],
+                },
+            })
+        if self.step == 2:
+            return self._step({
+                "call_id": "search_1",
+                "name": "search",
+                "arguments": {"objective": "find the deadline", "query": "deadline", "evidence_task_ids": ["et_001"]},
+            })
+        if self.step == 3:
+            return self._step({
+                "call_id": "read_1",
+                "name": "read_text",
+                "arguments": {"objective": "confirm the deadline", "handles": ["h_001"], "evidence_task_ids": ["et_001"]},
+            })
+        observation_id = next(
+            output.result["observations"][0]["observation_id"]
+            for request in reversed(self.requests)
+            for output in request.tool_outputs
+            if output.result.get("observations")
+        )
+        if self.step == 4:
+            return self._step({
+                "call_id": "ledger_2",
+                "name": "manage_research_ledger",
+                "arguments": {
+                    "objective": "close the answer",
+                    "action": "update",
+                    "new_items": [],
+                    "updates": [{
+                        "item_id": "et_001",
+                        "status": "supported",
+                        "resolution": "The deadline is stated in the current text.",
+                        "reason": "",
+                        "evidence_ids": [observation_id],
+                        "history_citation_refs": [],
+                    }],
+                },
+            })
+        return self._step({
+            "call_id": "answer_1",
+            "name": "submit_answer",
+            "arguments": {
+                "answer_blocks": [{"text": "The reporting deadline is 30 June.", "source": "current_evidence", "evidence_ids": [observation_id], "history_message_ids": [], "history_citation_refs": []}],
+                "limitations": [],
+            },
+        })
 
     def close(self):
         self.closed = True

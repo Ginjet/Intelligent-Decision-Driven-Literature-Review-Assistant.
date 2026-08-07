@@ -155,17 +155,6 @@ class ModelTurnSession(Protocol):
 
     def next_step(self, step_input: ModelStepInput) -> ModelStep: ...
 
-    def decide(
-        self,
-        request: TurnRequest,
-        context: Mapping[str, Any],
-        *,
-        tools: Sequence[Mapping[str, Any]] = (),
-        must_finalize: bool = False,
-    ) -> Any: ...
-
-    def repair_structured_output(self, operation: str, raw_output: object) -> Any: ...
-
 
 class TurnRunner(Protocol):
     def run(
