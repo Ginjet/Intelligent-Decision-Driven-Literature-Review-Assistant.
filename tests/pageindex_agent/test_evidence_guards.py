@@ -77,12 +77,12 @@ def test_budget_uses_effect_delta_instead_of_progress_status_string():
 
 
 def test_answer_blocks_separate_history_recall_from_current_evidence():
-    evidence = AnswerBlock(text="current", evidence_ids=["obs_001"], claim_type="direct")
-    history = AnswerBlock(text="previous", history_message_ids=["msg_001"], claim_type="history_recall")
+    evidence = AnswerBlock(text="current", source="current_evidence", evidence_ids=["obs_001"])
+    history = AnswerBlock(text="previous", source="history_recall", history_message_ids=["msg_001"])
     assert evidence.history_message_ids == []
     assert history.evidence_ids == []
     with pytest.raises(ValueError):
-        AnswerBlock(text="bad", evidence_ids=["obs_001"], history_message_ids=["msg_001"], claim_type="direct")
+        AnswerBlock(text="bad", source="current_evidence", evidence_ids=["obs_001"], history_message_ids=["msg_001"])
 
 
 def test_visual_tools_are_hidden_and_rejected_without_vision():
@@ -106,7 +106,8 @@ def test_vision_tools_are_available_only_after_capability_gate():
     )
     context = ResearchContext.create(request)
     tools = ResearchTools(FakeResearch(), context, vision=True)
+    tools.execute("manage_research_ledger", {"objective": "track", "action": "create", "new_items": [{"kind": "evidence_task", "text": "inspect page"}], "updates": []})
     assert {"view_page", "view_asset"}.issubset({item["name"] for item in tools.schemas()})
-    result = tools.execute("view_page", {"objective": "view page two", "physical_page": 2, "doc_id": "doc_1"})
+    result = tools.execute("view_page", {"objective": "view page two", "physical_page": 2, "doc_id": "doc_1", "evidence_task_ids": ["et_001"]})
     assert result["status"] == "progress"
     assert result["observations"][0]["source_kind"] == "rendered_page"
