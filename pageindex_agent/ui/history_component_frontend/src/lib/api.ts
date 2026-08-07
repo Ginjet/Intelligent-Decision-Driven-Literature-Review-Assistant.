@@ -39,6 +39,15 @@ export type Citation = {
   endLine?: number | null;
   assetId?: string | null;
   availability: "current" | "stale" | "deleted" | "unknown";
+  provenance: "current_turn" | "history_turn";
+  sourceTurnId?: string | null;
+  sourceCitationId?: string | null;
+};
+
+export type AnswerBlock = {
+  text: string;
+  source: "current_evidence" | "history_evidence" | "history_recall" | "model_judgment";
+  citationIds: string[];
 };
 
 export type Message = {
@@ -47,6 +56,7 @@ export type Message = {
   role: "user" | "assistant";
   content: string;
   citations: Citation[];
+  answerBlocks: AnswerBlock[];
   createdAt: string;
 };
 
@@ -74,6 +84,21 @@ export type Failure = {
   failureCode: string;
   retryable: boolean;
   publicMessage: string;
+  terminalAttempts: TerminalSubmissionFailure[];
+};
+
+export type TerminalSubmissionIssue = {
+  code: string;
+  stage: string;
+  path: Array<string | number>;
+  message: string;
+  itemIds: string[];
+  evidenceIds: string[];
+};
+
+export type TerminalSubmissionFailure = {
+  attempt: number;
+  issues: TerminalSubmissionIssue[];
 };
 
 export type ExecutionPublicStatus = "running" | "paused" | "recoverable_error" | "unrecoverable_error" | "completed";

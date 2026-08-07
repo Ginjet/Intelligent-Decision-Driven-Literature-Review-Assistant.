@@ -13,6 +13,7 @@ from threading import RLock
 from .checkpoint_store import serialize_checkpoint
 
 from ..domain import (
+    AnswerBlockRecord,
     Attempt,
     Checkpoint,
     CitationSnapshot,
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS turns (
     failure_code TEXT,
     retryable INTEGER,
     public_message TEXT,
+    terminal_attempts_json TEXT NOT NULL DEFAULT '[]',
     public_visibility INTEGER NOT NULL DEFAULT 1,
     replacement_turn_id TEXT,
     started_at TEXT NOT NULL,
@@ -66,6 +68,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     citations_json TEXT NOT NULL DEFAULT '[]',
+    answer_blocks_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     UNIQUE (turn_id, role)
 );
@@ -167,6 +170,18 @@ class SQLiteConversationRepository:
         if "resolved_context_json" not in columns:
             self._connection.execute(
                 "ALTER TABLE turns ADD COLUMN resolved_context_json TEXT"
+            )
+        if "terminal_attempts_json" not in columns:
+            self._connection.execute(
+                "ALTER TABLE turns ADD COLUMN terminal_attempts_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        message_columns = {
+            row[1]
+            for row in self._connection.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "answer_blocks_json" not in message_columns:
+            self._connection.execute(
+                "ALTER TABLE messages ADD COLUMN answer_blocks_json TEXT NOT NULL DEFAULT '[]'"
             )
         attempt_columns = {
             row[1]
@@ -327,7 +342,7 @@ class SQLiteConversationRepository:
                 (turn_id, conversation_id, turn_number, retry_of_turn_id, json.dumps(scope), "{}", "[]", now),
             )
             self._connection.execute(
-                "INSERT INTO messages VALUES (?, ?, 'user', ?, '[]', ?)",
+                "INSERT INTO messages(message_id, turn_id, role, content, citations_json, answer_blocks_json, created_at) VALUES (?, ?, 'user', ?, '[]', '[]', ?)",
                 (f"msg_{uuid.uuid4().hex[:12]}", turn_id, question, now),
             )
             self._connection.execute(
@@ -340,10 +355,12 @@ class SQLiteConversationRepository:
             return None
         failure = None
         if row["failure_code"]:
+            raw_attempts = json.loads(row["terminal_attempts_json"] or "[]")
             failure = PublicFailure(
                 failure_code=row["failure_code"],
                 retryable=bool(row["retryable"]),
                 public_message=row["public_message"] or "The turn could not be completed.",
+                terminal_attempts=raw_attempts,
             )
         return TurnRecord(
             turn_id=row["turn_id"],
@@ -458,8 +475,15 @@ class SQLiteConversationRepository:
                 ),
             )
             self._connection.execute(
-                "INSERT INTO messages VALUES (?, ?, 'assistant', ?, ?, ?)",
-                (f"msg_{uuid.uuid4().hex[:12]}", turn_id, result.assistant_content, json.dumps([citation.model_dump(mode="json") for citation in result.citations]), now),
+                "INSERT INTO messages(message_id, turn_id, role, content, citations_json, answer_blocks_json, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                (
+                    f"msg_{uuid.uuid4().hex[:12]}",
+                    turn_id,
+                    result.assistant_content,
+                    json.dumps([citation.model_dump(mode="json") for citation in result.citations]),
+                    json.dumps([block.model_dump(mode="json") for block in result.answer_blocks]),
+                    now,
+                ),
             )
             self._connection.execute("UPDATE conversations SET updated_at=? WHERE conversation_id=?", (now, row["conversation_id"]))
         return self.get_turn(turn_id)  # type: ignore[return-value]
@@ -474,11 +498,12 @@ class SQLiteConversationRepository:
         now = utc_now()
         with self._connection:
             result = self._connection.execute(
-                "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, progress_events_json=?, finished_at=? WHERE turn_id=?",
+                "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, terminal_attempts_json=?, progress_events_json=?, finished_at=? WHERE turn_id=?",
                 (
                     failure.failure_code,
                     int(failure.retryable),
                     failure.public_message,
+                    json.dumps([item.model_dump(mode="json") for item in failure.terminal_attempts], ensure_ascii=False),
                     json.dumps([event.model_dump(mode="json") for event in progress_events]),
                     now,
                     turn_id,
@@ -673,7 +698,7 @@ class SQLiteConversationRepository:
                 (turn_id, conversation_id, turn_number, retry_of_turn_id, json.dumps(scope), "{}", now),
             )
             self._connection.execute(
-                "INSERT INTO messages VALUES (?, ?, 'user', ?, '[]', ?)",
+                "INSERT INTO messages(message_id, turn_id, role, content, citations_json, answer_blocks_json, created_at) VALUES (?, ?, 'user', ?, '[]', '[]', ?)",
                 (f"msg_{uuid.uuid4().hex[:12]}", turn_id, question, now),
             )
             self._connection.execute(
@@ -956,8 +981,15 @@ class SQLiteConversationRepository:
                     (result.outcome, result.research_status, result.stop_reason, json.dumps(result.observed_revisions), now, row["turn_id"]),
                 )
                 self._connection.execute(
-                    "INSERT OR REPLACE INTO messages(message_id, turn_id, role, content, citations_json, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)",
-                    (f"msg_{uuid.uuid4().hex[:12]}", row["turn_id"], result.assistant_content, json.dumps([item.model_dump(mode="json") for item in result.citations]), now),
+                    "INSERT OR REPLACE INTO messages(message_id, turn_id, role, content, citations_json, answer_blocks_json, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                    (
+                        f"msg_{uuid.uuid4().hex[:12]}",
+                        row["turn_id"],
+                        result.assistant_content,
+                        json.dumps([item.model_dump(mode="json") for item in result.citations]),
+                        json.dumps([block.model_dump(mode="json") for block in result.answer_blocks]),
+                        now,
+                    ),
                 )
                 self._insert_public_event_tx(
                     row["turn_id"],
@@ -968,6 +1000,7 @@ class SQLiteConversationRepository:
                         "researchStatus": result.research_status,
                         "content": result.assistant_content,
                         "citations": [item.model_dump(mode="json") for item in result.citations],
+                        "answerBlocks": [item.model_dump(mode="json") for item in result.answer_blocks],
                         "limitations": result.limitations,
                     },
                     created_at=now,
@@ -981,8 +1014,15 @@ class SQLiteConversationRepository:
                 )
             elif failure is not None:
                 self._connection.execute(
-                    "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, finished_at=? WHERE turn_id=?",
-                    (failure.failure_code, int(failure.retryable), failure.public_message, now, row["turn_id"]),
+                    "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, terminal_attempts_json=?, finished_at=? WHERE turn_id=?",
+                    (
+                        failure.failure_code,
+                        int(failure.retryable),
+                        failure.public_message,
+                        json.dumps([item.model_dump(mode="json") for item in failure.terminal_attempts], ensure_ascii=False),
+                        now,
+                        row["turn_id"],
+                    ),
                 )
                 self._insert_public_event_tx(
                     row["turn_id"],
@@ -992,6 +1032,7 @@ class SQLiteConversationRepository:
                         "code": failure.failure_code,
                         "message": failure.public_message,
                         "retryable": failure.retryable,
+                        "terminalAttempts": [item.model_dump(mode="json") for item in failure.terminal_attempts],
                     },
                     created_at=now,
                 )
@@ -1083,6 +1124,7 @@ class SQLiteConversationRepository:
             role=row["role"],
             content=row["content"],
             citations=[CitationSnapshot.model_validate(item) for item in json.loads(row["citations_json"] or "[]")],
+            answer_blocks=[AnswerBlockRecord.model_validate(item) for item in json.loads(row["answer_blocks_json"] or "[]")],
             created_at=row["created_at"],
         )
 

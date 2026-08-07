@@ -36,6 +36,9 @@ class CitationSnapshot(StrictModel):
     end_line: int | None = Field(default=None, ge=1)
     asset_id: str | None = None
     availability: Literal["current", "stale", "deleted", "unknown"] = "unknown"
+    provenance: Literal["current_turn", "history_turn"] = "current_turn"
+    source_turn_id: str | None = None
+    source_citation_id: str | None = None
 
     @model_validator(mode="after")
     def validate_locator(self) -> CitationSnapshot:
@@ -49,6 +52,14 @@ class CitationSnapshot(StrictModel):
             raise ValueError("asset citations require an asset id")
         if self.start_line is not None and self.end_line is not None and self.end_line < self.start_line:
             raise ValueError("end_line must be greater than or equal to start_line")
+        if self.provenance == "history_turn" and (
+            not self.source_turn_id or not self.source_citation_id
+        ):
+            raise ValueError("history citations require their source turn and citation")
+        if self.provenance == "current_turn" and (
+            self.source_turn_id is not None or self.source_citation_id is not None
+        ):
+            raise ValueError("current-turn citations cannot have a history source")
         return self
 
 
@@ -91,7 +102,24 @@ class Message(StrictModel):
     role: Literal["user", "assistant"]
     content: str
     citations: list[CitationSnapshot] = Field(default_factory=list)
+    answer_blocks: list["AnswerBlockRecord"] = Field(default_factory=list)
     created_at: str
+
+
+class AnswerBlockRecord(StrictModel):
+    """Persisted provenance for one visible assistant-answer block."""
+
+    text: str = Field(min_length=1, max_length=12000)
+    source: Literal["current_evidence", "history_evidence", "history_recall", "model_judgment"]
+    citation_ids: list[str] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "AnswerBlockRecord":
+        if self.source in {"current_evidence", "history_evidence"} and not self.citation_ids:
+            raise ValueError("evidence answer blocks require citations")
+        if self.source in {"history_recall", "model_judgment"} and self.citation_ids:
+            raise ValueError("non-evidence answer blocks cannot have citations")
+        return self
 
 
 class DocumentSummary(StrictModel):
@@ -189,6 +217,7 @@ class TurnResult(StrictModel):
     research_status: Literal["complete", "partial", "insufficient"] | None = None
     assistant_content: str = Field(min_length=1)
     citations: list[CitationSnapshot] = Field(default_factory=list)
+    answer_blocks: list[AnswerBlockRecord] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     stop_reason: str = "completed"
     observed_revisions: dict[str, str] = Field(default_factory=dict)
@@ -204,6 +233,26 @@ class TurnResult(StrictModel):
         return self
 
 
+class TerminalValidationIssue(StrictModel):
+    code: str = Field(min_length=1, max_length=120)
+    stage: Literal[
+        "ledger_closure",
+        "terminal_schema",
+        "answer_source",
+        "reference_validation",
+        "citation_generation",
+    ]
+    path: list[str | int] = Field(default_factory=list, max_length=16)
+    message: str = Field(min_length=1, max_length=500)
+    item_ids: list[str] = Field(default_factory=list, max_length=64)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=64)
+
+
+class TerminalSubmissionFailure(StrictModel):
+    attempt: int = Field(ge=1, le=3)
+    issues: list[TerminalValidationIssue] = Field(min_length=1, max_length=33)
+
+
 class PublicFailure(StrictModel):
     failure_code: Literal[
         "pageindex_unavailable",
@@ -211,6 +260,7 @@ class PublicFailure(StrictModel):
         "stale_revision",
         "invalid_model_output",
         "invalid_terminal_submission",
+        "terminal_submission_exhausted",
         "model_unavailable",
         "context_capacity_exhausted",
         "context_limit",
@@ -229,6 +279,7 @@ class PublicFailure(StrictModel):
     ]
     retryable: bool
     public_message: str = Field(min_length=1)
+    terminal_attempts: list[TerminalSubmissionFailure] = Field(default_factory=list, max_length=3)
 
 
 class TurnSummary(StrictModel):
@@ -284,10 +335,12 @@ class TraceEvent(StrictModel):
     created_at: str
 
 
+Message.model_rebuild()
 TurnRecord.model_rebuild()
 
 
 __all__ = [
+    "AnswerBlockRecord",
     "Attempt",
     "Checkpoint",
     "CitationSnapshot",

@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from conftest import REVISION, FakeManagement, FakeResearch, make_repository, make_runtime
 from pageindex_agent.application import AgentApplicationService
 from pageindex_agent.config import AgentConfig, ModelProfile
-from pageindex_agent.domain import CitationSnapshot, DocumentSummary, TurnResult
+from pageindex_agent.domain import AnswerBlockRecord, CitationSnapshot, DocumentSummary, TurnResult
 from pageindex_agent.gateway.app import create_app
 from pageindex_agent.ports import ProgressEvent
 
@@ -68,6 +68,43 @@ class RetryRunner:
         if progress:
             progress(ProgressEvent(kind="phase", message="retry phase"))
         return TurnResult(outcome="answered", assistant_content="Retry answer")
+
+
+class InvalidTerminalRunner:
+    def run(self, _request, progress=None):
+        error = RuntimeError("The model returned an invalid terminal research submission.")
+        error.code = "invalid_terminal_submission"
+        error.retryable = False
+        raise error
+
+
+class ProvenanceRunner:
+    def run(self, _request, progress=None):
+        return TurnResult(
+            outcome="answered",
+            assistant_content="The deadline is 30 June. [cite_001]",
+            citations=[
+                CitationSnapshot(
+                    citation_id="cite_001",
+                    doc_id="doc_1",
+                    document_revision=REVISION,
+                    document_name="notes.md",
+                    source_kind="markdown_lines",
+                    start_line=2,
+                    end_line=4,
+                    provenance="history_turn",
+                    source_turn_id="turn_prior",
+                    source_citation_id="cite_001",
+                )
+            ],
+            answer_blocks=[
+                AnswerBlockRecord(
+                    text="The deadline is 30 June.",
+                    source="history_evidence",
+                    citation_ids=["cite_001"],
+                )
+            ],
+        )
 
 
 def _client(tmp_path, runner=None, management=None):
@@ -503,6 +540,76 @@ def test_gateway_error_recovery_creates_successor_attempt_in_same_turn(tmp_path)
         assert recovered["attemptId"] != first["attemptId"]
         completed = _wait_for_status(client, recovered["turnId"], "completed")
         assert completed["data"]["execution"]["attemptNumber"] == 2
+    repository.close()
+
+
+def test_gateway_invalid_terminal_failure_is_not_checkpoint_recoverable(tmp_path):
+    client, repository = _client(tmp_path, InvalidTerminalRunner())
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Terminal failure"}).json()["conversationId"]
+        client.put(f"/api/v1/conversations/{conversation_id}/scope", json={"docIds": ["doc_1"]})
+        started = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Submit an invalid terminal answer", "commandId": "submit_invalid_terminal_001"},
+        ).json()
+
+        failed = _wait_for_status(client, started["turnId"], "failed")
+        assert failed["data"]["failure"] == {
+            "failureCode": "invalid_terminal_submission",
+            "retryable": False,
+            "publicMessage": "The model returned an invalid terminal research submission.",
+            "terminalAttempts": [],
+        }
+        execution = failed["data"]["execution"]
+        assert execution["publicStatus"] == "unrecoverable_error"
+        assert execution["primaryAction"] is None
+
+        resumed = client.post(
+            f"/api/v1/turns/{started['turnId']}/attempts/{started['attemptId']}/resume",
+            json={"commandId": "resume_invalid_terminal_001"},
+        )
+        assert resumed.status_code == 409
+        assert resumed.json()["error"]["code"] == "state_conflict"
+    repository.close()
+
+
+def test_gateway_persists_and_exposes_history_evidence_provenance(tmp_path):
+    client, repository = _client(tmp_path, ProvenanceRunner())
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Citation provenance"}).json()["conversationId"]
+        client.put(f"/api/v1/conversations/{conversation_id}/scope", json={"docIds": ["doc_1"]})
+        started = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Repeat the documented deadline", "commandId": "submit_history_provenance_001"},
+        ).json()
+        turn = _wait_for_status(client, started["turnId"], "completed")
+
+        assistant = next(item for item in turn["data"]["messages"] if item["role"] == "assistant")
+        assert assistant["answerBlocks"] == [
+            {
+                "text": "The deadline is 30 June.",
+                "source": "history_evidence",
+                "citationIds": ["cite_001"],
+            }
+        ]
+        assert assistant["citations"] == [
+            {
+                "citationId": "cite_001",
+                "docId": "doc_1",
+                "documentRevision": REVISION,
+                "documentName": "notes.md",
+                "sourceKind": "markdown_lines",
+                "nodeId": None,
+                "physicalPage": None,
+                "startLine": 2,
+                "endLine": 4,
+                "assetId": None,
+                "availability": "current",
+                "provenance": "history_turn",
+                "sourceTurnId": "turn_prior",
+                "sourceCitationId": "cite_001",
+            }
+        ]
     repository.close()
 
 

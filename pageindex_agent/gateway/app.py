@@ -99,8 +99,11 @@ def _execution_view(application: AgentApplicationService, turn: Any, attempt: At
         public_status, action = "running", "pause"
     elif attempt is not None and attempt.status == "paused":
         public_status, action = ("paused", "continue") if available else ("unrecoverable_error", None)
-    elif attempt is not None and attempt.status in {"error", "interrupted"}:
+    elif attempt is not None and attempt.status == "interrupted":
         public_status, action = ("recoverable_error", "resume_from_checkpoint") if available else ("unrecoverable_error", None)
+    elif attempt is not None and attempt.status == "error":
+        retryable = bool(getattr(getattr(turn, "failure", None), "retryable", False))
+        public_status, action = ("recoverable_error", "resume_from_checkpoint") if available and retryable else ("unrecoverable_error", None)
     else:
         public_status, action = "unrecoverable_error", None
     return {
@@ -777,6 +780,12 @@ def create_app(
                 if action == "resume":
                     if attempt.status not in {"paused", "error", "interrupted"}:
                         raise GatewayError("state_conflict", "Only a paused or failed attempt can resume.", status_code=409)
+                    if attempt.status == "error" and not bool(getattr(turn.failure, "retryable", False)):
+                        raise GatewayError(
+                            "state_conflict",
+                            "This failed attempt cannot resume from its checkpoint. Rewrite or submit a new turn instead.",
+                            status_code=409,
+                        )
                     reason = "manual_continue" if attempt.status == "paused" else "error_recovery"
                     next_number = attempt.attempt_number + 1
                     provisional = f"attempt_{turn_id}_{next_number:03d}"

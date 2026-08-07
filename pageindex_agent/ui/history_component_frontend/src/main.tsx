@@ -538,20 +538,43 @@ function TurnChapter({ turn, liveEvents, liveTurnId, onCitation, onError }: { tu
       ? pendingAction === "resume" ? "正在继续" : "继续"
       : pendingAction === "resume" ? "正在恢复" : "从断点处恢复";
   const actionIcon = pendingAction ? <LoaderCircle className="spin" size={14} /> : action === "pause" ? <Square size={14} /> : <Play size={14} />;
-  const failure = turn.failure ?? (execution.errorCode ? { failureCode: execution.errorCode, publicMessage: execution.errorMessage ?? "研究未能继续。", retryable: false } : null);
+  const failure = turn.failure ?? (execution.errorCode ? { failureCode: execution.errorCode, publicMessage: execution.errorMessage ?? "研究未能继续。", retryable: false, terminalAttempts: [] } : null);
   return <article className={`turn-chapter turn-${execution.publicStatus}`} id={turn.turnId}>
     <div className="chapter-meta"><span className="chapter-number">{String(turn.turnNumber).padStart(2, "0")}</span><span className="mono">{turn.startedAt.slice(0, 10)}</span><span className={`status-chip status-chip-${execution.publicStatus}`}>{EXECUTION_STATUS_LABEL[execution.publicStatus]}</span>{execution.attemptNumber && <span className="mono">ATTEMPT {String(execution.attemptNumber).padStart(3, "0")}</span>}<span className="chapter-rule" /></div>
     <h3>{userMessage?.content ?? "问题内容不可用"}</h3>
     {!isLiveChapter && turn.progressEvents.length > 0 && <details className="progress-details" open><summary><span><ChevronDown size={14} />研究过程</span><span className="mono">{turn.progressEvents.length} STEPS</span></summary><div className="activity-timeline">{turn.progressEvents.map((event, index) => <ProgressActivity event={event} key={`${turn.turnId}-${index}`} sequence={index + 1} compact />)}</div></details>}
-    {answer ? <div className="answer-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer.content}</ReactMarkdown>{answer.citations.length > 0 && <div className="citation-row">{answer.citations.map((citation) => <CitationButton citation={citation} key={citation.citationId} onClick={() => onCitation(citation)} />)}</div>}</div> : failure ? <div className="failure-block" role="alert"><ShieldAlert size={17} /><div><strong>{failure.failureCode}</strong><p>{failure.publicMessage}</p></div></div> : isLiveChapter ? <ProgressStrip events={liveEvents} /> : null}
+    {answer ? <AnswerBody answer={answer} onCitation={onCitation} /> : failure ? <div className="failure-block" role="alert"><ShieldAlert size={17} /><div><strong>{failure.failureCode}</strong><p>{failure.publicMessage}</p>{failure.terminalAttempts.length > 0 && <TerminalAttempts attempts={failure.terminalAttempts} />}</div></div> : isLiveChapter ? <ProgressStrip events={liveEvents} /> : null}
     <div className="chapter-actions">{action && <button className="text-button" disabled={Boolean(pendingAction)} onClick={() => void command(action === "pause" ? "pause" : "resume")} type="button">{actionIcon}{actionLabel}</button>}{execution.publicStatus !== "running" && <button className="text-button" disabled={Boolean(pendingAction)} onClick={() => setRewriting((value) => !value)} type="button"><Pencil size={14} />重写</button>}</div>
     {rewriting && <div className="rewrite-row"><textarea aria-label="重写问题" onChange={(event) => setRewriteText(event.target.value)} placeholder="改写这一轮的问题" value={rewriteText} /><button className="primary-button" disabled={!rewriteText.trim()} onClick={() => void rewrite()} type="button"><Send size={14} />提交重写</button></div>}
   </article>;
 }
 
+const ANSWER_SOURCE_LABEL = {
+  current_evidence: "本轮资料",
+  history_evidence: "历史资料",
+  history_recall: "历史对话回顾",
+  model_judgment: "一般判断，未由资料验证",
+} as const;
+
+function AnswerBody({ answer, onCitation }: { answer: Message; onCitation: (citation: Citation) => void }) {
+  if (answer.answerBlocks.length === 0) {
+    return <div className="answer-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer.content}</ReactMarkdown>{answer.citations.length > 0 && <div className="citation-row">{answer.citations.map((citation) => <CitationButton citation={citation} key={citation.citationId} onClick={() => onCitation(citation)} />)}</div>}</div>;
+  }
+  const citations = new Map(answer.citations.map((citation) => [citation.citationId, citation]));
+  return <div className="answer-body">{answer.answerBlocks.map((block, index) => {
+    const blockCitations = block.citationIds.map((citationId) => citations.get(citationId)).filter((citation): citation is Citation => Boolean(citation));
+    return <section className={`answer-block answer-source-${block.source}`} key={`${block.source}-${index}`}><span className="answer-provenance">{ANSWER_SOURCE_LABEL[block.source]}</span><ReactMarkdown remarkPlugins={[remarkGfm]}>{block.text}</ReactMarkdown>{blockCitations.length > 0 && <div className="citation-row">{blockCitations.map((citation) => <CitationButton citation={citation} key={citation.citationId} onClick={() => onCitation(citation)} />)}</div>}</section>;
+  })}</div>;
+}
+
+function TerminalAttempts({ attempts }: { attempts: Array<{ attempt: number; issues: Array<{ code: string; stage: string; path: Array<string | number>; message: string; itemIds: string[]; evidenceIds: string[] }> }> }) {
+  return <div className="terminal-attempts"><p className="terminal-attempts-title">终态提交记录</p>{attempts.map((attempt) => <details key={attempt.attempt} open><summary>Attempt {String(attempt.attempt).padStart(3, "0")} · {attempt.issues.length} issues</summary><ul>{attempt.issues.map((issue, index) => <li key={`${attempt.attempt}-${index}`}><strong>{issue.code}</strong><span>{issue.stage} · {issue.path.length ? issue.path.join(".") : "root"}</span><p>{issue.message}</p>{(issue.itemIds.length > 0 || issue.evidenceIds.length > 0) && <small>{[...issue.itemIds, ...issue.evidenceIds].join(", ")}</small>}</li>)}</ul></details>)}</div>;
+}
+
 function CitationButton({ citation, onClick }: { citation: Citation; onClick: () => void }) {
   const label = citation.sourceKind === "markdown_lines" ? `行 ${citation.startLine}-${citation.endLine}` : citation.physicalPage ? `页 ${citation.physicalPage}` : citation.sourceKind;
-  return <button className={`citation-button citation-${citation.availability}`} aria-label={`${citation.citationId} ${citation.documentName} ${label}`} onClick={onClick} title={`${citation.documentName} · ${label} · ${citation.availability}`} type="button"><span>[{citation.citationId.replace("cite_", "")}]</span>{label}</button>;
+  const provenance = citation.provenance === "history_turn" ? "历史资料" : "本轮资料";
+  return <button className={`citation-button citation-${citation.availability} citation-${citation.provenance}`} aria-label={`${provenance} ${citation.citationId} ${citation.documentName} ${label}`} onClick={onClick} title={`${provenance} · ${citation.documentName} · ${label} · ${citation.availability}`} type="button"><span>[{citation.citationId.replace("cite_", "")}]</span>{label}</button>;
 }
 
 const EVENT_LABEL: Record<string, string> = {

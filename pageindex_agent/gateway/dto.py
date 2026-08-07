@@ -105,6 +105,9 @@ def citation_payload(value: CitationSnapshot) -> dict[str, Any]:
         "endLine": value.end_line,
         "assetId": value.asset_id,
         "availability": value.availability,
+        "provenance": value.provenance,
+        "sourceTurnId": value.source_turn_id,
+        "sourceCitationId": value.source_citation_id,
     }
 
 
@@ -141,6 +144,14 @@ def message_payload(value: Message) -> dict[str, Any]:
         "role": value.role,
         "content": value.content,
         "citations": [citation_payload(item) for item in value.citations],
+        "answerBlocks": [
+            {
+                "text": item.text,
+                "source": item.source,
+                "citationIds": item.citation_ids,
+            }
+            for item in value.answer_blocks
+        ],
         "createdAt": value.created_at,
     }
 
@@ -183,6 +194,23 @@ def turn_payload(
                 "failureCode": value.failure.failure_code,
                 "retryable": value.failure.retryable,
                 "publicMessage": value.failure.public_message,
+                "terminalAttempts": [
+                    {
+                        "attempt": item.attempt,
+                        "issues": [
+                            {
+                                "code": issue.code,
+                                "stage": issue.stage,
+                                "path": issue.path,
+                                "message": issue.message,
+                                "itemIds": issue.item_ids,
+                                "evidenceIds": issue.evidence_ids,
+                            }
+                            for issue in item.issues
+                        ],
+                    }
+                    for item in value.failure.terminal_attempts
+                ],
             }
             if value.failure
             else None

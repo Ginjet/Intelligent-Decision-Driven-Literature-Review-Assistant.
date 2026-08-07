@@ -663,7 +663,9 @@ class AgentApplicationService:
             "invalid_model_output", "invalid_terminal_submission", "context_capacity_exhausted", "context_limit", "ledger_required",
             "ledger_item_coverage_mismatch", "completion_basis_required", "item_still_open",
             "invalid_item_disposition", "invalid_ledger_revision", "context_only_document_claim",
-            "invalid_evidence_reference", "scope_violation", "no_progress_limit", "tool_call_limit",
+            "invalid_evidence_reference", "evidence_task_required", "evidence_task_unknown", "evidence_task_not_open",
+            "evidence_task_link_missing", "scope_violation", "no_progress_limit", "tool_call_limit",
+            "terminal_submission_exhausted",
             "internal_error",
         }:
             code = "internal_error"
@@ -681,19 +683,30 @@ class AgentApplicationService:
             "invalid_item_disposition": "A Research Ledger disposition is invalid for the current boundary.",
             "invalid_ledger_revision": "The Research Ledger revision is invalid or removes a declared item.",
             "context_only_document_claim": "Context-only answers cannot claim document facts.",
-            "invalid_evidence_reference": "The answer cited invalid current-turn evidence.",
+            "invalid_evidence_reference": "The answer cited evidence that is unavailable for this turn or outside its frozen scope.",
             "scope_violation": "The research reference is outside the frozen scope.",
             "no_progress_limit": "The research turn reached its no-progress limit.",
             "tool_call_limit": "The research turn reached its tool-call limit.",
             "stale_revision": "A selected document changed during the turn. Retry to read one revision.",
             "invalid_model_output": "The model returned an unusable research result. The turn can be retried.",
             "invalid_terminal_submission": "The model returned an invalid terminal research submission.",
+            "terminal_submission_exhausted": "The model used all terminal submission attempts; the Attempt has ended.",
+            "evidence_task_required": "Research can only run for an open evidence task.",
+            "evidence_task_unknown": "The requested evidence task does not exist.",
+            "evidence_task_not_open": "The requested evidence task is not open.",
+            "evidence_task_link_missing": "The evidence is not linked to the requested evidence task.",
             "internal_error": "The turn could not be completed.",
         }
         safe_message = messages[code]
         if isinstance(message, str) and code == "stale_revision":
             safe_message = message
-        return PublicFailure(failure_code=code, retryable=bool(getattr(error, "retryable", True)), public_message=safe_message)
+        attempts = getattr(error, "attempts", ())
+        return PublicFailure(
+            failure_code=code,
+            retryable=bool(getattr(error, "retryable", True)),
+            public_message=safe_message,
+            terminal_attempts=list(attempts)[:3] if isinstance(attempts, (list, tuple)) else [],
+        )
 
 
 __all__ = ["AgentApplicationService", "PauseRequested"]

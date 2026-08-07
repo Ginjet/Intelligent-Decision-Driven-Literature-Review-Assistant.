@@ -8,6 +8,7 @@ and common secret-bearing fragments before a formatter writes them to disk.
 from __future__ import annotations
 
 from logging.handlers import RotatingFileHandler
+import json
 import logging
 import os
 from pathlib import Path
@@ -19,9 +20,9 @@ from typing import Any
 _LOCK = RLock()
 _CONFIGURED_ROOT: Path | None = None
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(authorization|api[_-]?key|token|secret|password)\\s*([=:])\\s*[^\\s,;]+"
+    r"(?i)(authorization|api[_-]?key|token|secret|password)\s*([=:])\s*[^\s,;]+"
 )
-_BEARER_TOKEN = re.compile(r"(?i)bearer\\s+[^\\s,;]+")
+_BEARER_TOKEN = re.compile(r"(?i)bearer\s+[^\s,;]+")
 
 
 def _secret_values() -> tuple[str, ...]:
@@ -91,4 +92,28 @@ def log_exception(component: str, message: str, error: BaseException, **context:
     )
 
 
-__all__ = ["configure_diagnostics", "log_exception", "redact_text"]
+def log_terminal_submission(
+    *,
+    attempt_id: str,
+    submission: object,
+    issues: object,
+    error: BaseException | None = None,
+) -> None:
+    """Persist bounded terminal input and validation facts for local diagnosis."""
+
+    if _CONFIGURED_ROOT is None:
+        configure_diagnostics()
+    logger = logging.getLogger("pageindex_agent.terminal")
+    safe_submission = redact_text(json.dumps(submission, ensure_ascii=False, default=str)[:40_000])
+    safe_issues = redact_text(json.dumps(issues, ensure_ascii=False, default=str)[:20_000])
+    if error is None:
+        logger.info("attempt=%s terminal_submission=%s issues=%s", redact_text(attempt_id), safe_submission, safe_issues)
+    else:
+        logger.error(
+            "attempt=%s terminal_submission=%s issues=%s",
+            redact_text(attempt_id), safe_submission, safe_issues,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
+__all__ = ["configure_diagnostics", "log_exception", "log_terminal_submission", "redact_text"]

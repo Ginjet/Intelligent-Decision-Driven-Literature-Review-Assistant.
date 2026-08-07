@@ -25,6 +25,21 @@ export type Failure = {
   failureCode: string;
   retryable: boolean;
   publicMessage: string;
+  terminalAttempts: TerminalSubmissionFailure[];
+};
+
+export type TerminalSubmissionIssue = {
+  code: string;
+  stage: string;
+  path: (string | number)[];
+  message: string;
+  itemIds: string[];
+  evidenceIds: string[];
+};
+
+export type TerminalSubmissionFailure = {
+  attempt: number;
+  issues: TerminalSubmissionIssue[];
 };
 
 export type Execution = {
