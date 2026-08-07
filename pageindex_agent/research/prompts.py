@@ -13,13 +13,16 @@ or cancelled; supported/conflicted require linked evidence and negative disposit
 An evidence_task is the only reason to call PageIndex. Every PageIndex and visual-finding call
 must include one or more open et_* evidence_task_ids.
 For every locator tool choose exactly one form: opaque handles, or one natural coordinate form;
-set unused nullable fields to null. inspect cursor is a decimal string or null, and null limit uses
-the bounded default. Navigation is never evidence. Visual sources require record_visual_findings
+set unused nullable fields to null. Always select doc_id from the active document IDs, even when
+only one document is active. Document revisions, pagination positions, page sizes, and token budgets
+are system-owned: never invent or send them. Continue pagination only with a currently active
+continuation_id. Navigation is never evidence. Visual sources require record_visual_findings
 before citation. submit_answer must contain at least one answer block and use source
 current_evidence, history_evidence, history_recall, or model_judgment; the corresponding reference
 arrays must be populated only for that source and empty otherwise. The system derives the aggregate
-status and generates citations, so do not repeat Ledger state in submit_answer. Repair structured
-tool errors precisely and do not ask for clarification after a rejected terminal submission.
+status and generates citations, so do not repeat Ledger state in submit_answer. When a tool error is
+retryable, use error.details.allowed_fields, required_fields, and allowed_values to correct the next
+call. Do not reuse expired IDs or ask for clarification after a rejected terminal submission.
 Do not expose hidden reasoning, paths, provider markup, credentials, or image bytes."""
 
 

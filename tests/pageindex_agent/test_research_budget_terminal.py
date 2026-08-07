@@ -43,7 +43,7 @@ class BudgetClosureSession:
         if self.step == 1:
             return _step({"call_id": "ledger_1", "name": "manage_research_ledger", "arguments": {"objective": "track", "action": "create", "new_items": [{"kind": "evidence_task", "text": "find answer"}], "updates": []}})
         if self.step == 2:
-            return _step({"call_id": "read_1", "name": "read_text", "arguments": {"objective": "read answer", "doc_id": "doc_1", "document_revision": REVISION, "start_line": 2, "end_line": 4, "evidence_task_ids": ["et_001"]}})
+            return _step({"call_id": "read_1", "name": "read_text", "arguments": {"objective": "read answer", "doc_id": "doc_1", "start_line": 2, "end_line": 4, "evidence_task_ids": ["et_001"]}})
         observation_id = next(output.result["observations"][0]["observation_id"] for request in reversed(self.inputs) for output in request.tool_outputs if output.result.get("observations"))
         if self.step == 3:
             return _step({"call_id": "ledger_2", "name": "manage_research_ledger", "arguments": {"objective": "close", "action": "update", "new_items": [], "updates": [{"item_id": "et_001", "status": "supported", "resolution": "The text answers the question.", "reason": "", "evidence_ids": [observation_id], "history_citation_refs": []}]}})
@@ -109,6 +109,13 @@ def test_terminal_schema_failure_is_bounded_and_structured():
     assert len(error.value.attempts) == 3
     assert all(attempt["issues"] for attempt in error.value.attempts)
     assert "secret" not in str(error.value.attempts)
+    first_rejection = session.inputs[1].tool_outputs[0].result["error"]
+    assert first_rejection["retryable"] is True
+    assert first_rejection["details"]["max_attempts"] == 3
+    assert first_rejection["details"]["allowed_fields"] == [
+        "answer_blocks",
+        "limitations",
+    ]
 
 
 def test_provider_transport_uses_five_retries_and_fixed_backoff(monkeypatch):

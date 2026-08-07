@@ -427,11 +427,32 @@ class ResearchTurnRunner:
                 controls = [call for call in calls if call.name in {"manage_research_ledger", "record_visual_findings"}]
                 unknown = [call for call in calls if call.name not in {"submit_answer", "request_clarification", "manage_research_ledger", "record_visual_findings", "search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset"}]
                 if unknown:
-                    pending_outputs.extend(self._error_outputs(unknown, "unknown_tool", "The function is not in the active tool catalog."))
+                    pending_outputs.extend(
+                        self._correction_output(
+                            tools,
+                            call,
+                            ResearchContractError(
+                                "unknown_tool",
+                                "The function is not in the active tool catalog.",
+                            ),
+                        )
+                        for call in unknown
+                    )
                     continue
                 if terminal:
                     if len(terminal) != 1 or len(calls) != 1:
-                        pending_outputs.extend(self._error_outputs(calls, "terminal_call_must_be_exclusive", "A terminal call must be the only call in a response."))
+                        pending_outputs.extend(
+                            self._error_outputs(
+                                calls,
+                                "terminal_call_must_be_exclusive",
+                                "A terminal call must be the only call in a response.",
+                                retryable=True,
+                                details={
+                                    "retry_instruction": "Send exactly one terminal call in the next response.",
+                                    "allowed_terminal_tools": ["submit_answer", "request_clarification"],
+                                },
+                            )
+                        )
                         continue
                     call = terminal[0]
                     if call.name == "request_clarification":
@@ -449,7 +470,19 @@ class ResearchTurnRunner:
                         try:
                             clarification = RequestClarificationArguments.model_validate(call.arguments)
                         except Exception as exc:
-                            pending_outputs.append(self._error_output(call, "invalid_terminal_submission", str(exc)))
+                            pending_outputs.append(
+                                self._error_output(
+                                    call,
+                                    "invalid_terminal_submission",
+                                    str(exc),
+                                    retryable=True,
+                                    details={
+                                        "retry_instruction": "Call request_clarification again with exactly one non-empty question field.",
+                                        "allowed_fields": ["question"],
+                                        "required_fields": ["question"],
+                                    },
+                                )
+                            )
                             continue
                         self._assert_attempt_active(hooks, "clarification")
                         self._commit_checkpoint(hooks, "clarification", context)
@@ -520,7 +553,18 @@ class ResearchTurnRunner:
                         )
                         continue
                 if controls and (len(controls) != 1 or len(calls) != 1):
-                    pending_outputs.extend(self._error_outputs(calls, "control_call_must_be_exclusive", "A control call must be the only call in a response."))
+                    pending_outputs.extend(
+                        self._error_outputs(
+                            calls,
+                            "control_call_must_be_exclusive",
+                            "A control call must be the only call in a response.",
+                            retryable=True,
+                            details={
+                                "retry_instruction": "Send exactly one control call in the next response.",
+                                "allowed_control_tools": ["manage_research_ledger", "record_visual_findings"],
+                            },
+                        )
+                    )
                     continue
                 if controls:
                     call = controls[0]
@@ -532,7 +576,14 @@ class ResearchTurnRunner:
                 available_continuations = {item.continuation_id for item in context.continuations.active()} if context.continuations else set()
                 for index, call in enumerate(calls):
                     if index >= 3:
-                        result = self._error_result(call, "tool_call_limit", "Only three independent research calls may execute in one response.")
+                        result = tools.correction_result(
+                            call.name,
+                            call.arguments,
+                            ResearchContractError(
+                                "tool_call_limit",
+                                "Only three independent research calls may execute in one response.",
+                            ),
+                        )
                     elif context.control.must_finalize:
                         result = self._error_result(
                             call,
@@ -540,7 +591,14 @@ class ResearchTurnRunner:
                             "The turn reached a finalization boundary before this call could execute.",
                         )
                     elif self._depends_on_sibling(call, available_handles, available_continuations, context):
-                        result = self._error_result(call, "dependency_requires_next_decision", "This call depends on an ID created by a sibling call.")
+                        result = tools.correction_result(
+                            call.name,
+                            call.arguments,
+                            ResearchContractError(
+                                "dependency_requires_next_decision",
+                                "This call depends on an ID created by a sibling call; retry it in the next decision using the current legal IDs.",
+                            ),
+                        )
                     else:
                         result = self._execute_function_call(tools, context, call, progress, hooks=hooks)
                         available_handles = {item.handle_id for item in context.handles.items.values() if item.active}
@@ -591,11 +649,43 @@ class ResearchTurnRunner:
         }}
 
     @staticmethod
-    def _error_output(call: Any, code: str, message: str, *, details: Mapping[str, Any] | None = None) -> ModelToolOutput:
-        error: dict[str, Any] = {"code": code, "message": message, "retryable": False}
+    def _error_output(
+        call: Any,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        details: Mapping[str, Any] | None = None,
+    ) -> ModelToolOutput:
+        error: dict[str, Any] = {
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+        }
         if details:
             error["details"] = dict(details)
         result = ToolResult(call_id=call.call_id, tool_name=call.name, objective=str(call.arguments.get("objective", "research")), status="blocked", error=error).model_dump(mode="json")
+        return ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
+
+    @staticmethod
+    def _correction_output(
+        tools: ResearchTools,
+        call: Any,
+        error: ResearchContractError,
+    ) -> ModelToolOutput:
+        result = tools.correction_result(call.name, call.arguments, error)
+        if error.code == "unknown_tool":
+            details = result.get("error", {}).get("details")
+            if isinstance(details, dict):
+                allowed_values = details.get("allowed_values")
+                if isinstance(allowed_values, dict):
+                    allowed_values["tool_name"] = [
+                        *allowed_values.get("tool_name", []),
+                        "submit_answer",
+                        "request_clarification",
+                    ]
+        result["call_id"] = call.call_id
+        result["tool_name"] = call.name
         return ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
 
     def _terminal_error_output(
@@ -631,11 +721,43 @@ class ResearchTurnRunner:
             "attempt": attempt,
             "max_attempts": 3,
             "issues": list(context.control.terminal_attempts[-1].get("issues", [])),
+            "retry_instruction": (
+                "Repair every issue and submit again using only the legal fields and IDs below."
+            ),
+            "allowed_fields": ["answer_blocks", "limitations"],
+            "required_fields": ["answer_blocks", "limitations"],
+            "allowed_values": {
+                "source": [
+                    "current_evidence",
+                    "history_evidence",
+                    "history_recall",
+                    "model_judgment",
+                ],
+                "evidence_ids": [
+                    observation_id
+                    for observation_id, observation in context.observations.items.items()
+                    if observation.source_kind
+                    in {"markdown_lines", "pdf_page", "visual_finding"}
+                    and any(
+                        link.get("observation_id") == observation_id
+                        for link in context.evidence_links
+                    )
+                ][:64],
+                "history_message_ids": sorted(context.history_message_ids)[:64],
+                "history_citation_refs": [
+                    {
+                        "source_turn_id": item["source_turn_id"],
+                        "citation_id": item["citation_id"],
+                    }
+                    for item in context.history_citation_context()
+                ][:64],
+            },
         }
         return self._error_output(
             call,
             "terminal_submission_rejected",
             "The terminal submission was rejected. Repair the listed issues and submit again.",
+            retryable=True,
             details=safe_details,
         )
 
@@ -700,8 +822,25 @@ class ResearchTurnRunner:
         return attempt
 
     @classmethod
-    def _error_outputs(cls, calls: list[Any], code: str, message: str) -> list[ModelToolOutput]:
-        return [cls._error_output(call, code, message) for call in calls]
+    def _error_outputs(
+        cls,
+        calls: list[Any],
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        details: Mapping[str, Any] | None = None,
+    ) -> list[ModelToolOutput]:
+        return [
+            cls._error_output(
+                call,
+                code,
+                message,
+                retryable=retryable,
+                details=details,
+            )
+            for call in calls
+        ]
 
     @staticmethod
     def _error_result(call: Any, code: str, message: str) -> dict[str, Any]:
@@ -756,8 +895,12 @@ class ResearchTurnRunner:
             try:
                 evidence_task_ids = list(tools.validate_evidence_tasks(call.arguments))
             except ResearchContractError as exc:
-                result = self._error_result(call, exc.code, exc.public_message)
+                result = tools.correction_result(call.name, call.arguments, exc)
                 context.record_tool_result(result, source_call_id=call.call_id, evidence_task_ids=())
+                context.budget.record(str(result.get("status", "blocked")), {})
+                if context.budget.no_progress_streak >= 3:
+                    context.control.must_finalize = True
+                    context.control.stop_reason = "no_progress_limit"
                 return {**result, "call_id": call.call_id, "tool_name": call.name}
             for evidence_task_id in evidence_task_ids:
                 link = {"call_id": call.call_id, "tool_name": call.name, "evidence_task_id": evidence_task_id}
@@ -779,7 +922,7 @@ class ResearchTurnRunner:
             except ResearchContractError as exc:
                 if exc.code == "stale_revision":
                     raise
-                result = self._error_result(call, exc.code, exc.public_message)
+                result = tools.correction_result(call.name, arguments, exc)
             self._assert_attempt_active(hooks, "after_tool_result")
         context.record_tool_result(
             result,

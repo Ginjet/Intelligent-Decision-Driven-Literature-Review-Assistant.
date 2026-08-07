@@ -28,6 +28,32 @@ _MAX_TREE_TOKEN_BUDGET = 4000
 _MAX_OBJECTIVE_LENGTH = 240
 _MAX_GUIDE_LIMIT = 20
 _MAX_LINE_CHUNK = 120
+_MODEL_CORRECTABLE_CODES = frozenset(
+    {
+        "continuation_consumed",
+        "control_call_must_be_exclusive",
+        "dependency_requires_next_decision",
+        "document_ambiguous",
+        "duplicate_tool_call",
+        "duplicate_without_progress",
+        "evidence_task_link_missing",
+        "evidence_task_not_open",
+        "evidence_task_required",
+        "evidence_task_unknown",
+        "handle_expired",
+        "handle_invalid",
+        "invalid_continuation",
+        "invalid_evidence_reference",
+        "invalid_ledger_revision",
+        "invalid_model_output",
+        "ledger_required",
+        "page_unavailable",
+        "scope_violation",
+        "terminal_call_must_be_exclusive",
+        "tool_call_limit",
+        "unknown_tool",
+    }
+)
 
 
 def _model_ref(ref: Mapping[str, Any]) -> dict[str, Any]:
@@ -36,7 +62,6 @@ def _model_ref(ref: Mapping[str, Any]) -> dict[str, Any]:
         for key in (
             "doc_id",
             "node_id",
-            "document_revision",
             "physical_page",
             "start_line",
             "end_line",
@@ -54,6 +79,7 @@ def _error_result(
     status: str = "blocked",
     retryable: bool = False,
     input_index: int | None = None,
+    details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     error: dict[str, Any] = {
         "code": code,
@@ -62,6 +88,8 @@ def _error_result(
     }
     if input_index is not None:
         error["input_index"] = input_index
+    if details:
+        error["details"] = dict(details)
     return ToolResult(
         objective=objective,
         status=status,  # type: ignore[arg-type]
@@ -130,9 +158,15 @@ class ResearchTools:
 
     def schemas(self, *, finalization: bool = False) -> list[dict[str, Any]]:
         batch_limit = min(_MAX_BATCH_ITEMS, self.context.request.limits.max_batch_items)
+        active_document_ids = list(self.context.active_document_ids)
         nullable_string = {
             "type": ["string", "null"],
             "description": "Set to null when this field is not part of the selected locator.",
+        }
+        document_selector = {
+            "type": ["string", "null"],
+            "enum": [None, *active_document_ids],
+            "description": "Select one active document for a natural locator; use null with handles.",
         }
         nullable_integer = {
             "type": ["integer", "null"],
@@ -202,7 +236,7 @@ class ResearchTools:
             },
             {
                 "name": "continue_result",
-                "description": "Expand one previously exposed continuation. The continuation remains navigation, never evidence; include open et_* evidence_task_ids.",
+                "description": "Expand one active system-issued continuation. Never construct or modify continuation IDs; include open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -216,20 +250,16 @@ class ResearchTools:
             },
             {
                 "name": "inspect",
-                "description": "Inspect handles or one natural target. Choose exactly one locator form: handles, doc_id+node_id, or a document target; set unused locator fields to null. cursor is a decimal string or null and limit is an integer or null for the default. Navigation is not evidence; include open et_* evidence_task_ids.",
+                "description": "Inspect handles or one natural target. Choose exactly one locator form: handles, doc_id+node_id, or a document target; set unused locator fields to null. Use continue_result for pagination. Navigation is not evidence; include open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "handles": nullable_handles,
-                        "doc_id": nullable_string,
+                        "doc_id": document_selector,
                         "node_id": nullable_string,
-                        "document_revision": nullable_string,
-                        "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+$", "description": "Decimal child cursor, or null for the first page."},
-                        "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": _MAX_GUIDE_LIMIT, "description": "Number of children to expose; null uses the bounded default."},
-                        "token_budget": {"type": "integer", "minimum": 1, "maximum": _MAX_TREE_TOKEN_BUDGET},
                     },
-                    "required": ["objective", "handles", "doc_id", "node_id", "document_revision", "cursor", "limit", "token_budget"],
+                    "required": ["objective", "handles", "doc_id", "node_id"],
                     "additionalProperties": False,
                 },
             },
@@ -241,14 +271,13 @@ class ResearchTools:
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "handles": nullable_handles,
-                        "doc_id": nullable_string,
+                        "doc_id": document_selector,
                         "node_id": nullable_string,
-                        "document_revision": nullable_string,
                         "physical_page": nullable_integer,
                         "start_line": nullable_integer,
                         "end_line": nullable_integer,
                     },
-                    "required": ["objective", "handles", "doc_id", "node_id", "document_revision", "physical_page", "start_line", "end_line"],
+                    "required": ["objective", "handles", "doc_id", "node_id", "physical_page", "start_line", "end_line"],
                     "additionalProperties": False,
                 },
             },
@@ -260,11 +289,10 @@ class ResearchTools:
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "handles": nullable_handles,
-                        "doc_id": nullable_string,
-                        "document_revision": nullable_string,
+                        "doc_id": document_selector,
                         "physical_page": nullable_integer,
                     },
-                    "required": ["objective", "handles", "doc_id", "document_revision", "physical_page"],
+                    "required": ["objective", "handles", "doc_id", "physical_page"],
                     "additionalProperties": False,
                 },
             },
@@ -313,11 +341,10 @@ class ResearchTools:
                             "properties": {
                                 "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                                 "handles": nullable_handles,
-                                "doc_id": nullable_string,
-                                "document_revision": nullable_string,
+                                "doc_id": document_selector,
                                 "physical_page": nullable_integer,
                             },
-                            "required": ["objective", "handles", "doc_id", "document_revision", "physical_page"],
+                            "required": ["objective", "handles", "doc_id", "physical_page"],
                             "additionalProperties": False,
                         },
                     },
@@ -329,11 +356,10 @@ class ResearchTools:
                             "properties": {
                                 "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                                 "handles": nullable_handles,
-                                "doc_id": nullable_string,
-                                "document_revision": nullable_string,
+                                "doc_id": document_selector,
                                 "asset_id": nullable_string,
                             },
-                            "required": ["objective", "handles", "doc_id", "document_revision", "asset_id"],
+                            "required": ["objective", "handles", "doc_id", "asset_id"],
                             "additionalProperties": False,
                         },
                     },
@@ -359,6 +385,174 @@ class ResearchTools:
             schemas = [item for item in schemas if item["name"] not in {"continue_result", "record_visual_findings"}]
         return schemas
 
+    def _repair_details(self, name: str) -> dict[str, Any]:
+        schema = next((item for item in self.schemas() if item["name"] == name), None)
+        parameters = schema.get("parameters", {}) if isinstance(schema, Mapping) else {}
+        properties = parameters.get("properties", {}) if isinstance(parameters, Mapping) else {}
+        required = parameters.get("required", []) if isinstance(parameters, Mapping) else []
+        allowed_values: dict[str, Any] = {}
+
+        if schema is None:
+            allowed_values["tool_name"] = [item["name"] for item in self.schemas()]
+
+        for field_name, field_schema in properties.items():
+            if isinstance(field_schema, Mapping) and isinstance(field_schema.get("enum"), list):
+                allowed_values[field_name] = list(field_schema["enum"])
+
+        if "doc_id" in properties:
+            allowed_values["doc_id"] = list(self.context.active_document_ids)
+            ranges: dict[str, dict[str, int]] = {}
+            for doc_id in self.context.active_document_ids:
+                document = self.context.documents_by_id.get(doc_id)
+                if document is None:
+                    continue
+                value: dict[str, int] = {}
+                if document.page_count is not None:
+                    value["physical_page_min"] = 1
+                    value["physical_page_max"] = document.page_count
+                if document.line_count is not None:
+                    value["line_min"] = 1
+                    value["line_max"] = document.line_count
+                if value:
+                    ranges[doc_id] = value
+            if ranges:
+                allowed_values["document_ranges"] = ranges
+
+        if "handles" in properties:
+            expected_handle_kinds = {
+                "inspect": {"candidate", "node", "document"},
+                "read_text": {"candidate", "node", "page", "line_range"},
+                "locate_page": {"candidate", "node"},
+                "view_page": {"page"},
+                "view_asset": {"asset"},
+            }.get(name)
+            legal_handles = [
+                item
+                for item in self.context.handles.items.values()
+                if item.active
+                and item.remaining_uses > 0
+                and (
+                    expected_handle_kinds is None
+                    or item.kind in expected_handle_kinds
+                )
+            ][:64]
+            allowed_values["handles"] = [
+                item.handle_id for item in legal_handles
+            ]
+            allowed_values["handle_kinds"] = {
+                item.handle_id: item.kind for item in legal_handles
+            }
+
+        if "node_id" in properties:
+            allowed_values["node_id"] = list(
+                dict.fromkeys(
+                    str(item.ref["node_id"])
+                    for item in self.context.handles.items.values()
+                    if item.active and isinstance(item.ref.get("node_id"), str)
+                )
+            )[:64]
+
+        if "asset_id" in properties:
+            allowed_values["asset_id"] = list(
+                dict.fromkeys(
+                    str(item.ref["asset_id"])
+                    for item in self.context.handles.items.values()
+                    if item.active and isinstance(item.ref.get("asset_id"), str)
+                )
+            )[:64]
+
+        if "continuation_id" in properties:
+            allowed_values["continuation_id"] = [
+                item.continuation_id
+                for item in (self.context.continuations.active() if self.context.continuations else ())
+            ][:32]
+
+        ledger = self.context.control.ledger
+        open_items = list(self.context.control.open_items())
+        open_tasks = [item for item in open_items if item.kind == "evidence_task"]
+        if "evidence_task_ids" in properties:
+            allowed_values["evidence_task_ids"] = [item.item_id for item in open_tasks]
+
+        if name == "manage_research_ledger":
+            allowed_values["action"] = ["create"] if ledger is None else ["add", "update"]
+            allowed_values["item_id"] = [item.item_id for item in open_items]
+            allowed_values["status_by_item"] = {
+                item.item_id: (
+                    ["satisfied", "unsatisfied", "cancelled"]
+                    if item.kind == "response_requirement"
+                    else ["supported", "conflicted", "insufficient", "blocked", "cancelled"]
+                )
+                for item in open_items
+            }
+            evidence_by_task: dict[str, list[str]] = {item.item_id: [] for item in open_tasks}
+            for link in self.context.evidence_links:
+                task_id = link.get("evidence_task_id")
+                observation_id = link.get("observation_id")
+                if task_id in evidence_by_task and isinstance(observation_id, str):
+                    evidence_by_task[task_id].append(observation_id)
+            allowed_values["evidence_ids_by_item"] = evidence_by_task
+            allowed_values["history_citation_refs"] = [
+                {
+                    "source_turn_id": item["source_turn_id"],
+                    "citation_id": item["citation_id"],
+                }
+                for item in self.context.history_citation_context()
+            ][:64]
+
+        if "source_observation_id" in properties:
+            allowed_values["source_observation_id"] = sorted(
+                self.context.shown_visual_sources - self.context.visual_finding_sources
+            )
+
+        locator_forms = {
+            "inspect": ["handles", "doc_id+node_id", "doc_id document target"],
+            "read_text": [
+                "handles",
+                "doc_id+node_id",
+                "doc_id+physical_page",
+                "doc_id+start_line+end_line",
+            ],
+            "locate_page": ["handles", "doc_id+physical_page"],
+            "view_page": ["handles", "doc_id+physical_page"],
+            "view_asset": ["handles", "doc_id+asset_id"],
+        }
+        if name in locator_forms:
+            allowed_values["locator_forms"] = locator_forms[name]
+
+        return {
+            "retry_instruction": (
+                f"Correct the invalid arguments and call {name} again. "
+                "Use only the fields and current values listed here."
+                if schema is not None
+                else "Choose one active tool_name and call it with only its declared fields."
+            ),
+            "allowed_fields": list(properties),
+            "required_fields": [str(item) for item in required],
+            "allowed_values": allowed_values,
+        }
+
+    def correction_result(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        error: ResearchContractError,
+    ) -> dict[str, Any]:
+        raw_objective = arguments.get("objective")
+        objective = (
+            raw_objective.strip()[:_MAX_OBJECTIVE_LENGTH]
+            if isinstance(raw_objective, str) and raw_objective.strip()
+            else "correct tool arguments"
+        )
+        retryable = error.code in _MODEL_CORRECTABLE_CODES
+        return _error_result(
+            objective,
+            error.code,
+            error.public_message,
+            status=error.status,
+            retryable=retryable,
+            details=self._repair_details(name) if retryable else None,
+        )
+
     def validate_evidence_tasks(self, arguments: Mapping[str, Any]) -> tuple[str, ...]:
         """Validate research intent before a budget reservation or PageIndex call."""
 
@@ -382,24 +576,54 @@ class ResearchTools:
                 raise ResearchContractError("evidence_task_not_open", f"The evidence task {item_id} is not open.")
         return ids
 
+    def _validate_model_fields(self, name: str, arguments: Mapping[str, Any]) -> None:
+        schema = next((item for item in self.schemas() if item["name"] == name), None)
+        if schema is None:
+            return
+        properties = schema["parameters"]["properties"]
+        unknown = sorted(set(arguments) - set(properties) - {"call_id"})
+        if unknown:
+            raise ResearchContractError(
+                "invalid_model_output",
+                f"{name} received unsupported fields: {', '.join(unknown)}.",
+                status="error",
+            )
+
     def execute(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            self._validate_model_fields(name, arguments)
+            objective = self._objective(arguments)
+        except ResearchContractError as exc:
+            return self.correction_result(name, arguments, exc)
         if name in _VISUAL_TOOL_NAMES | {"record_visual_findings"} and not self.vision:
-            raw_objective = arguments.get("objective")
-            objective = raw_objective.strip()[:_MAX_OBJECTIVE_LENGTH] if isinstance(raw_objective, str) and raw_objective.strip() else "visual research"
             code = "visual_capability_disabled" if name in _VISUAL_TOOL_NAMES else "capability_not_available"
             return _error_result(objective, code, "Visual research tools are disabled for the active model profile.")
-        objective = self._objective(arguments)
         if name in {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}:
             try:
                 self.validate_evidence_tasks(arguments)
             except ResearchContractError as exc:
-                return _error_result(objective, exc.code, exc.public_message, status=exc.status, retryable=exc.retryable)
+                return self.correction_result(name, arguments, exc)
         method = getattr(self, name, None)
         if method is None or not callable(method):
-            return _error_result(objective, "invalid_model_output", f"Unknown research tool: {name}.", status="error")
+            return self.correction_result(
+                name,
+                arguments,
+                ResearchContractError(
+                    "unknown_tool",
+                    f"Unknown research tool: {name}.",
+                    status="error",
+                ),
+            )
         canonical = self._canonical_action(name, arguments)
         if canonical is not None and canonical in self.context.executed_tool_calls:
-            return _error_result(objective, "duplicate_tool_call", "The same research action has already been completed.")
+            return self.correction_result(
+                name,
+                arguments,
+                ResearchContractError(
+                    "duplicate_tool_call",
+                    "The same research action has already been completed. Choose another current target.",
+                ),
+            )
         before_handles = {item.handle_id for item in self.context.handles.items.values() if item.active}
         before_observations = set(self.context.observations.items)
         try:
@@ -408,7 +632,7 @@ class ResearchTools:
             if exc.code == "stale_revision":
                 self.context.invalidate_revision_state()
                 raise
-            return _error_result(objective, exc.code, exc.public_message, status=exc.status, retryable=exc.retryable)
+            return self.correction_result(name, arguments, exc)
         except Exception as exc:
             code = getattr(exc, "code", "internal_error")
             message = getattr(exc, "public_message", "The research tool could not complete safely.")
@@ -479,17 +703,19 @@ class ResearchTools:
     def _doc_id(self, arguments: Mapping[str, Any]) -> str:
         value = arguments.get("doc_id")
         if isinstance(value, str) and value.strip():
-            if value not in self.context.refs.scope_doc_ids:
+            selected = value.strip()
+            if selected not in self.context.refs.scope_doc_ids:
                 raise ResearchContractError("scope_violation", "The document is outside the frozen document scope.")
-            if value not in self.context.active_document_ids:
+            if selected not in self.context.active_document_ids:
                 raise ResearchContractError(
                     "scope_violation",
                     "The document is outside the current resolved document focus.",
                 )
-            return value
-        if len(self.context.active_document_ids) == 1:
-            return self.context.active_document_ids[0]
-        raise ResearchContractError("document_ambiguous", "A document must be identified before reading this coordinate.")
+            return selected
+        raise ResearchContractError(
+            "document_ambiguous",
+            "Select an active doc_id before reading this coordinate.",
+        )
 
     def _ref(self, arguments: Mapping[str, Any], *, doc_id: str | None = None, **locator: Any) -> dict[str, Any]:
         selected_doc = doc_id or self._doc_id(arguments)
@@ -501,7 +727,7 @@ class ResearchTools:
             raise ResearchContractError("page_unavailable", "The requested physical page is unavailable.")
         ref = {
             "doc_id": selected_doc,
-            "document_revision": self.context.document_revision(selected_doc, arguments.get("document_revision")),
+            "document_revision": self.context.document_revision(selected_doc),
         }
         ref.update({key: value for key, value in locator.items() if value is not None})
         return self.context.refs.accept(ref)
@@ -609,10 +835,9 @@ class ResearchTools:
         if name == "inspect":
             natural = [
                 arguments.get("node_id") is not None,
-                # ``doc_id`` and ``document_revision`` are required nullable
-                # schema fields. Providers sometimes echo them alongside an
-                # opaque handle; they are metadata in that form, not a second
-                # locator. Only treat them as a natural locator without handles.
+                # ``doc_id`` is a required nullable schema field. Providers may
+                # echo it with a handle, where it is metadata rather than a
+                # second locator.
                 arguments.get("node_id") is None and (not handles_provided),
             ]
             natural_names = ["doc_id+node_id", "document target"]
@@ -655,7 +880,7 @@ class ResearchTools:
             if handles:
                 records = self.context.handles.resolve_many(handles)
                 refs = tuple((record.kind, tuple(sorted(_model_ref(record.ref).items()))) for record in records)
-                return (name, refs, arguments.get("cursor"), arguments.get("physical_page"), arguments.get("start_line"), arguments.get("end_line"))
+                return (name, refs, arguments.get("physical_page"), arguments.get("start_line"), arguments.get("end_line"))
             if name == "inspect":
                 if arguments.get("node_id") is not None:
                     ref = self._ref(arguments, node_id=str(arguments.get("node_id")))
@@ -721,12 +946,15 @@ class ResearchTools:
             revision = hit.get("document_revision")
             if not isinstance(doc_id, str) or not isinstance(revision, str):
                 continue
+            backend_ref = self.context.refs.accept(
+                {"doc_id": doc_id, "document_revision": revision}
+            )
             if isinstance(hit.get("node_id"), str):
-                ref = self.context.refs.accept({"doc_id": doc_id, "node_id": hit["node_id"], "document_revision": revision})
+                ref = {**backend_ref, "node_id": hit["node_id"]}
                 kind = "candidate"
                 nav_kind = "candidate"
             else:
-                ref = self._ref({"doc_id": doc_id, "document_revision": revision}, doc_id=doc_id)
+                ref = backend_ref
                 kind = "document"
                 nav_kind = "document_hit"
             handle = self._new_handle(kind, ref, objective, uses=1)
@@ -782,12 +1010,49 @@ class ResearchTools:
             turn_id=self.context.request.turn_id,
             revision_fingerprint=self.context.scope_fingerprint,
         )
-        if record.source_kind != "search_result_set":
-            return _error_result(objective, "invalid_continuation", "This continuation is not a search result continuation.")
-        result_set = self.context.result_sets.get(record.source_id)
-        if result_set is None:
-            raise ResearchContractError("invalid_continuation", "The source result set is unavailable.")
-        return self._expose_result_page(result_set, objective=objective, start=record.next_position)
+        if record.source_kind == "search_result_set":
+            result_set = self.context.result_sets.get(record.source_id)
+            if result_set is None:
+                raise ResearchContractError("invalid_continuation", "The source result set is unavailable.")
+            return self._expose_result_page(
+                result_set,
+                objective=objective,
+                start=record.next_position,
+            )
+        if record.source_kind == "pageindex":
+            ref = record.payload.get("ref")
+            cursor = record.payload.get("cursor")
+            limit = record.payload.get("limit")
+            if (
+                not isinstance(ref, Mapping)
+                or not isinstance(cursor, str)
+                or not cursor
+                or not isinstance(limit, int)
+                or not 1 <= limit <= _MAX_GUIDE_LIMIT
+            ):
+                raise ResearchContractError(
+                    "internal_error",
+                    "The system-issued continuation payload is invalid.",
+                    status="error",
+                )
+            accepted_ref = self.context.refs.accept(ref)
+            navigation, handles, continuation = self._guide_page(
+                accepted_ref,
+                objective,
+                cursor=cursor,
+                limit=limit,
+            )
+            return ToolResult(
+                objective=objective,
+                status="progress" if navigation or handles else "no_match",
+                handles=[self._handle_view(item) for item in self._unique_handles(handles)],
+                navigation=navigation,
+                continuation=continuation,
+            ).model_dump(mode="json")
+        raise ResearchContractError(
+            "invalid_continuation",
+            "The continuation source is unsupported.",
+        )
 
     def manage_research_ledger(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         objective = self._objective(arguments)
@@ -871,63 +1136,91 @@ class ResearchTools:
         for reference in update.history_citation_refs:
             self.context.history_citation(reference.source_turn_id, reference.citation_id)
 
-    def _guide_options(self, arguments: Mapping[str, Any]) -> tuple[str | None, int]:
-        cursor = arguments.get("cursor")
-        if cursor is not None and (not isinstance(cursor, str) or not cursor.isdecimal()):
-            raise ResearchContractError("invalid_model_output", "inspect cursor must be a decimal string or null.", status="error")
-        limit = arguments.get("limit")
-        if limit is None:
-            limit = min(_MAX_GUIDE_LIMIT, self.context.request.limits.max_batch_items)
-        if not isinstance(limit, int) or not 1 <= limit <= _MAX_GUIDE_LIMIT:
-            raise ResearchContractError("invalid_model_output", "inspect limit is invalid.", status="error")
-        return cursor, limit
-
-    def _node_navigation(
+    def _guide_page(
         self,
-        value: Mapping[str, Any],
         ref: Mapping[str, Any],
         objective: str,
         *,
-        input_index: int | None = None,
-    ) -> tuple[list[dict[str, Any]], list[HandleRecord]]:
-        navigation: list[dict[str, Any]] = [{"kind": "descriptor", "input_index": input_index, "ref": _model_ref(ref), "summary": self._description(value.get("summary", ""))}]
-        handles: list[HandleRecord] = [self._new_handle("node", ref, objective, uses=3)]
-        guide = self.view.node_guide(ref, cursor=None, limit=min(_MAX_GUIDE_LIMIT, self.context.request.limits.max_batch_items))
-        if isinstance(guide, Mapping) and guide:
-            for relationship in ("parent", "node"):
-                item = guide.get(relationship)
-                if isinstance(item, Mapping) and isinstance(item.get("node_id"), str):
-                    item_ref = {**ref, "node_id": item["node_id"]}
-                    handle = self._new_handle("node", item_ref, objective, uses=3)
-                    handles.append(handle)
-                    navigation.append({"kind": relationship, "handle": handle.handle_id, "ref": _model_ref(item_ref), "summary": self._description(item.get("summary", "")), "visual_summary": self._description(item.get("visual_summary", "")) if item.get("visual_summary") else None})
-            children = guide.get("children")
-            if isinstance(children, list):
-                for item in children:
-                    if not isinstance(item, Mapping) or not isinstance(item.get("node_id"), str):
-                        continue
-                    item_ref = {**ref, "node_id": item["node_id"]}
-                    handle = self._new_handle("node", item_ref, objective, uses=3)
-                    handles.append(handle)
-                    navigation.append({"kind": "child", "handle": handle.handle_id, "ref": _model_ref(item_ref), "summary": self._description(item.get("summary", "")), "visual_summary": self._description(item.get("visual_summary", "")) if item.get("visual_summary") else None})
-        for visual in value.get("visual_items", []) if isinstance(value.get("visual_items"), list) else []:
-            if not isinstance(visual, Mapping):
-                continue
-            page = visual.get("physical_page", visual.get("page"))
-            if isinstance(page, int):
-                page_ref = self._ref({"doc_id": ref["doc_id"], "document_revision": ref["document_revision"]}, doc_id=str(ref["doc_id"]), physical_page=page)
-                handles.append(self._new_handle("page", page_ref, objective))
-            if isinstance(visual.get("asset_id"), str):
-                asset_ref = self._ref({"doc_id": ref["doc_id"], "document_revision": ref["document_revision"]}, doc_id=str(ref["doc_id"]), asset_id=visual["asset_id"])
-                handles.append(self._new_handle("asset", asset_ref, objective))
-        return navigation, handles
+        cursor: str | None,
+        limit: int,
+    ) -> tuple[list[dict[str, Any]], list[HandleRecord], Continuation | None]:
+        guide = self.view.node_guide(ref, cursor=cursor, limit=limit)
+        navigation: list[dict[str, Any]] = []
+        handles: list[HandleRecord] = []
+        if not isinstance(guide, Mapping) or not guide:
+            return navigation, handles, None
 
-    def _inspect_node_records(self, records: Sequence[HandleRecord], objective: str, cursor: str | None, limit: int) -> dict[str, Any]:
+        for relationship in ("parent", "node"):
+            item = guide.get(relationship)
+            if isinstance(item, Mapping) and isinstance(item.get("node_id"), str):
+                item_ref = {**ref, "node_id": item["node_id"]}
+                handle = self._new_handle("node", item_ref, objective, uses=3)
+                handles.append(handle)
+                navigation.append(
+                    {
+                        "kind": relationship,
+                        "handle": handle.handle_id,
+                        "ref": _model_ref(item_ref),
+                        "summary": self._description(item.get("summary", "")),
+                    }
+                )
+        children = guide.get("children")
+        if isinstance(children, list):
+            for item in children[:limit]:
+                if not isinstance(item, Mapping) or not isinstance(item.get("node_id"), str):
+                    continue
+                item_ref = {**ref, "node_id": item["node_id"]}
+                handle = self._new_handle("node", item_ref, objective, uses=3)
+                handles.append(handle)
+                navigation.append(
+                    {
+                        "kind": "child",
+                        "handle": handle.handle_id,
+                        "ref": _model_ref(item_ref),
+                        "summary": self._description(item.get("summary", "")),
+                    }
+                )
+
+        continuation = None
+        next_cursor = guide.get("next_cursor")
+        if (
+            isinstance(next_cursor, str)
+            and next_cursor
+            and self.context.continuations is not None
+        ):
+            record = self.context.continuations.issue(
+                source_kind="pageindex",
+                source_id=str(ref.get("node_id", "node_guide")),
+                next_position=0,
+                payload={"ref": dict(ref), "cursor": next_cursor, "limit": limit},
+            )
+            navigation.append(
+                {
+                    "kind": "guide_continuation",
+                    "continuation_id": record.continuation_id,
+                    "remaining": 1,
+                }
+            )
+            continuation = Continuation(
+                kind="node_guide",
+                remaining=1,
+                handle=record.continuation_id,
+                continuation_id=record.continuation_id,
+            )
+        return navigation, handles, continuation
+
+    def _inspect_node_records(
+        self,
+        records: Sequence[HandleRecord],
+        objective: str,
+    ) -> dict[str, Any]:
         refs = [dict(record.ref) for record in records]
         outcomes = self._batch_items(self.view.node_descriptors(refs), len(refs))
         warnings = self._warnings(outcomes)
         navigation: list[dict[str, Any]] = []
         new_handles: list[HandleRecord] = []
+        continuation = None
+        guide_limit = min(_MAX_GUIDE_LIMIT, self.context.request.limits.max_batch_items)
         for record, outcome, ref in zip(records, outcomes, refs, strict=True):
             if not outcome.ok or outcome.value is None:
                 self._commit(record, "inspect", outcome)
@@ -937,45 +1230,29 @@ class ResearchTools:
             pending_handles: list[HandleRecord] = []
             current = self._new_handle("node", ref, objective, uses=3)
             pending_handles.append(current)
-            guide = self.view.node_guide(ref, cursor=cursor, limit=limit)
-            if isinstance(guide, Mapping) and guide:
-                for relationship in ("parent", "node"):
-                    item = guide.get(relationship)
-                    if isinstance(item, Mapping) and isinstance(item.get("node_id"), str):
-                        item_ref = {**ref, "node_id": item["node_id"]}
-                        child_handle = self._new_handle("node", item_ref, objective, uses=3)
-                        pending_handles.append(child_handle)
-                        item_navigation.append({"kind": relationship, "handle": child_handle.handle_id, "ref": _model_ref(item_ref), "summary": self._description(item.get("summary", ""))})
-                children = guide.get("children")
-                if isinstance(children, list):
-                    for item in children[:limit]:
-                        if not isinstance(item, Mapping) or not isinstance(item.get("node_id"), str):
-                            continue
-                        item_ref = {**ref, "node_id": item["node_id"]}
-                        child_handle = self._new_handle("node", item_ref, objective, uses=3)
-                        pending_handles.append(child_handle)
-                        item_navigation.append({"kind": "child", "handle": child_handle.handle_id, "ref": _model_ref(item_ref), "summary": self._description(item.get("summary", ""))})
-                next_cursor = guide.get("next_cursor")
-                if isinstance(next_cursor, str) and next_cursor:
-                    item_navigation.append({"kind": "guide_continuation", "handle": current.handle_id, "cursor": next_cursor, "remaining": 1})
+            guide_navigation, guide_handles, guide_continuation = self._guide_page(
+                ref,
+                objective,
+                cursor=None,
+                limit=guide_limit,
+            )
+            item_navigation.extend(guide_navigation)
+            pending_handles.extend(guide_handles)
+            if continuation is None and guide_continuation is not None:
+                continuation = guide_continuation
             for visual in value.get("visual_items", []) if isinstance(value.get("visual_items"), list) else []:
                 if not isinstance(visual, Mapping):
                     continue
                 page = visual.get("physical_page", visual.get("page"))
                 if isinstance(page, int):
-                    page_ref = self._ref({"doc_id": ref["doc_id"], "document_revision": ref["document_revision"]}, doc_id=str(ref["doc_id"]), physical_page=page)
+                    page_ref = self._ref({"doc_id": ref["doc_id"]}, doc_id=str(ref["doc_id"]), physical_page=page)
                     pending_handles.append(self._new_handle("page", page_ref, objective))
                 if isinstance(visual.get("asset_id"), str):
-                    asset_ref = self._ref({"doc_id": ref["doc_id"], "document_revision": ref["document_revision"]}, doc_id=str(ref["doc_id"]), asset_id=visual["asset_id"])
+                    asset_ref = self._ref({"doc_id": ref["doc_id"]}, doc_id=str(ref["doc_id"]), asset_id=visual["asset_id"])
                     pending_handles.append(self._new_handle("asset", asset_ref, objective))
             navigation.extend(item_navigation)
             new_handles.extend(pending_handles)
             self._commit(record, "inspect", outcome)
-        continuation = None
-        for item in navigation:
-            if item.get("kind") == "guide_continuation":
-                continuation = Continuation(kind="node_guide", remaining=1, handle=str(item["handle"]), cursor=str(item["cursor"]))
-                break
         return ToolResult(
             objective=objective,
             status="progress" if navigation or new_handles else "no_match",
@@ -1013,10 +1290,7 @@ class ResearchTools:
     def inspect(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         objective = self._objective(arguments)
         handles = self._validate_selectors(arguments, "inspect")
-        cursor, limit = self._guide_options(arguments)
-        budget = arguments.get("token_budget", _MAX_TREE_TOKEN_BUDGET)
-        if not isinstance(budget, int) or not 1 <= budget <= _MAX_TREE_TOKEN_BUDGET:
-            raise ResearchContractError("invalid_model_output", "inspect token_budget is invalid.", status="error")
+        budget = _MAX_TREE_TOKEN_BUDGET
         if handles:
             records = self.context.handles.resolve_many(handles, expected_kinds={"candidate", "node", "document"})
             kinds = {record.kind for record in records}
@@ -1027,10 +1301,13 @@ class ResearchTools:
                 return ToolResult(objective=objective, status="progress", handles=merged_handles, navigation=merged_navigation).model_dump(mode="json")
             if "document" in kinds:
                 raise ResearchContractError("invalid_model_output", "inspect cannot mix document and node handles.", status="error")
-            return self._inspect_node_records(records, objective, cursor, limit)
+            return self._inspect_node_records(records, objective)
         if arguments.get("node_id") is not None:
             ref = self._ref(arguments, node_id=str(arguments.get("node_id")).strip())
-            return self._inspect_node_records([HandleRecord("direct", "node", ref, objective, self.context.budget.tool_calls, 1)], objective, cursor, limit)
+            return self._inspect_node_records(
+                [HandleRecord("direct", "node", ref, objective, self.context.budget.tool_calls, 1)],
+                objective,
+            )
         ref = self._ref(arguments)
         return self._inspect_document(ref, objective, budget)
 

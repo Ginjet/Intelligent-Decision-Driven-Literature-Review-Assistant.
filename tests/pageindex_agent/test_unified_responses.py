@@ -99,7 +99,8 @@ def test_formal_nested_tool_schemas_are_strict_and_explicit():
     assert set(visual_finding["required"]) == set(visual_finding["properties"])
     inspect = schemas["inspect"]["parameters"]["properties"]
     assert inspect["handles"]["minItems"] == 1
-    assert inspect["cursor"]["pattern"] == "^[0-9]+$"
+    assert inspect["doc_id"]["enum"] == [None, "doc_1"]
+    assert {"document_revision", "cursor", "limit", "token_budget"}.isdisjoint(inspect)
     evidence_tasks = inspect["evidence_task_ids"]
     assert evidence_tasks["items"]["pattern"] == "^et_[0-9]{3,}$"
     ledger_status = schemas["manage_research_ledger"]["parameters"]["properties"]["updates"]["items"]["properties"]["status"]
@@ -126,7 +127,7 @@ class CaptureResponses:
 def test_model_session_preserves_all_native_function_calls():
     capture = CaptureResponses(output=[
         SimpleNamespace(type="function_call", call_id="call_1", name="search", arguments=json.dumps({"objective": "q", "query": "q", "evidence_task_ids": ["et_001"]})),
-        SimpleNamespace(type="function_call", call_id="call_2", name="inspect", arguments=json.dumps({"objective": "inspect", "handles": [], "doc_id": None, "node_id": None, "document_revision": None, "cursor": None, "limit": None, "token_budget": 1, "evidence_task_ids": ["et_001"]})),
+        SimpleNamespace(type="function_call", call_id="call_2", name="inspect", arguments=json.dumps({"objective": "inspect", "handles": [], "doc_id": None, "node_id": None, "evidence_task_ids": ["et_001"]})),
     ])
     profile = ModelProfile(model="model")
     session = ModelTurnSession(OpenAITransport(profile, "key", client=SimpleNamespace(responses=capture)), profile)

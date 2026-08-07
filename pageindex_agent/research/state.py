@@ -67,9 +67,26 @@ class TerminalValidationError(ResearchContractError):
 
 
 class RefRegistry:
-    def __init__(self, scope_doc_ids: Sequence[str]):
+    def __init__(
+        self,
+        scope_doc_ids: Sequence[str],
+        *,
+        pinned_revisions: Mapping[str, str] | None = None,
+    ):
         self.scope_doc_ids = set(scope_doc_ids)
         self.pinned_revisions: dict[str, str] = {}
+        for doc_id, revision in (pinned_revisions or {}).items():
+            if (
+                doc_id not in self.scope_doc_ids
+                or not isinstance(revision, str)
+                or not _REVISION_RE.fullmatch(revision)
+            ):
+                raise ResearchContractError(
+                    "internal_error",
+                    "The frozen document scope contains an invalid revision.",
+                    status="error",
+                )
+            self.pinned_revisions[doc_id] = revision
 
     def accept(self, ref: Mapping[str, Any]) -> dict[str, Any]:
         doc_id = ref.get("doc_id")
@@ -745,10 +762,15 @@ class ResearchContext:
     @classmethod
     def create(cls, request: TurnRequest) -> ResearchContext:
         recent_context, history_ids = _history_context(request)
-        refs = RefRegistry(request.scope_doc_ids)
+        frozen_revisions = {
+            item.doc_id: item.document_revision
+            for item in request.documents
+            if item.doc_id in request.scope_doc_ids
+        }
+        refs = RefRegistry(request.scope_doc_ids, pinned_revisions=frozen_revisions)
         revision_fingerprint = hashlib.sha256(
             json.dumps(
-                sorted((item.doc_id, item.document_revision) for item in request.documents if item.doc_id in refs.scope_doc_ids),
+                sorted(refs.pinned_revisions.items()),
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
@@ -883,12 +905,10 @@ class ResearchContext:
         document = self.documents_by_id.get(doc_id)
         return document.doc_name if document else doc_id
 
-    def document_revision(self, doc_id: str, requested: object = None) -> str:
+    def document_revision(self, doc_id: str) -> str:
         document = self.documents_by_id.get(doc_id)
         if document is None:
             raise ResearchContractError("scope_violation", "The document is outside the frozen scope.")
-        if requested is not None and requested != document.document_revision:
-            raise ResearchContractError("stale_revision", "The requested revision is not active.", status="error")
         return document.document_revision
 
     def history_citation(self, source_turn_id: str, citation_id: str) -> CitationSnapshot:
@@ -1075,8 +1095,8 @@ class TurnEnvelope(FrozenStateModel):
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
     protocol_version: str = "research-function-loop.v2"
-    prompt_version: str = "research-prompt.v4"
-    tool_schema_version: str = "research-tools.v3"
+    prompt_version: str = "research-prompt.v6"
+    tool_schema_version: str = "research-tools.v5"
 
 
 class SearchResultSet(FrozenStateModel):

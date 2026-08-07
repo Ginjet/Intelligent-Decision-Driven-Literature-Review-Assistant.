@@ -223,7 +223,6 @@ class Continuation(StrictModel):
     kind: str = Field(min_length=1, max_length=40)
     remaining: int = Field(ge=1)
     handle: str = Field(min_length=1, max_length=80)
-    cursor: str | None = None
     continuation_id: str | None = Field(default=None, max_length=160)
 
 

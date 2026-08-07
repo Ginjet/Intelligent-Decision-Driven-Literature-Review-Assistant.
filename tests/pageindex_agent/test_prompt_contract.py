@@ -13,7 +13,9 @@ def test_function_prompt_describes_autonomous_ledger_and_source_contract():
         "Navigation is never",
         "rr_* means a response requirement",
         "choose exactly one form",
-        "decimal string or null",
+        "Document revisions, pagination positions, page sizes, and token budgets",
+        "continuation_id",
+        "error.details.allowed_fields",
     ):
         assert value in RESEARCH_FUNCTION_PROMPT
     assert "QueryPlan" not in RESEARCH_FUNCTION_PROMPT
