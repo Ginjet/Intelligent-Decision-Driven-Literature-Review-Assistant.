@@ -1,56 +1,54 @@
-# PageIndex Backend + Local Research Agent
+# PageIndex 后端与本地研究 Agent
 
 当前版本：`v0.2.0`，本地研究 Agent MVP。
 
-这是一个面向本地文档研究的轻量项目，由 PageIndex Backend 和正式的本地研究 Agent
-组成。Backend 负责文档身份、索引树、检索和证据读取；Agent 负责研究任务状态、检索
+这是一个面向本地文档研究的轻量项目，由 PageIndex 后端和正式的本地研究 Agent
+组成。后端负责文档身份、索引树、检索和证据读取；Agent 负责研究任务状态、检索
 策略、视觉证据判断和最终回答。
 
 ## 项目定位
 
 | 组件 | 位置 | 负责内容 |
 | --- | --- | --- |
-| PageIndex Backend | `index_tree/` | 文档管理、解析、检索、目录树导航、文本/页面/资产证据 |
-| Local Research Agent | `pageindex_agent/` | 会话、研究轮次、工具调用、证据充分性、重试、引用和最终回答 |
-| Agent 环境入口 | `pageindex_environment/` | 统一加载配置并启动 Backend 或独立 workspace gateway |
+| PageIndex 后端 | `index_tree/` | 文档管理、解析、检索、目录树导航、文本/页面/资产证据 |
+| 本地研究 Agent | `pageindex_agent/` | 会话、研究轮次、工具调用、证据充分性、重试、引用和最终回答 |
+| Agent 环境入口 | `pageindex_environment/` | 统一加载配置并启动后端或独立工作区网关 |
 
-Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带版本的引用保证文档更新后
+后端不保存 Agent 任务状态，也不生成最终答案。它通过带版本的引用保证文档更新后
 的身份一致性；是否继续检索、是否读取页面或图片、是否调用 VLM，以及如何组织答案，
 都由调用方决定。
 
-## v0.2.0 改进摘要
+## v0.2.0 当前能力
 
-- 增加正式的本地研究 Agent 工作区，支持持久化会话、研究轮次、回答和引用。
-- 打通基于 Responses API 的 GPT 与 DeepSeek 模型 Profile，并保留显式 Chat 兼容模式。
-- 增加文本证据、页面渲染和视觉证据的协同检索，支持框架图等页面内容的定位与引用。
-- 增加有限次数重试、研究进度时间线、失败任务重试，以及可折叠的过程记录和引用区域。
-- 将长会话历史改为按轮次虚拟渲染，完整预加载文本并支持时间线即时跳转；桌面端显示右侧节点，移动端显示顶部横向节点栏。
-- 完成 Backend、RAG、Agent 的环境配置隔离，统一本地运行状态和测试工作区的位置。
-- 修复 Streamlit 重载场景下的 SQLite 线程访问问题，改善本地 Agent 的稳定性和可读性。
-- 优化研究工作区界面，并提供仅捕获 Agent 页面、支持本机 Chrome CDP 的 UI 截图工具。
-- 新增 React 19 + Vite 研究工作台、同源 Agent gateway、SSE 进度流和 revision-bound 证据检查器；旧 Streamlit 入口仅保留给兼容测试。
-- 移除已被正式 Agent 替代的旧 `examples/react_agent` 示例及其专用测试。
+- React 19 + Vite 研究工作台通过同源 Agent 网关管理文档、会话、研究轮次和引用。
+- 文档库支持 PDF 与 Markdown 上传、单份删除和批量删除，上传或删除期间会立即显示进度。
+- 前端可在 DeepSeek V4 Flash/Pro 和 GPT 5.6 Luna/Sol/Terra 之间选择；模型在下一轮开始时锁定。
+- 研究过程通过 SSE 显示带目的、工具和文档/页码定位的公开进度，右侧研究轨迹与当前轮次同步刷新。
+- 引用检查器按 `document_revision` 校验来源；PDF 引用直接内嵌原始文件并跳转到引用页。
+- 会话与研究记录保存在 SQLite；新轮次使用完整公开对话历史和持久化的实体指代解析结果。
+- 后端继续作为独立的文档身份、导航与证据服务，不保存 Agent 任务状态，也不生成最终答案。
 
 ## 主要能力
 
-### Backend
+### 后端
 
 - 上传、替换、删除和列举 PDF、Markdown 文档；
-- 使用 BM25、Semantic 或 Fusion 模式检索文档与节点；
-- 读取根节点、单跳 Node Guide 或受 token 预算限制的完整目录树；
+- 使用 BM25、语义或融合模式检索文档与节点；
+- 读取根节点、单跳节点向导或受 token 预算限制的完整目录树；
 - 将节点解析为页码、Markdown 行范围或提取资产引用；
 - 读取解析后的 PDF 页面、Markdown 原文、提取资产和渲染页面；
 - 使用 `document_revision` 检测文档更新后的过期引用；
-- 在同一 workspace 内以事务方式发布文档、sidecar 和搜索索引。
+- 在同一工作区内以事务方式发布文档、附属文件和搜索索引。
 
-### Local Research Agent
+### 本地研究 Agent
 
-- 通过公开 HTTP API 使用 Backend，不导入 Backend 内部实现；
+- 通过公开 HTTP 接口使用后端，不导入后端内部实现；
 - 使用 SQLite 保存会话、turn、回答、研究过程和引用；
-- 通过同步 LangGraph 执行每轮研究，并展示可折叠的过程时间线；
-- 支持 Responses API、结构化输出、工具调用和 GPT 视觉 Profile；
-- 对模型请求执行有限次数重试，并为失败研究提供一次新的重试入口；
-- 支持文档范围选择、文本问题、页面问题、框架图和其他视觉证据问题。
+- 通过 LangGraph 执行每轮研究，并在工作台中实时展示当前动作与完整公开研究轨迹；
+- 支持 Responses API、严格结构化输出、工具调用、多模型配置和 GPT 视觉研究；
+- 对模型请求执行有限次数重试，并为失败或中断的研究提供重试入口；
+- 支持文档范围选择、文本问题、页面问题、框架图和其他视觉证据问题；
+- 保留完整公开对话历史，对含糊指代先做结构化语境解析，并复用稳定提示词前缀的缓存。
 
 ## 快速开始
 
@@ -59,11 +57,11 @@ Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带�
 - Windows 或 Linux；
 - Python 3.12；
 - [uv](https://docs.astral.sh/uv/)；
-- Node.js 与 npm（首次构建 React workspace）；
-- 使用 Semantic 检索时，需要可用的 embedding provider；
+- Node.js 与 npm（首次构建 React 工作区）；
+- 使用语义检索时，需要可用的 embedding 提供方；
 - 使用本地 reranker 或 MinerU 时，需要对应模型和运行环境。
 
-默认 PDF parser 为 `native`，不要求 MinerU。默认 Semantic 路径使用本机 Ollama 的
+默认 PDF 解析器为 `native`，不要求 MinerU。默认语义检索路径使用本机 Ollama 的
 `qwen3-embedding:0.6b`，地址为 `http://127.0.0.1:11434`。
 
 ### 安装依赖
@@ -74,7 +72,7 @@ Backend 不保存 Agent 任务状态，也不生成最终答案。它通过带�
 uv sync --frozen --dev
 ```
 
-需要 Semantic 检索时，准备 embedding 模型：
+需要语义检索时，准备 embedding 模型：
 
 ```powershell
 ollama pull qwen3-embedding:0.6b
@@ -88,8 +86,8 @@ ollama pull qwen3-embedding:0.6b
 Copy-Item .env.local.example .env.local
 ```
 
-`.env.local` 只保存 API key、本机 workspace、服务地址和硬件差异，不要提交到 Git。
-稳定的 Backend/RAG 行为配置写在 `config/backend.toml`；正式 Agent 的模型 Profile、
+`.env.local` 只保存 API Key、本机工作区、服务地址和硬件差异，不要提交到 Git。
+稳定的后端/RAG 行为配置写在 `config/backend.toml`；正式 Agent 的模型配置、
 运行上限、SQLite 路径和 PageIndex 地址写在 `config/agent.toml`。
 
 常用凭据变量为：
@@ -101,23 +99,37 @@ HF_TOKEN=
 ```
 
 真实值只填写到本地 `.env.local`。在 `config/agent.toml` 的 `active_profile` 中选择
-`gpt-responses` 或 `deepseek-v4-flash`。Profile 的 `credential_env` 决定读取哪个环境变量。
+网关启动时的默认模型。模型配置的 `credential_env` 决定读取哪个环境变量。
 
-配置优先级为：代码默认值 < 对应 TOML < 选定 dotenv 文件 < 进程环境变量 < 显式参数。
+| 配置 ID | 前端名称 | 凭据 | 视觉 |
+| --- | --- | --- | --- |
+| `gpt-responses` | GPT 5.6 Luna | `OPENAI_API_KEY` | 支持 |
+| `gpt-5.6-sol` | GPT 5.6 Sol | `OPENAI_API_KEY` | 支持 |
+| `gpt-5.6-terra` | GPT 5.6 Terra | `OPENAI_API_KEY` | 支持 |
+| `deepseek-v4-flash` | DeepSeek V4 Flash | `DEEPSEEK_API_KEY` | 仅文本 |
+| `deepseek-v4-pro` | DeepSeek V4 Pro | `DEEPSEEK_API_KEY` | 仅文本 |
+
+`deepseek-v4-pro` 是预留的 Responses 模型配置；在 DeepSeek 官方端点支持该模型的
+Responses 协议前，不要将它用于实际研究轮次。前端只允许选择已配置对应凭据的
+模型配置。
+
+对于明确支持环境覆盖的字段，优先级为：代码默认值 < 对应 TOML < 选定 dotenv 文件 <
+进程环境变量 < 显式参数。Agent 的稳定运行限制和模型配置行为以 TOML 为准；
+dotenv 只提供凭据、`PAGEINDEX_API_BASE_URL` 等支持的本机覆盖。
 完整规则见[运行环境](docs/backend-environment.md)。
 
 ## 启动完整系统
 
-### 一键启动完整 workspace
+### 一键启动完整工作区
 
-执行下面的脚本即可构建 React 前端，并启动 PageIndex Backend 与新的 Agent Gateway：
+执行下面的脚本即可构建 React 前端，并启动 PageIndex 后端与新的 Agent 网关：
 
 ```powershell
 pwsh -File .\scripts\start_agent_workspace.ps1
 ```
 
-默认访问新的 React workspace：`http://127.0.0.1:8501/`。PageIndex Backend
-监听 `http://127.0.0.1:8000`，由 Agent Gateway 使用。
+默认访问新的 React 工作区：`http://127.0.0.1:8501/`。PageIndex 后端
+监听 `http://127.0.0.1:8000`，由 Agent 网关使用。
 
 前端源码更新后，脚本会自动重新构建；若已经完成构建且需要跳过构建，可以执行：
 
@@ -125,12 +137,12 @@ pwsh -File .\scripts\start_agent_workspace.ps1
 pwsh -File .\scripts\start_agent_workspace.ps1 -SkipBuild
 ```
 
-PageIndex Backend 也可以单独启动，默认监听 `http://127.0.0.1:8000`：
+PageIndex 后端也可以单独启动，默认监听 `http://127.0.0.1:8000`：
 
 - OpenAPI：`http://127.0.0.1:8000/openapi.json`
 - Swagger UI：`http://127.0.0.1:8000/docs`
 
-Backend 启动脚本会先检查 `.env.local` 配置的本机 Ollama。若 Ollama 尚未运行，
+后端启动脚本会先检查 `.env.local` 配置的本机 Ollama。若 Ollama 尚未运行，
 脚本会在后台启动 `ollama serve` 并等待健康检查通过；已经运行的实例会直接复用。
 远程 Ollama 地址不会尝试启动本机进程。若需要禁用自动启动，可执行：
 
@@ -139,33 +151,55 @@ pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
 ```
 
 本次自动启动的 Ollama 日志写入 `.local/runtime/ollama/serve.log`，Ollama 默认不会
-随着 Backend 退出而关闭。
+随着后端退出而关闭。
 
 构建产物写入 `.local/artifacts/agent-workspace/`，依赖缓存写入 `.local/runtime/npm-cache/`。
-workspace launcher 会检查两个端口和 health 端点，并把日志写入 `.local/runtime/workspace/`。
+工作区启动器会检查两个端口和健康端点，并把日志写入 `.local/runtime/workspace/`。
+该命令会持续运行；按 `Ctrl+C` 时启动器会停止 Agent 网关和本次启动的后端。
 
-### 4. 使用网页研究
+### 使用网页研究
 
-1. 在左侧文档库上传 PDF 或 Markdown，或选择已有文档。
-2. 设置当前会话的 Research Scope。
-3. 点击“新建会话”创建会话。
-4. 输入问题并提交，观察搜索、阅读、视觉证据和整理答案等研究阶段。
-5. 点击回答脚注，在右侧检查文档、页码、行范围或页面资产。
-6. 研究失败时，在同一轮执行重试；暂停、继续和重写不会重复提交 command。
+1. 打开 `http://127.0.0.1:8501/`，创建或选择会话。
+2. 在左侧“文档与来源”上传 PDF 或 Markdown，再从顶部“选择研究范围”加入当前会话。
+3. 从顶部模型菜单选择下一轮使用的模型，并根据眼睛图标确认它是否支持视觉研究。
+4. 输入问题并提交，中间区显示当前研究动作，右侧研究轨迹显示按序号排列的公开过程。
+5. 点击回答引用，在右侧检查来源。PDF 会内嵌原始文件并跳转到引用页，Markdown 显示对应行范围。
+6. 研究失败或中断时使用重试；长时间任务也可暂停后在同一轮继续，或重写问题创建替代轮次。
 
-现有测试工作区和 Agent 数据库可以复用，避免在不需要时重复解析文档：
+桌面端可拖动右侧检查器左边界改变宽度，键盘聚焦该分隔线后也可使用方向键、
+`Home` 和 `End`。宽度保存在当前浏览器的本地存储中；移动端使用独立侧栏，不提供拖拽。
 
-- `PAGEINDEX_WORKSPACE` 指向 Backend 的文档、sidecar 和索引目录；
+### 文档与轮次状态
+
+- 上传一次接受一份 `.pdf`、`.md` 或 `.markdown` 文件，解析完成前会显示文件名和“正在上传”。
+- 单份删除和批量删除都需要确认。删除进行时，标题和各文档行会立即显示进度；失败时保留批量选择以便重试。
+- 每轮开始时冻结文档范围和文档版本。当工作区存在运行或暂停的轮次时，不能修改范围，也不能删除该范围内的文档。
+- 工作区同一时刻只执行一个研究轮次。模型选择不会改变正在执行的轮次，而是在下一轮开始时重建 Agent 并生效。
+- 前端中的待生效模型只存在于当前网关进程，不会改写 `config/agent.toml`；重启后重新使用 `active_profile`。
+
+### 会话与公开研究轨迹
+
+新轮次会读取当前会话的完整公开问答历史、已持久化的实体指代解析以及本轮冻结的文档范围。
+上一轮的内部工具过程不会重放给模型。当指代仍不能唯一解析时，Agent 会先请求澄清，而不是自行选择实体。
+完整公开历史超出当前模型的上下文容量时，该轮会明确返回 `context_capacity_exhausted`，不会静默丢弃早期轮次。
+
+研究轨迹合并 SSE 实时事件与持久化快照，并在轮次未结束时定期补拉，因此它与中间区的动作进度来自同一事件序列。
+它只显示研究目的、工具、位置、证据计数和错误等公开摘要，不暴露模型内部思维链。“导出”将当前轮次的脱敏事件写入
+`.local/agent-runs/trace-<turn_id>.json`。
+
+现有本地工作区和 Agent 数据库可以复用，避免在不需要时重复解析文档：
+
+- `PAGEINDEX_WORKSPACE` 指向后端的文档、附属文件和索引目录；
 - `.local/runtime/agent/agent.db` 保存 Agent 会话和研究记录；
-- `.local/runtime/sessions.sqlite3` 保存 Backend 的 HTTP 请求时间线和内部调试事件；
-- `.local/scratch/` 保存可重复生成的 Demo 输入和 UI 截图。
+- `.local/runtime/sessions.sqlite3` 保存后端的 HTTP 请求时间线和内部调试事件；
+- `.local/scratch/` 保存可重复生成的演示输入和界面截图。
 
 上面两个 SQLite 文件都是相对于项目根目录（从项目根目录启动时）的本地运行状态，
 彼此独立：`agent.db` 保存对话、研究轮次、消息、进度、结果和引用；
-`sessions.sqlite3` 保存 Backend 收到的请求、返回的响应、耗时、错误和解析器 LLM
-调用详情，用于定位一次请求中发生了什么。Backend 调试库按原始内容保存，不做脱敏，
-可能包含用户问题、文档内容、Prompt、Token 或其他凭据；不应提交 Git，也不应通过公网
-暴露。需要调整 Backend 调试库位置时，设置 `PAGEINDEX_SESSION_DB`；需要查询它时，
+`sessions.sqlite3` 保存后端收到的请求、返回的响应、耗时、错误和解析器 LLM
+调用详情，用于定位一次请求中发生了什么。后端调试库按原始内容保存，不做脱敏，
+可能包含用户问题、文档内容、提示词、token 或其他凭据；不应提交 Git，也不应通过公网
+暴露。需要调整后端调试库位置时，设置 `PAGEINDEX_SESSION_DB`；需要查询它时，
 设置 `PAGEINDEX_DEBUG_SESSIONS=true` 后使用 `/debug/sessions` 接口。除非需要重置状态，
 不要删除上述本地数据。
 
@@ -174,8 +208,8 @@ workspace launcher 会检查两个端口和 health 端点，并把日志写入 `
 项目将配置按生命周期分为三层：
 
 - `config/backend.toml`：可复现的解析、检索、重排和索引行为；
-- `config/agent.toml`：模型 Profile、Responses 协议、运行上限、重试和 Agent 数据库；
-- `.env.local`：密钥、服务地址、workspace 路径和硬件差异。
+- `config/agent.toml`：模型配置、Responses 协议、运行上限、重试和 Agent 数据库；
+- `.env.local`：密钥、服务地址、工作区路径和硬件差异。
 
 启动脚本默认读取 `.env.local`，也可以显式指定环境文件：
 
@@ -187,40 +221,34 @@ pwsh -File .\scripts\start_agent_workspace.ps1 -EnvFile .env.local
 `PAGEINDEX_ENV_FILE` 只由启动入口或进程环境提供，不能写入 dotenv 文件；指定的文件
 不存在时直接失败，不会静默回退到其他环境文件。
 
-## 验证与 UI 截图
+## 验证
 
-运行统一 workspace 检查：
+运行不含浏览器的统一工作区检查：
 
 ```powershell
-$env:UV_CACHE_DIR = ".local/runtime/uv-cache"
-$env:RUFF_CACHE_DIR = ".local/runtime/ruff-cache"
-$env:PYTHONDONTWRITEBYTECODE = "1"
-uv run --frozen --no-sync ruff check .
-uv run --frozen --no-sync pytest tests/
+pwsh -File .\scripts\verify_agent_workspace.ps1 -Reset -SkipBrowser
+```
+
+`-Reset` 只会重建 `.local/runtime/demo/` 和 `.local/scratch/agent-demo-inputs/` 下的可重生成验证数据，
+不会删除正式工作区或 Agent 会话库。如需运行 Playwright 浏览器验证，先安装 Chromium：
+
+```powershell
+$env:PLAYWRIGHT_BROWSERS_PATH = ".local/runtime/playwright-browsers"
+uv run --frozen --no-sync playwright install chromium
 pwsh -File .\scripts\verify_agent_workspace.ps1 -Reset
 ```
 
-准备可重复的 Demo 输入：
+准备可重复的演示输入：
 
 ```powershell
 uv run --frozen --no-sync python .\scripts\prepare_agent_demo_data.py
 ```
 
-需要进行真实模型验证时，先启动 Backend、Ollama 或对应远端模型，并在 `.env.local`
-中配置凭据。默认测试不访问真实模型 provider；真实 GPT 文本、GPT 视觉和 DeepSeek
+需要进行真实模型验证时，先启动后端、Ollama 或对应远端模型，并在 `.env.local`
+中配置凭据。默认测试不访问真实模型提供方；真实 GPT 文本、GPT 视觉和 DeepSeek
 验证应单独记录模型、端点和结果。
 
-只捕获当前 Agent 页面时，先在用户 Chrome 中打开 `http://127.0.0.1:8501`，并使用
-本地 CDP 端口 `9222` 启动 Chrome，然后执行：
-
-```powershell
-uv run --frozen --no-sync python .\scripts\capture_agent_ui.py
-```
-
-截图只允许来自精确的 Agent 页面，输出统一保存到 `.local/scratch/ui/`。也可以使用
-`--browser chromium` 启动隔离的 Chromium；该工具不会捕获其他网页。
-
-## HTTP API
+## HTTP 接口
 
 文档管理端点：
 
@@ -236,6 +264,7 @@ Agent 证据端点：
 ```text
 POST /agent/search
 GET  /agent/documents
+GET  /agent/documents/{doc_id}/source
 POST /agent/documents/descriptors
 POST /agent/nodes/descriptors
 POST /agent/tree/roots
@@ -259,8 +288,8 @@ POST /agent/evidence/rendered-pages
   -> 由调用方判断证据是否充分并生成答案
 ```
 
-请求与响应结构、分页、批量部分成功、错误码和 revision 规则见
-[HTTP API 文档](docs/backend-api.md)。
+请求与响应结构、分页、批量部分成功、错误码和文档版本规则见
+[HTTP 接口文档](docs/backend-api.md)。
 
 ## 客户端与 Python 接口
 
@@ -286,12 +315,12 @@ from index_tree import (
 )
 ```
 
-`Runtime` 管理一个 workspace 及其共享资源。跨进程或跨语言调用时，优先使用 HTTP API；
-嵌入同一 Python 进程时，可以使用公开的类型和 Service。
+`Runtime` 管理一个工作区及其共享资源。跨进程或跨语言调用时，优先使用 HTTP 接口；
+嵌入同一 Python 进程时，可以使用公开的类型和服务。
 
 ## 兼容入口与项目文档
 
-旧 Backend 兼容启动命令仍然保留：
+旧后端兼容启动命令仍然保留：
 
 ```powershell
 uv run --frozen uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
@@ -303,11 +332,12 @@ uv run --frozen uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1
 uv run --frozen pageindex-api
 ```
 
-旧的 `PAGEINDEX_AGENT_*` 环境覆盖项不属于新 Agent 的配置入口；新流程请使用
-`config/agent.toml` 的 Profile 和 `.env.local`。兼容规则与迁移说明见：
+`PAGEINDEX_AGENT_CONFIG` 可以选择另一份 Agent TOML；除这个启动选择项外，旧的
+`PAGEINDEX_AGENT_*` 行为覆盖项不属于新 Agent 配置入口。新流程请使用
+`config/agent.toml` 的模型配置和 `.env.local`。兼容规则与迁移说明见：
 
-- [HTTP API](docs/backend-api.md)
+- [HTTP 接口](docs/backend-api.md)
 - [运行环境](docs/backend-environment.md)
 - [安全策略](SECURITY.md)
 - [第三方声明](THIRD_PARTY_NOTICES.md)
-- [MIT License](LICENSE)
+- [MIT 许可证](LICENSE)
