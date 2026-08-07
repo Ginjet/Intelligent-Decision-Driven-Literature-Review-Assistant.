@@ -7,6 +7,9 @@ import {
   Check,
   ChevronDown,
   CircleAlert,
+  Cpu,
+  Eye,
+  EyeOff,
   FilePlus2,
   FileText,
   FolderOpen,
@@ -34,7 +37,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, useSearchParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, ApiError, commandId, type Citation, type Conversation, type Document, type Message, type ProgressEvent, type ResearchLocator, type Turn, type WorkspaceEvent } from "./lib/api";
+import { api, ApiError, commandId, type Citation, type Conversation, type Document, type Message, type ModelProfile, type ProgressEvent, type ResearchLocator, type Turn, type WorkspaceEvent } from "./lib/api";
 import { connectResearchStream } from "./lib/sse";
 import { progressEventFromWorkspaceEvent, progressFromEvents, useWorkspaceStore } from "./state/workspaceStore";
 import "./styles.css";
@@ -351,8 +354,77 @@ function WorkspaceHeader({ conversation, documents, onError, onRefresh }: { conv
   };
   return <header className="workspace-header">
     <div><p className="eyebrow">CURRENT WORKSPACE</p><h2>{conversation?.title ?? "研究工作台"}</h2></div>
-    {conversation && <div className="scope-control"><button className={`scope-button ${scope.length ? "has-scope" : ""}`} onClick={() => setShowDocs((value) => !value)} type="button"><BookOpen size={15} /><span>{scope.length ? `${scope.length} 个文档已纳入范围` : "选择研究范围"}</span><ChevronDown size={14} /></button>{showDocs && <div className="scope-menu" role="menu">{documents.length === 0 ? <div className="menu-empty">上传文档后在这里选择</div> : documents.map((document) => <label className="scope-option" key={document.docId}><input checked={scope.includes(document.docId)} onChange={() => void toggleDocument(document.docId)} type="checkbox" /><FileText size={15} /><span>{document.name}</span><small>{document.type.toUpperCase()}</small></label>)}</div>}</div>}
+    <div className="workspace-controls">
+      <ModelSwitcher onError={onError} />
+      {conversation && <div className="scope-control"><button className={`scope-button ${scope.length ? "has-scope" : ""}`} onClick={() => setShowDocs((value) => !value)} type="button"><BookOpen size={15} /><span>{scope.length ? `${scope.length} 个文档已纳入范围` : "选择研究范围"}</span><ChevronDown size={14} /></button>{showDocs && <div className="scope-menu" role="menu">{documents.length === 0 ? <div className="menu-empty">上传文档后在这里选择</div> : documents.map((document) => <label className="scope-option" key={document.docId}><input checked={scope.includes(document.docId)} onChange={() => void toggleDocument(document.docId)} type="checkbox" /><FileText size={15} /><span>{document.name}</span><small>{document.type.toUpperCase()}</small></label>)}</div>}</div>}
+    </div>
   </header>;
+}
+
+function ModelSwitcher({ onError }: { onError: (error: ApiError) => void }) {
+  const queryCache = useQueryClient();
+  const [isOpen, setIsOpen] = useState(false);
+  const models = useQuery({ queryKey: ["models"], queryFn: api.models });
+  const selectModel = useMutation({
+    mutationFn: api.selectModel,
+    onSuccess: (selection) => {
+      queryCache.setQueryData(["models"], selection);
+      setIsOpen(false);
+    },
+    onError: (cause) => onError(asApiError(cause)),
+  });
+  const selected = models.data?.items.find((item) => item.profileId === models.data?.selectedProfileId) ?? null;
+  const providers = useMemo(() => {
+    const values = new Map<string, ModelProfile[]>();
+    for (const item of models.data?.items ?? []) {
+      const group = item.provider === "deepseek" ? "DeepSeek" : "GPT 5.6";
+      values.set(group, [...(values.get(group) ?? []), item]);
+    }
+    return [...values.entries()];
+  }, [models.data?.items]);
+  const isPending = Boolean(models.data?.pendingProfileId);
+  return <div className="model-control">
+    <button
+      aria-expanded={isOpen}
+      aria-haspopup="listbox"
+      className={`model-button${isPending ? " has-pending" : ""}`}
+      disabled={models.isLoading || models.isError}
+      onClick={() => setIsOpen((value) => !value)}
+      type="button"
+    >
+      {selectModel.isPending ? <LoaderCircle className="spin" size={15} /> : <Settings2 size={15} />}
+      <span className="model-button-copy">
+        <strong>{selected?.displayName ?? (models.isLoading ? "正在读取模型" : "模型不可用")}</strong>
+        <small>{isPending ? "下一轮生效" : "当前模型"}</small>
+      </span>
+      {selected && <span className={`model-vision ${selected.capabilities.vision ? "is-enabled" : ""}`} title={selected.capabilities.vision ? "支持视觉研究" : "仅文本研究"}>{selected.capabilities.vision ? <Eye size={13} /> : <EyeOff size={13} />}</span>}
+      <ChevronDown size={14} />
+    </button>
+    {isOpen && <div className="model-menu" role="listbox" aria-label="选择下一轮研究模型">
+      {providers.map(([provider, items]) => <section className="model-provider" key={provider}>
+        <div className="model-provider-heading"><span>{provider}</span><span className="mono">{items.length}</span></div>
+        {items.map((item) => {
+          const isSelected = item.profileId === models.data?.selectedProfileId;
+          const disabled = item.credentialStatus !== "configured" || selectModel.isPending;
+          return <button
+            aria-selected={isSelected}
+            className={`model-option${isSelected ? " is-selected" : ""}`}
+            disabled={disabled}
+            key={item.profileId}
+            onClick={() => selectModel.mutate(item.profileId)}
+            role="option"
+            type="button"
+          >
+            <span className="model-option-icon"><Cpu size={15} /></span>
+            <span className="model-option-copy"><strong>{item.displayName}</strong><small>{item.capabilities.vision ? "文本 / 视觉" : "仅文本"}</small></span>
+            <span className={`model-option-capability ${item.capabilities.vision ? "is-vision" : ""}`}>{item.capabilities.vision ? <Eye size={13} /> : <EyeOff size={13} />}</span>
+            {isSelected && <Check size={15} />}
+          </button>;
+        })}
+      </section>)}
+      <div className="model-menu-status" aria-live="polite">{isPending ? "已选择，将在下一轮研究生效" : "模型在每轮研究开始时锁定"}</div>
+    </div>}
+  </div>;
 }
 
 function ResearchColumn({ conversationId, turns, isLoading, onError, onActive, onRefresh }: { conversationId: string; turns: Turn[]; isLoading: boolean; onError: (error: ApiError) => void; onActive: (turnId: string, attemptId: string) => void; onRefresh: () => void }) {

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from conftest import REVISION, FakeManagement, FakeResearch, make_repository, make_runtime
 from pageindex_agent.application import AgentApplicationService
+from pageindex_agent.config import AgentConfig, ModelProfile
 from pageindex_agent.domain import CitationSnapshot, DocumentSummary, TurnResult
 from pageindex_agent.gateway.app import create_app
 from pageindex_agent.ports import ProgressEvent
@@ -89,6 +90,109 @@ def _wait_for_status(client, turn_id, expected):
             return last
         time.sleep(0.02)
     raise AssertionError(f"turn did not reach {expected!r}: {last}")
+
+
+def _model_config(tmp_path) -> AgentConfig:
+    return AgentConfig(
+        active_profile="gpt-responses",
+        storage={"sqlite_path": tmp_path / "model-selection.db"},
+        profiles={
+            "gpt-responses": ModelProfile(
+                provider="openai",
+                model="gpt-5.6-luna",
+                credential_env="TEST_OPENAI_API_KEY",
+                vision=True,
+            ),
+            "deepseek-v4-flash": ModelProfile(
+                provider="deepseek",
+                model="deepseek-v4-flash",
+                base_url="https://api.deepseek.com",
+                credential_env="TEST_DEEPSEEK_API_KEY",
+                vision=False,
+            ),
+        },
+    )
+
+
+def test_model_selection_is_deferred_until_the_next_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setenv("TEST_DEEPSEEK_API_KEY", "test-deepseek-key")
+    repository = make_repository(tmp_path)
+    management = FakeManagement()
+    current_runner = PausableRunner()
+    current_service = AgentApplicationService(
+        repository,
+        management,
+        current_runner,
+        make_runtime(),
+        model_profile=_model_config(tmp_path).profile("gpt-responses"),
+    )
+    current_service.research_view = FakeResearch()
+    config = _model_config(tmp_path)
+    replacement = AgentApplicationService(
+        repository,
+        management,
+        GatewayRunner(),
+        make_runtime(),
+        model_profile=config.profile("deepseek-v4-flash"),
+    )
+    replacement.research_view = current_service.research_view
+    activated: list[str] = []
+
+    def build_replacement(next_config):
+        activated.append(next_config.active_profile)
+        replacement.model_profile = next_config.profile()
+        return replacement
+
+    monkeypatch.setattr("pageindex_agent.bootstrap.build_application", build_replacement)
+    app = create_app(application=current_service, config=config)
+    client = TestClient(app)
+    with client:
+        catalog = client.get("/api/v1/models").json()["data"]
+        assert catalog["activeProfileId"] == "gpt-responses"
+        assert catalog["pendingProfileId"] is None
+        assert {
+            item["model"]: item["capabilities"]["vision"]
+            for item in catalog["items"]
+        } == {"gpt-5.6-luna": True, "deepseek-v4-flash": False}
+
+        conversation_id = client.post(
+            "/api/v1/conversations", json={"title": "Model switch"}
+        ).json()["conversationId"]
+        client.put(
+            f"/api/v1/conversations/{conversation_id}/scope",
+            json={"docIds": ["doc_1"]},
+        )
+        first = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Use the current model", "commandId": "model_switch_first_001"},
+        ).json()
+        assert current_runner.started.wait(2)
+
+        scheduled = client.put(
+            "/api/v1/models/selection",
+            json={"profileId": "deepseek-v4-flash"},
+        ).json()
+        assert scheduled["status"] == "scheduled"
+        assert scheduled["data"]["activeProfileId"] == "gpt-responses"
+        assert scheduled["data"]["pendingProfileId"] == "deepseek-v4-flash"
+        assert scheduled["data"]["activeTurnId"] == first["turnId"]
+        assert app.state.application is current_service
+        assert activated == []
+
+        current_runner.release.set()
+        _wait_for_status(client, first["turnId"], "completed")
+        second = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Use DeepSeek now", "commandId": "model_switch_second_001"},
+        ).json()
+        _wait_for_status(client, second["turnId"], "completed")
+
+        assert activated == ["deepseek-v4-flash"]
+        assert app.state.application is replacement
+        assert app.state.config.active_profile == "deepseek-v4-flash"
+        assert app.state.pending_profile_id is None
+        assert client.get("/api/v1/models").json()["data"]["activeProfileId"] == "deepseek-v4-flash"
 
 
 def test_gateway_bootstrap_scope_and_idempotent_submit(tmp_path):

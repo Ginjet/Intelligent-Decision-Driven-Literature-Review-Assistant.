@@ -37,6 +37,10 @@ class BatchDocumentDeleteRequest(GatewayModel):
     document_ids: list[str] = Field(alias="documentIds", max_length=50)
 
 
+class ModelSelectionRequest(GatewayModel):
+    profile_id: str = Field(alias="profileId", min_length=1, max_length=100)
+
+
 class ErrorBody(GatewayModel):
     code: str
     message: str
@@ -189,6 +193,7 @@ __all__ = [
     "BatchDocumentDeleteRequest",
     "ErrorBody",
     "GatewayEnvelope",
+    "ModelSelectionRequest",
     "RenameRequest",
     "ScopeRequest",
     "SubmitRequest",

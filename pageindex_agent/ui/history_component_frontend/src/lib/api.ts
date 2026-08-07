@@ -116,6 +116,28 @@ export type Conversation = {
   activeStatus: "idle" | "running" | "paused" | string;
 };
 
+export type ModelProfile = {
+  profileId: string;
+  displayName: string;
+  provider: "openai" | "deepseek" | "openai-compatible";
+  model: string;
+  credentialStatus: "configured" | "missing";
+  capabilities: {
+    vision: boolean;
+    structuredOutput: boolean;
+    toolCalling: boolean;
+  };
+};
+
+export type ModelSelection = {
+  activeProfileId: string;
+  pendingProfileId: string | null;
+  selectedProfileId: string;
+  items: ModelProfile[];
+  appliesTo?: "next_turn";
+  activeTurnId?: string | null;
+};
+
 export type BootstrapData = {
   conversations: Conversation[];
   documents: Document[];
@@ -150,6 +172,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   bootstrap: () => request<BootstrapData>("/api/v1/bootstrap"),
+  models: () => request<ModelSelection>("/api/v1/models"),
+  selectModel: (profileId: string) => request<ModelSelection>("/api/v1/models/selection", { method: "PUT", body: JSON.stringify({ profileId }), headers: { "Content-Type": "application/json" } }),
   conversations: () => request<{ items: Conversation[] }>("/api/v1/conversations"),
   createConversation: (title = "New research") => request<Conversation>("/api/v1/conversations", { method: "POST", body: JSON.stringify({ title }), headers: { "Content-Type": "application/json" } }),
   renameConversation: (id: string, title: string) => request<Conversation>(`/api/v1/conversations/${id}`, { method: "PATCH", body: JSON.stringify({ title }), headers: { "Content-Type": "application/json" } }),

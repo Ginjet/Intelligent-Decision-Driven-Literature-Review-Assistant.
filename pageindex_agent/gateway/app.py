@@ -21,6 +21,7 @@ from .commands import run_idempotent
 from .dto import (
     BatchDocumentDeleteRequest,
     CommandRequest,
+    ModelSelectionRequest,
     RenameRequest,
     ScopeRequest,
     SubmitRequest,
@@ -42,6 +43,15 @@ class GatewayError(RuntimeError):
         self.message = message
         self.status_code = status_code
         self.details = details or {}
+
+
+_MODEL_DISPLAY_NAMES = {
+    "deepseek-v4-flash": "DeepSeek V4 Flash",
+    "deepseek-v4-pro": "DeepSeek V4 Pro",
+    "gpt-5.6-luna": "GPT 5.6 Luna",
+    "gpt-5.6-sol": "GPT 5.6 Sol",
+    "gpt-5.6-terra": "GPT 5.6 Terra",
+}
 
 
 def _frontend_root(value: str | Path | None) -> Path:
@@ -102,6 +112,88 @@ def _require_application(request: Request) -> AgentApplicationService:
     return application
 
 
+def _model_profile_payload(
+    config: AgentConfig,
+    profile_id: str,
+) -> dict[str, Any]:
+    profile = config.profile(profile_id)
+    try:
+        config.api_key(profile_id)
+        credential_status = "configured"
+    except Exception:
+        credential_status = "missing"
+    return {
+        "profileId": profile_id,
+        "displayName": _MODEL_DISPLAY_NAMES.get(profile.model, profile.model),
+        "provider": profile.provider,
+        "model": profile.model,
+        "credentialStatus": credential_status,
+        "capabilities": {
+            "vision": profile.vision,
+            "structuredOutput": profile.structured_output,
+            "toolCalling": profile.tool_calling,
+        },
+    }
+
+
+def _model_selection_payload(request: Request) -> dict[str, Any]:
+    config = getattr(request.app.state, "config", None)
+    if not isinstance(config, AgentConfig):
+        raise GatewayError(
+            "model_configuration_unavailable",
+            "Model profiles are not configured.",
+            status_code=503,
+        )
+    pending = getattr(request.app.state, "pending_profile_id", None)
+    if pending not in config.profiles:
+        pending = None
+    return {
+        "activeProfileId": config.active_profile,
+        "pendingProfileId": pending,
+        "selectedProfileId": pending or config.active_profile,
+        "items": [
+            _model_profile_payload(config, profile_id)
+            for profile_id in config.profiles
+        ],
+    }
+
+
+def _apply_pending_model(request: Request) -> AgentApplicationService:
+    current = _require_application(request)
+    config = getattr(request.app.state, "config", None)
+    pending = getattr(request.app.state, "pending_profile_id", None)
+    if not isinstance(config, AgentConfig) or not isinstance(pending, str):
+        return current
+    if pending == config.active_profile:
+        request.app.state.pending_profile_id = None
+        return current
+
+    next_config = config.model_copy(deep=True)
+    next_config.active_profile = pending
+    try:
+        next_config.api_key()
+        from ..bootstrap import build_application
+
+        replacement = build_application(next_config)
+    except Exception as exc:
+        raise GatewayError(
+            "model_activation_failed",
+            "The selected model could not be activated for this turn.",
+            status_code=503,
+            details={"profileId": pending, "reason": type(exc).__name__},
+        ) from exc
+
+    owned_current = bool(getattr(request.app.state, "owns_application", False))
+    request.app.state.application = replacement
+    request.app.state.config = next_config
+    request.app.state.pending_profile_id = None
+    request.app.state.bootstrap_error = None
+    request.app.state.owns_application = True
+    if owned_current:
+        current.close()
+    return replacement
+
+
 def _write_sse(event: dict[str, Any]) -> str:
     if "comment" in event:
         return ": keep-alive\n\n"
@@ -151,6 +243,7 @@ def _start_turn(request: Request, conversation_id: str, question: str, *, comman
     active = _active_turn(application)
     if active is not None:
         raise GatewayError("active_turn_conflict", "Only one research turn can run at a time.", status_code=409)
+    application = _apply_pending_model(request)
     conversation = application.get_conversation(conversation_id)
     question = question.strip()
     if not question:
@@ -290,14 +383,16 @@ def create_app(
         for thread in execution_threads:
             thread.join(timeout=5)
         event_store.close()
-        if getattr(app.state, "owns_application", False) and active_application is not None:
-            active_application.close()
+        current_application = getattr(app.state, "application", None)
+        if getattr(app.state, "owns_application", False) and current_application is not None:
+            current_application.close()
 
     app = FastAPI(title="PageIndex Agent Workspace", version="0.1.0", lifespan=lifespan)
     app.state.application = active_application
     app.state.owns_application = application is None and active_application is not None
     app.state.bootstrap_error = bootstrap_error
     app.state.config = active_config
+    app.state.pending_profile_id: str | None = None
     app.state.frontend_dir = frontend
     app.state.events = event_store
     app.state.execution_lock = RLock()
@@ -317,8 +412,61 @@ def create_app(
         return JSONResponse(status_code=error.status_code, content=failure_envelope(error.code, error.message, details=error.details))
 
     @app.get("/health")
-    def health() -> dict[str, Any]:
-        return _health(active_application, active_config, frontend, bootstrap_error)
+    def health(request: Request) -> dict[str, Any]:
+        return _health(
+            getattr(request.app.state, "application", None),
+            getattr(request.app.state, "config", None),
+            frontend,
+            getattr(request.app.state, "bootstrap_error", None),
+        )
+
+    @app.get("/api/v1/models")
+    def models(request: Request) -> dict[str, Any]:
+        return envelope(status="ready", data=_model_selection_payload(request))
+
+    @app.put("/api/v1/models/selection")
+    async def select_model(request: Request) -> dict[str, Any]:
+        service = _require_application(request)
+        config = getattr(request.app.state, "config", None)
+        if not isinstance(config, AgentConfig):
+            raise GatewayError(
+                "model_configuration_unavailable",
+                "Model profiles are not configured.",
+                status_code=503,
+            )
+        body = ModelSelectionRequest.model_validate(await request.json())
+        if body.profile_id not in config.profiles:
+            raise GatewayError(
+                "unknown_model_profile",
+                "The selected model profile is unavailable.",
+                status_code=404,
+                details={"profileId": body.profile_id},
+            )
+        try:
+            config.api_key(body.profile_id)
+        except Exception as exc:
+            raise GatewayError(
+                "model_credentials_missing",
+                "The selected model profile is missing its API credentials.",
+                status_code=503,
+                details={"profileId": body.profile_id},
+            ) from exc
+        active = _active_turn(service)
+        with request.app.state.execution_lock:
+            request.app.state.pending_profile_id = (
+                None if body.profile_id == config.active_profile else body.profile_id
+            )
+        payload = _model_selection_payload(request)
+        payload.update(
+            {
+                "appliesTo": "next_turn",
+                "activeTurnId": active[0] if active else None,
+            }
+        )
+        return envelope(
+            status="scheduled" if payload["pendingProfileId"] else "active",
+            data=payload,
+        )
 
     @app.get("/api/v1/bootstrap")
     def bootstrap(request: Request, conversation_id: str | None = Query(default=None, alias="conversationId")) -> dict[str, Any]:

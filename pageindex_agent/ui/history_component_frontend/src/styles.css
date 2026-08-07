@@ -95,6 +95,24 @@ textarea { resize: vertical; }
 .research-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; background: var(--canvas); }
 .workspace-header { display: flex; align-items: center; justify-content: space-between; gap: 18px; min-height: 78px; border-bottom: 1px solid var(--line); padding: 16px 32px; }
 .workspace-header h2 { margin: 4px 0 0; font-size: 22px; font-weight: 620; }
+.workspace-controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.model-control { position: relative; }
+.model-button { display: inline-flex; align-items: center; gap: 8px; min-width: 198px; min-height: 42px; border: 1px solid var(--line-dark); padding: 6px 8px; background: var(--paper); color: var(--ink); text-align: left; }
+.model-button.has-pending { border-color: var(--warning); }
+.model-button:hover:not(:disabled), .model-button[aria-expanded="true"] { border-color: var(--clay); }
+.model-button-copy, .model-option-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.model-button-copy strong, .model-option-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 650; }
+.model-button-copy small, .model-option-copy small { margin-top: 2px; color: var(--faint); font-size: 9px; }
+.model-vision, .model-option-capability { display: inline-grid; place-items: center; flex: 0 0 auto; color: var(--faint); }
+.model-vision.is-enabled, .model-option-capability.is-vision { color: var(--success); }
+.model-menu { position: absolute; z-index: 7; top: calc(100% + 8px); right: 0; width: 320px; max-height: min(520px, calc(100vh - 120px)); overflow-y: auto; border: 1px solid var(--line-dark); background: var(--paper); }
+.model-provider + .model-provider { border-top: 1px solid var(--line-dark); }
+.model-provider-heading { display: flex; align-items: center; justify-content: space-between; padding: 8px 11px; background: #f3f0e9; color: var(--muted); font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.model-option { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 52px; border: 0; border-top: 1px solid var(--line); padding: 8px 10px; background: transparent; color: var(--ink); text-align: left; }
+.model-option:hover:not(:disabled), .model-option.is-selected { background: var(--clay-soft); }
+.model-option.is-selected { box-shadow: inset 2px 0 0 var(--clay); }
+.model-option-icon { display: grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; border: 1px solid var(--line-dark); color: var(--muted); }
+.model-menu-status { border-top: 1px solid var(--line-dark); padding: 9px 11px; color: var(--muted); font-size: 10px; line-height: 1.4; }
 .scope-control { position: relative; }
 .scope-button { display: inline-flex; align-items: center; gap: 8px; max-width: 250px; min-height: 34px; border: 1px solid var(--line-dark); border-radius: 0; padding: 7px 9px; background: transparent; color: var(--muted); font-size: 12px; }
 .scope-button.has-scope { color: var(--ink); border-color: var(--clay); }
@@ -259,6 +277,8 @@ textarea { resize: vertical; }
   .research-column { height: 100%; }
   .workspace-header { min-height: 70px; padding: 13px 16px; }
   .workspace-header h2 { font-size: 18px; }
+  .workspace-controls { max-width: 66%; }
+  .model-button { min-width: 176px; }
   .scope-button { max-width: 190px; }
   .research-surface { padding: 0 16px 16px; }
   .turn-chapter h3 { font-size: 19px; }
@@ -269,7 +289,9 @@ textarea { resize: vertical; }
 @media (max-width: 500px) {
   .workspace-grid { min-height: calc(100vh - 50px); }
   .workspace-header { align-items: flex-start; flex-direction: column; gap: 10px; }
-  .scope-control, .scope-button { width: 100%; max-width: none; }
+  .workspace-controls { align-items: stretch; flex-direction: column; width: 100%; max-width: none; }
+  .model-control, .model-button, .scope-control, .scope-button { width: 100%; max-width: none; }
+  .model-menu { left: 0; right: auto; width: 100%; }
   .scope-menu { left: 0; right: auto; width: 100%; }
   .research-toolbar { min-height: 44px; }
   .turn-count { display: none; }
