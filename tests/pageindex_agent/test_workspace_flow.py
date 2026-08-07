@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from pageindex_agent.application import AgentApplicationService
 from pageindex_agent.domain import PublicFailure, TurnResult
 
@@ -15,44 +17,62 @@ class AnswerRunner:
         return TurnResult(outcome="answered", assistant_content="Answer [cite_001]", citations=[])
 
 
-def test_interrupted_turn_retries_as_new_turn(tmp_path):
+class FailOnceRunner(AnswerRunner):
+    def __init__(self):
+        super().__init__()
+        self.failed = False
+
+    def run(self, request, progress=None):
+        self.requests.append(request)
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("temporary provider failure")
+        return TurnResult(outcome="answered", assistant_content="Recovered answer", citations=[])
+
+
+def test_failed_attempt_recovers_in_the_same_turn(tmp_path):
     repository = make_repository(tmp_path)
     management = FakeManagement()
-    runner = AnswerRunner()
+    runner = FailOnceRunner()
     application = AgentApplicationService(repository, management, runner, make_runtime())
     conversation = application.create_conversation()
     application.set_scope(conversation.conversation_id, ["doc_1"])
-    old = repository.begin_turn(conversation.conversation_id, "old question", ["doc_1"])
-    assert application.startup() == 1
+    first = application.submit_turn(conversation.conversation_id, "old question")
+    assert isinstance(first, PublicFailure)
+    turn = repository.list_turns(conversation.conversation_id)[0]
+    source = repository.latest_attempt(turn.turn_id)
+    assert source is not None and source.status == "error"
 
-    result = application.retry_turn(old.turn_id)
+    result = application.retry_turn(turn.turn_id)
 
     assert isinstance(result, TurnResult)
     turns, messages = application.history(conversation.conversation_id)
-    assert [item.status for item in turns] == ["interrupted", "completed"]
-    assert turns[1].retry_of_turn_id == old.turn_id
-    assert [item.role for item in messages] == ["user", "user", "assistant"]
+    assert [item.status for item in turns] == ["completed"]
+    attempts = repository.list_attempts(turn.turn_id)
+    assert [item.status for item in attempts] == ["error", "completed"]
+    assert attempts[1].source_attempt_id == source.attempt_id
+    assert [item.role for item in messages] == ["user", "assistant"]
     repository.close()
 
 
-def test_retry_turn_is_idempotent_for_the_same_parent(tmp_path):
+def test_retry_turn_is_idempotent_for_the_same_attempt_source(tmp_path):
     repository = make_repository(tmp_path)
     management = FakeManagement()
     application = AgentApplicationService(
-        repository, management, AnswerRunner(), make_runtime()
+        repository, management, FailOnceRunner(), make_runtime()
     )
     conversation = application.create_conversation()
     application.set_scope(conversation.conversation_id, ["doc_1"])
-    old = repository.begin_turn(conversation.conversation_id, "old question", ["doc_1"])
-    application.startup()
+    application.submit_turn(conversation.conversation_id, "old question")
+    turn = repository.list_turns(conversation.conversation_id)[0]
 
-    first = application.retry_turn(old.turn_id)
-    duplicate = application.retry_turn(old.turn_id)
+    first = application.retry_turn(turn.turn_id)
+    with pytest.raises(ValueError):
+        application.retry_turn(turn.turn_id)
 
     assert isinstance(first, TurnResult)
-    assert isinstance(duplicate, PublicFailure)
-    assert duplicate.retryable is False
-    assert len(repository.list_turns(conversation.conversation_id)) == 2
+    assert len(repository.list_turns(conversation.conversation_id)) == 1
+    assert len(repository.list_attempts(turn.turn_id)) == 2
     repository.close()
 
 

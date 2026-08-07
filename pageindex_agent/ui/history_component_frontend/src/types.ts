@@ -27,6 +27,17 @@ export type Failure = {
   publicMessage: string;
 };
 
+export type Execution = {
+  attemptId: string | null;
+  attemptNumber: number | null;
+  publicStatus: "running" | "paused" | "recoverable_error" | "unrecoverable_error" | "completed";
+  primaryAction: "pause" | "continue" | "resume_from_checkpoint" | null;
+  checkpointAvailable: boolean;
+  status: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+};
+
 export type Turn = {
   turnId: string;
   conversationId: string;
@@ -37,6 +48,7 @@ export type Turn = {
   failure: Failure | null;
   progressEvents: ProgressEvent[];
   messages: Message[];
+  execution: Execution;
 };
 
 export type HistoryPayload = {

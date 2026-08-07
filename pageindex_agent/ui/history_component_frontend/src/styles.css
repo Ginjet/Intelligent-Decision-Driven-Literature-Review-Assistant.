@@ -135,7 +135,7 @@ textarea { resize: vertical; }
 .state-label { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11px; }
 .state-running .state-dot { animation: pulse 1.4s infinite; }
 .state-completed .state-dot { background: var(--success); }
-.state-failed .state-dot, .state-interrupted .state-dot { background: var(--danger); }
+.state-failed .state-dot, .state-interrupted .state-dot, .state-recoverable_error .state-dot, .state-unrecoverable_error .state-dot { background: var(--danger); }
 .state-paused .state-dot { background: var(--warning); }
 .chapter-stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .virtual-content { position: relative; width: 100%; }
@@ -148,7 +148,7 @@ textarea { resize: vertical; }
 .status-chip-running { border-color: var(--warning); color: var(--warning); }
 .status-chip-paused { border-color: var(--warning); color: var(--warning); }
 .status-chip-completed { border-color: var(--success); color: var(--success); }
-.status-chip-failed, .status-chip-interrupted { border-color: var(--danger); color: var(--danger); }
+.status-chip-failed, .status-chip-interrupted, .status-chip-recoverable_error, .status-chip-unrecoverable_error { border-color: var(--danger); color: var(--danger); }
 .turn-chapter h3 { margin: 15px 0 13px; font-size: 21px; font-weight: 560; line-height: 1.35; }
 .answer-body { color: var(--ink); font-family: Georgia, "Times New Roman", serif; font-size: 16px; line-height: 1.75; }
 .answer-body > :first-child { margin-top: 0; }

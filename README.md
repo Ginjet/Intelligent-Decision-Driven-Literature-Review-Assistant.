@@ -164,7 +164,7 @@ pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
 3. 从顶部模型菜单选择下一轮使用的模型，并根据眼睛图标确认它是否支持视觉研究。
 4. 输入问题并提交，中间区显示当前研究动作，右侧研究轨迹显示按序号排列的公开过程。
 5. 点击回答引用，在右侧检查来源。PDF 会内嵌原始文件并跳转到引用页，Markdown 显示对应行范围。
-6. 研究失败或中断时使用重试；长时间任务也可暂停后在同一轮继续，或重写问题创建替代轮次。
+6. 长时间任务可以停止，停止后显示“继续”；可恢复错误显示“从断点处恢复”。两种操作都在同一问题轮次下创建新的 Attempt，并从最近 checkpoint 继续。无法恢复的错误只保留安全错误说明和“重写”入口。
 
 桌面端可拖动右侧检查器左边界改变宽度，键盘聚焦该分隔线后也可使用方向键、
 `Home` 和 `End`。宽度保存在当前浏览器的本地存储中；移动端使用独立侧栏，不提供拖拽。
@@ -173,7 +173,7 @@ pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
 
 - 上传一次接受一份 `.pdf`、`.md` 或 `.markdown` 文件，解析完成前会显示文件名和“正在上传”。
 - 单份删除和批量删除都需要确认。删除进行时，标题和各文档行会立即显示进度；失败时保留批量选择以便重试。
-- 每轮开始时冻结文档范围和文档版本。当工作区存在运行或暂停的轮次时，不能修改范围，也不能删除该范围内的文档。
+- 每轮开始时冻结文档范围和文档版本。只有运行中的轮次会冻结范围和文档；停止后可继续、重写、删除会话或修改范围及文档。
 - 工作区同一时刻只执行一个研究轮次。模型选择不会改变正在执行的轮次，而是在下一轮开始时重建 Agent 并生效。
 - 前端中的待生效模型只存在于当前网关进程，不会改写 `config/agent.toml`；重启后重新使用 `active_profile`。
 
@@ -186,6 +186,8 @@ pwsh -File .\scripts\start_pageindex_backend.ps1 -NoAutoStartOllama
 研究轨迹合并 SSE 实时事件与持久化快照，并在轮次未结束时定期补拉，因此它与中间区的动作进度来自同一事件序列。
 它只显示研究目的、工具、位置、证据计数和错误等公开摘要，不暴露模型内部思维链。“导出”将当前轮次的脱敏事件写入
 `.local/agent-runs/trace-<turn_id>.json`。
+
+每次继续都会保留原 Attempt 的事件并切换到新的 Attempt SSE 流；旧 Attempt 在停止事务提交后失去写入资格，迟到的模型或工具结果不会出现在公开轨迹。开发时可在 `.local/runtime/logs/agent.log` 查看脱敏 traceback；该日志不会作为 API、SSE 或 Trace 的内容返回。
 
 现有本地工作区和 Agent 数据库可以复用，避免在不需要时重复解析文档：
 
@@ -237,6 +239,14 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".local/runtime/playwright-browsers"
 uv run --frozen --no-sync playwright install chromium
 pwsh -File .\scripts\verify_agent_workspace.ps1 -Reset
 ```
+
+统一验证会将每个阶段的命令、输出和退出码写入 `.local/runtime/verification/<timestamp>/`。需要验证已配置的正式模型能完成“取得证据、停止、新会话恢复、提交答案”路径时，显式提供文档与 profile：
+
+```powershell
+pwsh -File .\scripts\verify_agent_workspace.ps1 -SkipBrowser -LiveRecovery -Document reference/P06_Structural_Deep_Clustering_Network.pdf -Profile deepseek-v4-flash
+```
+
+该可选阶段不会记录密钥、完整模型载荷或隐藏推理；上游服务不可用时会保留 smoke 记录并以非零状态报告未知结果。
 
 准备可重复的演示输入：
 

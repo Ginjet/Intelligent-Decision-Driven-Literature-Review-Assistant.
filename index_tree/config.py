@@ -106,6 +106,7 @@ def _flatten_pageindex_config(values: Mapping[str, Any]) -> dict[str, Any]:
     section_prefixes = {
         "enrichment": {
             "model": "model",
+            "provider": "llm_provider",
             "base_url": "llm_base_url",
             "wire_api": "llm_wire_api",
             "reasoning_effort": "llm_reasoning_effort",
@@ -332,6 +333,7 @@ def _validate_search_values(values: dict[str, Any]) -> None:
 @dataclass(frozen=True, slots=True)
 class BackendSettings:
     model: str = ""
+    llm_provider: str = "auto"
     llm_base_url: str = ""
     llm_wire_api: str = "responses"
     llm_reasoning_effort: str = ""
@@ -404,12 +406,22 @@ class BackendSettings:
         values["model"] = _require_string(values, "model")
         for key in (
             "llm_base_url",
+            "llm_provider",
             "llm_wire_api",
             "llm_reasoning_effort",
             "llm_thinking",
             "llm_api_key_env",
         ):
             values[key] = _require_string(values, key)
+        values["llm_provider"] = values["llm_provider"].casefold()
+        if values["llm_provider"] not in {
+            "auto",
+            "deepseek",
+            "openai-compatible",
+        }:
+            raise ValueError(
+                "llm_provider must be one of ['auto', 'deepseek', 'openai-compatible']"
+            )
         if values["llm_wire_api"] not in {"chat_completions", "responses"}:
             raise ValueError(
                 "llm_wire_api must be 'chat_completions' or 'responses'"
@@ -450,6 +462,7 @@ class BackendSettings:
 
 _BACKEND_ENV_KEYS = {
     "model": ("PAGEINDEX_LLM_MODEL", "str"),
+    "llm_provider": ("PAGEINDEX_LLM_PROVIDER", "str"),
     "llm_base_url": ("PAGEINDEX_LLM_BASE_URL", "str"),
     "llm_wire_api": ("PAGEINDEX_LLM_WIRE_API", "str"),
     "llm_reasoning_effort": ("PAGEINDEX_LLM_REASONING_EFFORT", "str"),

@@ -17,6 +17,11 @@ config_version = 1
 # 默认值：空字符串。
 model = ""
 
+# 用途：声明增强 LLM 的 provider 能力集合，用于选择 DeepSeek 原生兼容规则。
+# 可选值：auto（按模型名或地址识别）、deepseek 或 openai-compatible。
+# 默认值：auto。
+provider = "auto"
+
 # 用途：指定增强 LLM 的 API 根地址。
 # 可选值：空字符串（使用 provider 默认地址）或 HTTP(S) API 根地址。
 # 默认值：空字符串。

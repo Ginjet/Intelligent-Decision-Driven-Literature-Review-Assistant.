@@ -19,13 +19,12 @@ import {
   MapPin,
   Menu,
   MoreHorizontal,
-  Pause,
   Pencil,
   Play,
   Plus,
-  RotateCcw,
   Send,
   Settings2,
+  Square,
   ShieldAlert,
   Sparkles,
   Target,
@@ -37,7 +36,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, useSearchParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, ApiError, commandId, type Citation, type Conversation, type Document, type Message, type ModelProfile, type ProgressEvent, type ResearchLocator, type Turn, type WorkspaceEvent } from "./lib/api";
+import { api, ApiError, commandId, type Citation, type Conversation, type Document, type ExecutionPublicStatus, type Message, type ModelProfile, type ProgressEvent, type ResearchLocator, type Turn, type WorkspaceEvent } from "./lib/api";
 import { connectResearchStream } from "./lib/sse";
 import { progressEventFromWorkspaceEvent, progressFromEvents, useWorkspaceStore } from "./state/workspaceStore";
 import "./styles.css";
@@ -46,10 +45,18 @@ const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 5_
 
 const STATUS_LABEL: Record<Turn["status"], string> = {
   running: "研究中",
-  paused: "已暂停",
+  paused: "已停止",
   completed: "已完成",
   failed: "需要重试",
   interrupted: "已中断",
+};
+
+const EXECUTION_STATUS_LABEL: Record<ExecutionPublicStatus, string> = {
+  running: "研究中",
+  paused: "已停止",
+  recoverable_error: "可从断点恢复",
+  unrecoverable_error: "无法恢复",
+  completed: "已完成",
 };
 
 const DEFAULT_INSPECTOR_WIDTH = 322;
@@ -118,6 +125,13 @@ function WorkspaceApp() {
   });
 
   useEffect(() => {
+    const active = turns.data?.items.findLast((turn) => turn.execution.publicStatus === "running");
+    if (active?.execution.attemptId && (activeTurnId !== active.turnId || activeAttemptId !== active.execution.attemptId)) {
+      setActive(active.turnId, active.execution.attemptId);
+    }
+  }, [activeAttemptId, activeTurnId, setActive, turns.data?.items]);
+
+  useEffect(() => {
     if (!conversationId && currentId) setConversationId(currentId);
     if (currentId && searchParams.get("conversationId") !== currentId) {
       setSearchParams((previous) => {
@@ -135,6 +149,7 @@ function WorkspaceApp() {
       (event) => {
         addEvent(event);
         if (["complete", "error", "paused"].includes(event.event)) {
+          setActive(null, null);
           void queryCache.invalidateQueries({ queryKey: ["turns"] });
           void queryCache.invalidateQueries({ queryKey: ["bootstrap"] });
         }
@@ -437,7 +452,7 @@ function ResearchColumn({ conversationId, turns, isLoading, onError, onActive, o
   const latest = turns.at(-1);
   const displayEvents = activeTurnId ? events : [];
   const hasTerminalEvent = events.some((event) => ["complete", "error", "paused"].includes(event.event));
-  const isLiveTurn = Boolean(activeTurnId && !hasTerminalEvent && (!activeTurn || activeTurn.status === "running"));
+  const isLiveTurn = Boolean(activeTurnId && !hasTerminalEvent && (!activeTurn || activeTurn.execution.publicStatus === "running"));
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
     if (!question.trim() || isSubmitting) return;
@@ -453,9 +468,11 @@ function ResearchColumn({ conversationId, turns, isLoading, onError, onActive, o
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && event.ctrlKey) { event.preventDefault(); void submit(); }
   };
-  const canAsk = !activeTurn || !["running", "paused"].includes(activeTurn.status);
+  const canAsk = activeTurnId === null || Boolean(
+    activeTurn && activeTurn.execution.publicStatus !== "running",
+  );
   return <div className="research-surface">
-    <div className="research-toolbar"><div><span className="section-kicker"><History size={13} />研究记录</span><span className="turn-count mono">{turns.length.toString().padStart(2, "0")} TURNS</span></div><div className="toolbar-right">{turns.length > 1 && <TurnNavigator turns={turns} />}{latest && <span className={`state-label state-${latest.status}`}><span className="state-dot" />{STATUS_LABEL[latest.status]}</span>}</div></div>
+    <div className="research-toolbar"><div><span className="section-kicker"><History size={13} />研究记录</span><span className="turn-count mono">{turns.length.toString().padStart(2, "0")} TURNS</span></div><div className="toolbar-right">{turns.length > 1 && <TurnNavigator turns={turns} />}{latest && <span className={`state-label state-${latest.execution.publicStatus}`}><span className="state-dot" />{EXECUTION_STATUS_LABEL[latest.execution.publicStatus]}</span>}</div></div>
     {isLoading ? <div className="loading-state"><LoaderCircle className="spin" size={22} /><span>正在读取研究记录</span></div> : turns.length === 0 ? <EmptyResearch /> : <ChapterStream turns={turns} liveEvents={isLiveTurn ? displayEvents : []} liveTurnId={isLiveTurn ? activeTurnId : null} onCitation={(citation) => useWorkspaceStore.getState().selectCitation(citation)} onError={onError} />}
     {selectedCitation && <div className="mobile-citation-context">检查器已打开：{selectedCitation.citationId}</div>}
     <form className="composer" onSubmit={(event) => void submit(event)}><div className="composer-label"><span>ASK THE WORKSPACE</span><span className="mono">{canAsk ? "READY" : "ACTIVE TURN"}</span></div><textarea aria-label="研究问题" disabled={!canAsk || isSubmitting} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleKeyDown} placeholder={canAsk ? "写下一个需要来源支持的问题…" : "当前研究完成后才能提交下一轮"} value={question} /><div className="composer-actions"><span className="composer-hint">{canAsk ? "Ctrl + Enter 提交" : "研究范围与当前轮次已冻结"}</span><button className="send-button" aria-label="提交研究问题" disabled={!canAsk || !question.trim() || isSubmitting} title="提交研究问题" type="submit">{isSubmitting ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></div></form>
@@ -484,24 +501,41 @@ function TurnChapter({ turn, liveEvents, liveTurnId, onCitation, onError }: { tu
   const queryCache = useQueryClient();
   const [rewriting, setRewriting] = useState(false);
   const [rewriteText, setRewriteText] = useState("");
+  const [pendingAction, setPendingAction] = useState<"pause" | "resume" | null>(null);
   const userMessage = turn.messages.find((message) => message.role === "user");
   const answer = turn.messages.find((message) => message.role === "assistant");
-  const attemptId = `attempt_${turn.turnId}_001`;
-  const command = async (action: "pause" | "resume" | "retry") => {
-    try { const result = await api.command(turn.turnId, attemptId, action, commandId(action)); if (result.turnId) useWorkspaceStore.getState().setActive(result.turnId, result.attemptId); await queryCache.invalidateQueries({ queryKey: ["turns"] }); }
+  const execution = turn.execution;
+  const isLiveChapter = turn.turnId === liveTurnId && execution.publicStatus === "running";
+  const command = async (action: "pause" | "resume") => {
+    if (!execution.attemptId || pendingAction) return;
+    setPendingAction(action);
+    try {
+      const result = await api.command(turn.turnId, execution.attemptId, action, commandId(action));
+      if (result.turnId && result.attemptId) useWorkspaceStore.getState().setActive(result.turnId, result.attemptId);
+      await queryCache.invalidateQueries({ queryKey: ["turns"] });
+    }
     catch (cause) { onError(asApiError(cause)); }
+    finally { setPendingAction(null); }
   };
   const rewrite = async () => {
     if (!rewriteText.trim()) return;
     try { const result = await api.rewrite(turn.turnId, rewriteText, commandId("rewrite")); setRewriting(false); setRewriteText(""); useWorkspaceStore.getState().setActive(result.turnId, result.attemptId); await queryCache.invalidateQueries({ queryKey: ["turns"] }); }
     catch (cause) { onError(asApiError(cause)); }
   };
-  return <article className={`turn-chapter turn-${turn.status}`} id={turn.turnId}>
-    <div className="chapter-meta"><span className="chapter-number">{String(turn.turnNumber).padStart(2, "0")}</span><span className="mono">{turn.startedAt.slice(0, 10)}</span><span className={`status-chip status-chip-${turn.status}`}>{STATUS_LABEL[turn.status]}</span>{turn.retryOfTurnId && <span className="mono">RETRY</span>}<span className="chapter-rule" /></div>
+  const action = execution.primaryAction;
+  const actionLabel = action === "pause"
+    ? pendingAction === "pause" ? "正在停止" : "停止"
+    : action === "continue"
+      ? pendingAction === "resume" ? "正在继续" : "继续"
+      : pendingAction === "resume" ? "正在恢复" : "从断点处恢复";
+  const actionIcon = pendingAction ? <LoaderCircle className="spin" size={14} /> : action === "pause" ? <Square size={14} /> : <Play size={14} />;
+  const failure = turn.failure ?? (execution.errorCode ? { failureCode: execution.errorCode, publicMessage: execution.errorMessage ?? "研究未能继续。", retryable: false } : null);
+  return <article className={`turn-chapter turn-${execution.publicStatus}`} id={turn.turnId}>
+    <div className="chapter-meta"><span className="chapter-number">{String(turn.turnNumber).padStart(2, "0")}</span><span className="mono">{turn.startedAt.slice(0, 10)}</span><span className={`status-chip status-chip-${execution.publicStatus}`}>{EXECUTION_STATUS_LABEL[execution.publicStatus]}</span>{execution.attemptNumber && <span className="mono">ATTEMPT {String(execution.attemptNumber).padStart(3, "0")}</span>}<span className="chapter-rule" /></div>
     <h3>{userMessage?.content ?? "问题内容不可用"}</h3>
-    {turn.turnId !== liveTurnId && turn.progressEvents.length > 0 && <details className="progress-details" open><summary><span><ChevronDown size={14} />研究过程</span><span className="mono">{turn.progressEvents.length} STEPS</span></summary><div className="activity-timeline">{turn.progressEvents.map((event, index) => <ProgressActivity event={event} key={`${turn.turnId}-${index}`} sequence={index + 1} compact />)}</div></details>}
-    {answer ? <div className="answer-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer.content}</ReactMarkdown>{answer.citations.length > 0 && <div className="citation-row">{answer.citations.map((citation) => <CitationButton citation={citation} key={citation.citationId} onClick={() => onCitation(citation)} />)}</div>}</div> : turn.failure ? <div className="failure-block" role="alert"><ShieldAlert size={17} /><div><strong>{turn.failure.failureCode}</strong><p>{turn.failure.publicMessage}</p></div></div> : turn.turnId === liveTurnId ? <ProgressStrip events={liveEvents} /> : null}
-    <div className="chapter-actions">{turn.status === "running" && <button className="text-button" onClick={() => void command("pause")} type="button"><Pause size={14} />暂停</button>}{turn.status === "paused" && <button className="text-button" onClick={() => void command("resume")} type="button"><Play size={14} />继续</button>}{["failed", "interrupted"].includes(turn.status) && turn.failure?.retryable && <button className="text-button" onClick={() => void command("retry")} type="button"><RotateCcw size={14} />新尝试</button>}{["paused", "failed", "interrupted", "completed"].includes(turn.status) && <button className="text-button" onClick={() => setRewriting((value) => !value)} type="button"><Pencil size={14} />重写</button>}</div>
+    {!isLiveChapter && turn.progressEvents.length > 0 && <details className="progress-details" open><summary><span><ChevronDown size={14} />研究过程</span><span className="mono">{turn.progressEvents.length} STEPS</span></summary><div className="activity-timeline">{turn.progressEvents.map((event, index) => <ProgressActivity event={event} key={`${turn.turnId}-${index}`} sequence={index + 1} compact />)}</div></details>}
+    {answer ? <div className="answer-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{answer.content}</ReactMarkdown>{answer.citations.length > 0 && <div className="citation-row">{answer.citations.map((citation) => <CitationButton citation={citation} key={citation.citationId} onClick={() => onCitation(citation)} />)}</div>}</div> : failure ? <div className="failure-block" role="alert"><ShieldAlert size={17} /><div><strong>{failure.failureCode}</strong><p>{failure.publicMessage}</p></div></div> : isLiveChapter ? <ProgressStrip events={liveEvents} /> : null}
+    <div className="chapter-actions">{action && <button className="text-button" disabled={Boolean(pendingAction)} onClick={() => void command(action === "pause" ? "pause" : "resume")} type="button">{actionIcon}{actionLabel}</button>}{execution.publicStatus !== "running" && <button className="text-button" disabled={Boolean(pendingAction)} onClick={() => setRewriting((value) => !value)} type="button"><Pencil size={14} />重写</button>}</div>
     {rewriting && <div className="rewrite-row"><textarea aria-label="重写问题" onChange={(event) => setRewriteText(event.target.value)} placeholder="改写这一轮的问题" value={rewriteText} /><button className="primary-button" disabled={!rewriteText.trim()} onClick={() => void rewrite()} type="button"><Send size={14} />提交重写</button></div>}
   </article>;
 }

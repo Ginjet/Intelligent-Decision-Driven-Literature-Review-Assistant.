@@ -8,11 +8,13 @@
 
 ## 1. 计划目标
 
-本计划要把现有“暂停后重跑整轮、失败后新建 Turn”的实现，改造成真正的同一 Turn 多 Attempt 断点恢复：研究状态在稳定边界写入 SQLite；用户暂停或执行失败后，系统创建新 Attempt，从最新有效 checkpoint 恢复语义状态，并让新的模型会话继续决策。
+本计划要把现有“停止后重跑整轮、失败后新建 Turn”的实现，改造成真正的同一 Turn 多 Attempt 断点恢复：研究状态在稳定边界写入 SQLite；用户停止或执行失败后，系统创建新 Attempt，从最新有效 checkpoint 恢复语义状态，并让新的模型会话继续决策。
+
+术语约定：前端按钮和公开文案使用“停止”，因为该操作会结束当前执行 Attempt；SQLite 内部仍使用 `paused` 作为可恢复停止态，以兼容断点恢复模型。只有 `running` Attempt 占用研究执行权。停止后可以继续、重写、删除会话、修改研究范围和修改文档，不应再触发 `active_turn_conflict`；旧线程返回的迟到结果必须因失去 Attempt 所有权而被丢弃。
 
 最终必须能够证明以下结论：
 
-1. 暂停立即生效，不等待正在进行的模型或工具请求返回。
+1. 停止立即生效，不等待正在进行的模型或工具请求返回。
 2. 已提交的 Ledger、Observation、证据、预算和逻辑操作键不会因恢复而丢失或重复。
 3. 继续或恢复总是在同一 Turn 下创建递增的新 Attempt，不复活旧 Attempt。
 4. checkpoint 不进入模型上下文；新 Attempt 使用原模型快照和新的 provider session，由模型基于正常研究语义决定下一步。
@@ -27,12 +29,12 @@
 ### 2.1 产品行为
 
 - `Turn` 始终表示同一个用户问题；首次执行和每次继续或恢复分别创建 `Attempt 001`、`Attempt 002` 等。
-- 手动暂停显示“继续”；可恢复错误显示“从断点处恢复”。两者调用同一个恢复命令，但文案按公开状态区分。
+- 运行中显示“停止”；停止后显示“继续”；可恢复错误显示“从断点处恢复”。停止和错误恢复调用同一个恢复命令，但文案按公开状态区分。
 - checkpoint 无效时不显示恢复操作；不自动从头重跑，也不降级成旧的 retry 流程。
 - 本次不提供“重新研究”、历史 checkpoint 选择、研究分支或同一 Turn 内切换模型。
 - 重写仍创建新 Turn，并保持现有公共历史隐藏语义。
 - 用户在前端切换模型仍只影响下一个新 Turn；恢复使用原 Turn 冻结的模型快照。
-- 暂停请求期间允许前端显示临时“正在暂停”，但数据库不增加 `pausing` 状态。
+- 停止请求期间允许前端显示临时“正在停止”，但数据库不增加 `stopping` 状态。
 
 ### 2.2 架构边界
 
@@ -41,7 +43,7 @@
 - checkpoint 是完整、有界的系统状态快照，不是事件溯源；公开 Trace 不能替代 checkpoint。
 - 不持久化 provider 原生 replay、旧 `call_id`、隐藏推理、完整请求响应、原始图片、完整 PDF、密钥或认证头。
 - 不引入任务队列、租约、心跳、分布式 worker、远程日志系统或通用持久化框架。
-- 不要求底层 HTTP 真正取消。暂停事务提交后，旧执行只需失去写入资格，迟到结果在进程内被丢弃。
+- 不要求底层 HTTP 真正取消。停止事务提交后，旧执行只需失去写入资格，迟到结果在进程内被丢弃。
 
 ### 2.3 系统与模型职责
 
@@ -49,7 +51,7 @@
 | --- | --- | --- |
 | 状态恢复 | 序列化、校验、持久化、恢复 Ledger、证据、预算和去重键 | 不参与读取或解释 checkpoint |
 | 恢复后的下一步 | 构造正常语义上下文和恢复尾部，创建新 session | 根据已有研究状态重新决定检索、阅读、收敛或提交答案 |
-| 暂停和竞态 | 原子状态转换、写入资格检查、迟到结果丢弃 | 无需等待或确认暂停 |
+| 停止和竞态 | 原子状态转换、写入资格检查、迟到结果丢弃 | 无需等待或确认停止 |
 | 终态校验 | 执行严格 Schema、Ledger、scope、revision、证据和引用校验，并返回全部错误 | 根据结构化错误修正提交内容 |
 | 自然语言推断 | 校验证据资格和 `claim_type`，不枚举措辞 | 生成符合语境的推断表达 |
 | 可恢复性 | 检查 checkpoint、协议、模型快照、revision、容量和依赖条件 | 恢复后完成语义研究，不充当系统兼容性裁判 |
@@ -65,7 +67,7 @@
 | Runner | `ResearchTurnRunner.run()` 每次创建新模型 session | `_run_function_loop()` 每次重新创建 `ResearchContext`；`pending_outputs`、replay 游标和修复计数只在内存 |
 | 预算与幂等 | `BudgetState` 已保存证据动作数、逻辑操作键、无进展状态和停止原因 | 状态未持久化；恢复会重新开始整轮 |
 | Gateway | 已有后台线程、命令回执、SSE 和 Trace | `_attempt_id()` 固定 `_001`；pause 是协作式轮询；resume 复活原 Attempt 并重跑整轮 |
-| 前端 | 已有暂停、继续、新尝试、重写操作和动态 SSE | Attempt ID 硬编码 `_001`；失败显示“新尝试”；无法表达 checkpoint 可恢复性 |
+| 前端 | 已有停止、继续、重写操作和动态 SSE | Attempt ID 硬编码 `_001`；失败显示“新尝试”；无法表达 checkpoint 可恢复性 |
 | 终态错误 | 当前 Attempt 可收到一个工具错误输出 | Pydantic 子错误被字符串化，校验阶段和字段路径丢失；最终统一成 `invalid_terminal_submission` |
 | Trace | 一次 `EventStore.append()` 会给 SSE 和 Trace 写入相同事件 ID | checkpoint/Attempt 状态与事件不在同一事务；历史研究过程仍使用独立 `progress_events_json` 投影 |
 | 日志 | provider 重试已有安全分类日志 | Gateway 泛化异常未记录 traceback；统一验证脚本没有阶段化失败日志合同 |
@@ -81,7 +83,7 @@
 2. Gateway 启动 `Attempt 001`；Runner 创建模型 session，并从初始 snapshot 构造 `ResearchContext`。
 3. 每次预算预留、工具结果提交、Ledger 修订或终态拒绝到达稳定边界时，Runner 通过窄回调请求保存 checkpoint。
 4. 仓储在同一事务中更新 Attempt 的 checkpoint 引用、最新 checkpoint 和必要的公开事件；提交后 EventStore 才向 SSE 订阅者广播该事件。
-5. 用户点击暂停时，仓储对当前活动 Attempt 执行 `running -> paused` 条件更新。事务先提交即立即成功，旧线程随即失去所有持久写入和公开事件发布资格。
+5. 用户点击停止时，仓储对当前活动 Attempt 执行 `running -> paused` 条件更新。事务先提交即立即成功，旧线程随即失去所有持久写入和公开事件发布资格。
 6. 迟到模型或工具结果只在内部诊断中记录脱敏 `late_result_discarded` 元数据，不保存正文，也不增加公开 Trace。
 7. 用户点击“继续”或“从断点处恢复”时，系统验证来源 Attempt 的最新 checkpoint；验证失败时不创建新 Attempt。
 8. 验证成功后，同一 Turn 创建递增的新 Attempt，复制原模型快照，恢复严格状态，创建新的 provider session，并由 LLM 从当前研究语义继续决策。
@@ -167,7 +169,7 @@
 5. finalization 进入、终态拒绝和安全结构化错误更新后；
 6. 合法终态或分类失败提交前。
 
-暂停后旧线程可以继续占用内存直到请求返回，但所有 checkpoint、公开事件、进度投影和终态写入必须先通过 Attempt 所有权检查。失去所有权时抛出内部控制异常并安静结束，不把迟到正文带入日志。
+停止后旧线程可以继续占用内存直到请求返回，但所有 checkpoint、公开事件、进度投影和终态写入必须先通过 Attempt 所有权检查。失去所有权时抛出内部控制异常并安静结束，不把迟到正文带入日志。
 
 恢复时 `configure_turn()` 仍接收正常的 `context.model_context()`。新的动态尾部只描述恢复原因、上一条安全错误和下一步协议约束；不得传入 checkpoint ID、摘要、数据库字段、事件序号、旧 `call_id` 或 provider replay。
 
@@ -235,7 +237,7 @@ Turn DTO 增加一个服务端派生的执行视图：
 | --- | --- | --- | --- |
 | S1 可序列化研究状态探针 | 真实 Runner 状态可以保存、恢复，并生成语义等价的下一次模型输入 | 无 | 现有功能保持可运行，恢复能力由确定性探针证明 |
 | S2 SQLite checkpoint 与多 Attempt | checkpoint 真实写入、关闭数据库后重开；同一 Turn 可创建递增 Attempt | S1 | 正常研究路径继续工作，后端具备恢复事实来源 |
-| S3 立即暂停与统一恢复 | 暂停立即生效；继续/错误恢复从 checkpoint 创建新 Attempt；前端提供正确按钮 | S2 | 用户可完成暂停、继续和从错误断点恢复 |
+| S3 立即停止与统一恢复 | 停止立即生效；继续/错误恢复从 checkpoint 创建新 Attempt；前端提供正确按钮 | S2 | 用户可完成停止、继续和从错误断点恢复 |
 | S4 终态修复、统一 Trace 与日志 | 模型看到全部终态子错误；左右事件一一对应；开发日志保留脱敏 traceback | S3 | 故障可诊断，终态中断可继续修复 |
 | S5 统一验收与真实模型 smoke | 自动化、定向故障和真实模型恢复证据形成统一结论 | S1-S4 | 可以按成功、部分成功、失败或未知交付 |
 
@@ -365,11 +367,11 @@ uv run --frozen --no-sync pytest tests/pageindex_agent/test_checkpoint_store.py 
 
 建议提交：`持久化研究检查点和多次尝试`
 
-## 9. 切片 S3：立即暂停、迟到结果隔离与统一恢复入口
+## 9. 切片 S3：立即停止、迟到结果隔离与统一恢复入口
 
 ### 9.1 用户场景和演示结论
 
-场景一：LLM 请求进行中点击暂停，API 立即返回已暂停；请求稍后返回也不改变页面和公开 Trace。点击“继续”后在同一 Turn 创建新 Attempt 并接着研究。
+场景一：LLM 请求进行中点击停止，API 立即返回已停止；请求稍后返回也不改变页面和公开 Trace。点击“继续”后在同一 Turn 创建新 Attempt 并接着研究。
 
 场景二：provider、PageIndex 或研究协议错误中断后，页面显示“从断点处恢复”。依赖恢复后点击按钮，从最新 checkpoint 继续，不重新执行已完成研究。
 
@@ -390,13 +392,13 @@ uv run --frozen --no-sync pytest tests/pageindex_agent/test_checkpoint_store.py 
 任务：
 
 1. 删除固定 `_attempt_id(turn_id) -> _001` 假设，所有读取、SSE、Trace 和命令均查真实 Attempt。
-2. pause 命令直接执行 SQLite CAS 事务并返回 `paused`，不等待 Runner 抛出 `PauseRequested`。
+2. stop（兼容现有 pause 路由）命令直接执行 SQLite CAS 事务并返回停止结果，不等待 Runner 抛出 `PauseRequested`。
 3. 所有 Runner 回调、工具完成点、进度事件和终态提交前检查 Attempt 所有权。
 4. 失去所有权后只记录脱敏 `late_result_discarded` 内部事件，丢弃结果正文和未开始调用。
 5. resume 命令同时服务手动继续和错误恢复；先完整校验来源 checkpoint，再原子创建新 Attempt。
 6. 保留命令回执幂等，并以数据库唯一约束处理不同 command ID 的并发恢复。
 7. 预检失败保持来源状态和 checkpoint，不创建空 Attempt。
-8. 移除旧 retry 创建新 Turn 的主流程；重写流程保持不变。
+8. 移除旧 retry 创建新 Turn 的主流程；重写流程保持不变，并且停止态重写不得被全局活动 Turn 检查阻塞。
 
 ### 9.3 前端实施任务
 
@@ -411,10 +413,10 @@ uv run --frozen --no-sync pytest tests/pageindex_agent/test_checkpoint_store.py 
 任务：
 
 1. 使用 Turn 执行视图中的真实 Attempt ID、公开状态和主操作。
-2. `running` 显示“暂停”，`paused` 显示“继续”，`recoverable_error` 显示“从断点处恢复”。
+2. `running` 显示“停止”，`paused` 显示“已停止/继续”，`recoverable_error` 显示“从断点处恢复”。
 3. `unrecoverable_error` 不显示恢复按钮，但保留安全错误说明和重写入口。
 4. 删除“新尝试”按钮，避免与断点恢复重复。
-5. pause 请求中显示“正在暂停”；resume 请求中按来源显示“正在继续”或“正在恢复”，禁用重复点击。
+5. stop 请求中显示“正在停止”；resume 请求中按来源显示“正在继续”或“正在恢复”，禁用重复点击。
 6. resume 成功后立即清理旧 Attempt 的 live events、切换活动 Attempt 和 SSE，再刷新 Turn/Trace 查询。
 7. 页面重载后从 API 恢复最新 Attempt 和活动状态，不依赖内存 store 猜测。
 
@@ -441,15 +443,15 @@ npm run build
 
 ### 9.5 人工 smoke
 
-在浏览器中分别于“模型调用中”和“页面读取中”点击暂停，确认按钮立即变为“继续”；等待原请求完成，页面仍保持暂停。点击继续后确认同一问题下出现新 Attempt，已获得证据和预算不回退。
+在浏览器中分别于“模型调用中”和“页面读取中”点击停止，确认按钮立即变为“继续”；等待原请求完成，页面仍保持已停止。点击继续后确认同一问题下出现新 Attempt，已获得证据和预算不回退。停止后提交重写、删除会话和修改范围也必须成功，不得出现 `active_turn_conflict`。
 
 ### 9.6 退出条件与提交点
 
-- 暂停事务提交后，不得再出现旧 Attempt 的公开 evidence、answer、complete 或 error 事件。
+- 停止事务提交后，不得再出现旧 Attempt 的公开 evidence、answer、complete 或 error 事件。
 - 继续和错误恢复均创建新 Attempt，不复活旧 Attempt。
 - 页面不再出现“新尝试”或硬编码 `_001`。
 
-建议提交：`实现立即暂停和断点继续`
+建议提交：`实现立即停止和断点继续`
 
 ## 10. 切片 S4：终态修复、统一 Trace 与开发日志
 
@@ -554,8 +556,8 @@ npm run build
 2. 确定性 fixture 写入 `.local/scratch/`；pytest、uv、npm、Playwright 和日志进入 `.local/runtime/`；构建产物进入 `.local/artifacts/`。
 3. 任一阶段失败立即返回非零状态，同时保留失败阶段日志。
 4. 增加恢复功能测试：真实业务 SQLite、真实 API/SSE、真实 Runner、scripted model、确定性 PageIndex transport。
-5. 只在四个关键边界做故障注入：暂停事务前后、checkpoint 后/SSE 前、终态拒绝后、并发 resume。
-6. 扩展真实 smoke 支持在获得证据事件后暂停或受控中断，关闭并重建应用，使用新 provider session 恢复并形成合法答案。
+5. 只在四个关键边界做故障注入：停止事务前后、checkpoint 后/SSE 前、终态拒绝后、并发 resume。
+6. 扩展真实 smoke 支持在获得证据事件后停止或受控中断，关闭并重建应用，使用新 provider session 恢复并形成合法答案。
 7. smoke 记录 profile、模型、Attempt 链、checkpoint 摘要状态、安全 usage、答案状态和引用；不记录密钥、隐藏推理或完整 provider 载荷。
 8. 用户文档统一使用中文说明继续、从断点恢复、日志位置和验证命令；Spec 和 Plan 不作为实施后的用户手册重复维护。
 
@@ -612,8 +614,8 @@ powershell -ExecutionPolicy Bypass -File scripts/verify_agent_workspace.ps1 -Res
 | Spec 场景 | 主要切片 | 自动化证据 |
 | --- | --- | --- |
 | 1. 首次研究正常完成 | S2 | 初始 Turn/Attempt 集成测试及既有回归 |
-| 2. 模型调用中立即暂停 | S3 | 阻塞 session + pause CAS 测试 |
-| 3. 工具调用中暂停且预算不重复 | S3 | 阻塞 PageIndex transport + 预算断言 |
+| 2. 模型调用中立即停止 | S3 | 阻塞 session + pause CAS 测试 |
+| 3. 工具调用中停止且预算不重复 | S3 | 阻塞 PageIndex transport + 预算断言 |
 | 4. 同一 Turn 新 Attempt 继续 | S2、S3 | SQLite Attempt 链 + Gateway resume |
 | 5. 临时依赖错误恢复 | S3 | 预检失败不建 Attempt、恢复后成功 |
 | 6. Gateway 重启恢复 | S2 | 真实数据库关闭/重开测试 |
@@ -636,7 +638,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify_agent_workspace.ps1 -Res
 
 1. `实现可序列化研究检查点状态`
 2. `持久化研究检查点和多次尝试`
-3. `实现立即暂停和断点继续`
+3. `实现立即停止和断点继续`
 4. `完善终态错误和统一研究追踪`
 5. `补齐断点恢复端到端验证`
 
@@ -648,20 +650,20 @@ powershell -ExecutionPolicy Bypass -File scripts/verify_agent_workspace.ps1 -Res
 
 1. **快照遗漏真实状态**：会导致恢复后重复计费、证据丢失或错误终态。S1 必须先证明完整往返。
 2. **状态和事件跨连接提交**：会导致页面与 checkpoint 不一致。S2/S4 必须把 canonical event 写入同一仓储事务，广播放在提交后。
-3. **暂停后的隐式写入**：工具或日志回调可能绕过 Gateway。S3 必须覆盖所有持久写入和公开事件出口。
+3. **停止后的隐式写入**：工具或日志回调可能绕过 Gateway。S3 必须覆盖所有持久写入和公开事件出口。
 4. **模型快照无法重建 session**：当前 Application 持有单一 Runner。S2 必须先完成按快照创建 session，再开放恢复 API。
 5. **checkpoint 体积失控**：Observation、ResultSet 或视觉数据可能膨胀。S1 必须建立字段和总字节上限，并排除附件。
 6. **结构化错误泄漏原始输入**：Pydantic 默认错误可能包含 input/context。S4 必须只映射白名单字段。
 7. **旧数据迁移误判可恢复**：旧 Turn 没有可信 checkpoint。迁移只保证可读，不补造恢复资格。
 
-### 14.2 必须暂停并重新评估的情况
+### 14.2 必须停止并重新评估的情况
 
 - 无法在不保存 provider replay 或原始图片的前提下恢复关键研究语义；
 - snapshot 在合理上限内无法容纳当前一次正常研究；
 - 原模型快照不能在现有配置中稳定重建 session，需要改变“同一 Turn 不切模型”的产品合同；
 - 需要修改 PageIndex 公共 API 或把 Agent 状态写入 PageIndex 才能继续；
 - 正式 provider 无法接受严格 object 工具 Schema，需要放宽已确认协议；
-- 为实现暂停必须引入任务队列、分布式租约或底层强制取消。
+- 为实现停止必须引入任务队列、分布式租约或底层强制取消。
 
 以上情况会改变已确认 Spec 或显著扩大工程范围，不能在实现中自行假设。
 
@@ -672,7 +674,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify_agent_workspace.ps1 -Res
 - 研究状态由严格、有界、版本化的快照真实往返；
 - SQLite 保留每个 Attempt 的最后稳定 checkpoint，进程重启后可恢复；
 - 同一 Turn 支持递增 Attempt，旧 Attempt 和事件链保留；
-- 暂停立即生效，迟到结果无法写入状态或公开 Trace；
+- 停止立即生效，迟到结果无法写入状态或公开 Trace；
 - 继续和错误恢复均从最新 checkpoint 创建新 Attempt，不从头重跑；
 - 恢复使用原模型快照、新 provider session 和正常语义上下文；
 - 终态校验返回全部最小结构化错误，所有模型函数 Schema 根为严格 object；

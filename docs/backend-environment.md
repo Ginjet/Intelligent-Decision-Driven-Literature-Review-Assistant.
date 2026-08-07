@@ -111,9 +111,11 @@ pwsh -File scripts/start_pageindex_backend.ps1 -NoAutoStartOllama
 DeepSeek 配置会按仅文本能力校验，不能启用视觉附件。当研究动作需要视觉证据时，GPT 配置可以接收
 渲染后的 PDF 页面或提取资产。
 
-在 React 工作区中更换模型时，新选择会排期到下一个研究轮次。已在运行或暂停的轮次保留原模型快照。
+在 React 工作区中更换模型时，新选择会排期到下一个研究轮次。已在运行或已停止的轮次保留原模型快照。
 下一轮开始时，网关会使用选定配置重建 Agent，然后清除待生效选择。运行时选择不会改写
 `config/agent.toml`；重启网关后会恢复文件中的 `active_profile`。
+
+每个用户问题由一个 Turn 表示。首次执行与每次“继续”或“从断点处恢复”分别创建递增的 Attempt；恢复始终使用该 Turn 冻结的模型快照，而不是当前菜单中的待生效模型。运行、已停止、可恢复错误和不可恢复错误均由服务端执行视图派生，前端不自行构造 Attempt ID。语义 checkpoint、Attempt 链和公开 Trace 保存于 Agent 数据库；本地诊断日志写入 `.local/runtime/logs/agent.log`，其中 traceback 会脱敏配置中可识别的凭据。
 
 `deepseek-v4-pro` 配置为 DeepSeek 未来的 Responses 支持预留。在 DeepSeek 官方端点允许该模型
 通过 Responses API 调用之前，选中该配置不代表研究轮次能够完成。
@@ -216,9 +218,16 @@ PAGEINDEX_OLLAMA_BASE_URL
 提供方凭据应保存在选定的本地环境文件或进程环境中。永远不要提交已填充的 dotenv 文件、API Key、
 访问令牌、包含凭据的私有模型 URL 或本地缓存路径。
 
-旧版/进程级增强覆盖项包括 `PAGEINDEX_LLM_MODEL`、`PAGEINDEX_LLM_BASE_URL`、
+旧版/进程级增强覆盖项包括 `PAGEINDEX_LLM_MODEL`、`PAGEINDEX_LLM_PROVIDER`、`PAGEINDEX_LLM_BASE_URL`、
 `PAGEINDEX_LLM_WIRE_API`、`PAGEINDEX_LLM_REASONING_EFFORT`、`PAGEINDEX_LLM_THINKING`、
 `PAGEINDEX_LLM_STORE`、`PAGEINDEX_LLM_TIMEOUT` 和 `PAGEINDEX_LLM_API_KEY_ENV`。
+
+DeepSeek 增强请求会按官方协议投影：`chat_completions` 使用
+`response_format={"type":"json_object"}`，并确保 user prompt 含有 `json` 和 JSON 示例；
+`responses` 使用 `text.format` 的 JSON Schema，并省略 DeepSeek 不支持的 `store` 参数。
+两条路径都设置有限的输出 token 上限，并把空内容或达到上限的响应作为可重试失败处理。
+`llm_provider=auto` 会按 `deepseek` 模型名或 `api.deepseek.com` 地址识别 DeepSeek；
+代理转发 DeepSeek 时请显式设置 `provider = "deepseek"` 或 `PAGEINDEX_LLM_PROVIDER=deepseek`。
 
 正式 Agent 的模型选择和传输使用 `config/agent.toml` 中的配置。语境解析、研究动作、协议修复和最终答案生成
 都使用当前配置的 `base_url` 和 `credential_env`；Agent 一侧不存在独立的 LLM 端点或密钥。

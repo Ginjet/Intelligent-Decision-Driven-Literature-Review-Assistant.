@@ -11,6 +11,10 @@ from contextlib import nullcontext
 
 from .context_resolution import fallback_resolve_context, validate_resolved_context
 from .domain import ResolvedTurnContext
+from .infrastructure.checkpoint_store import restore_checkpoint
+from .research.checkpoint import RecoveryContext, ResearchCheckpointState, restore_context, snapshot_context
+from .research.state import ResearchContext
+from .diagnostics import log_exception
 from .trace import bind_agent_trace, bind_backend_trace, record_agent_event
 
 
@@ -18,8 +22,53 @@ class PauseRequested(RuntimeError):
     """Internal control flow used to stop a cooperative research run."""
 
 
+class AttemptOwnershipLost(RuntimeError):
+    """A late result no longer belongs to the active Attempt."""
+
+
+class _AttemptHooks:
+    def __init__(self, application: "AgentApplicationService", turn_id: str, attempt_id: str, attempt: Any) -> None:
+        self.application = application
+        self.turn_id = turn_id
+        self.attempt_id = attempt_id
+        self.attempt = attempt
+        self.last_checkpoint: Any | None = None
+
+    def assert_attempt_active(self, stage: str) -> None:
+        current = self.application.repository.get_attempt(self.attempt_id)
+        if current is None or current.status != "running":
+            record_agent_event(
+                "agent.late_result_discarded",
+                payload={"attempt_id": self.attempt_id, "stage": stage, "reason": "attempt_not_running"},
+            )
+            raise AttemptOwnershipLost(self.attempt_id)
+
+    def commit_checkpoint(self, boundary: str, context: Any) -> None:
+        self.assert_attempt_active(boundary)
+        checkpoint = snapshot_context(
+            context,
+            {
+                "attempt_id": self.attempt_id,
+                "source_attempt_id": self.attempt.source_attempt_id,
+                "recovery_reason": self.attempt.resume_reason,
+                "profile_snapshot": self.attempt.profile_snapshot,
+                "protocol_fingerprint": self.attempt.protocol_fingerprint,
+            },
+        )
+        self.last_checkpoint = self.application.repository.commit_stable_checkpoint(
+            self.attempt_id,
+            checkpoint.model_dump(mode="json"),
+            revision_fingerprint=context.scope_fingerprint,
+            boundary=boundary,
+        )
+
+    def record_internal_event(self, kind: str, metadata: Mapping[str, Any]) -> None:
+        safe = {str(key): value for key, value in metadata.items() if str(key) not in {"content", "result", "data_base64"}}
+        record_agent_event(f"agent.internal.{kind}", payload={"attempt_id": self.attempt_id, **safe})
+
+
 class AgentApplicationService:
-    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any, trace_store: Any | None = None, model_profile: Any | None = None, context_resolver: Callable[..., ResolvedTurnContext] | None = None):
+    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any, trace_store: Any | None = None, model_profile: Any | None = None, context_resolver: Callable[..., ResolvedTurnContext] | None = None, runner_factory: Callable[[Mapping[str, Any]], TurnRunner] | None = None):
         self.repository = repository
         self.management = management
         self.runner = runner
@@ -27,9 +76,11 @@ class AgentApplicationService:
         self.trace_store = trace_store
         self.model_profile = model_profile
         self.context_resolver = context_resolver
+        self.runner_factory = runner_factory
 
     def startup(self) -> int:
-        return self.repository.mark_running_interrupted()
+        mark = getattr(self.repository, "mark_running_attempts_interrupted", None)
+        return mark() if callable(mark) else self.repository.mark_running_interrupted()
 
     def close(self) -> None:
         close = getattr(self.management, "close", None)
@@ -147,7 +198,30 @@ class AgentApplicationService:
             raise ValueError("Question cannot be empty")
         if not conversation.scope_doc_ids:
             raise ValueError("Select at least one document before asking a question.")
+        profile_snapshot = (
+            self.model_profile.model_dump(mode="json")
+            if callable(getattr(self.model_profile, "model_dump", None))
+            else dict(getattr(self.model_profile, "__dict__", {}) or {})
+        )
+        begin_with_attempt = getattr(self.repository, "begin_turn_with_attempt", None)
+        if callable(begin_with_attempt):
+            turn, attempt = begin_with_attempt(
+                conversation_id,
+                question,
+                conversation.scope_doc_ids,
+                retry_of_turn_id=retry_of_turn_id,
+                profile_snapshot=profile_snapshot,
+                protocol_fingerprint=str(getattr(self.model_profile, "tool_schema_version", "unconfigured")),
+                initial_checkpoint={
+                    "turn_id": f"pending:{conversation_id}",
+                    "scope_doc_ids": list(conversation.scope_doc_ids),
+                },
+            )
+            return self.execute_attempt(turn.turn_id, attempt.attempt_id, progress)
         turn = self.repository.begin_turn(conversation_id, question, conversation.scope_doc_ids, retry_of_turn_id)
+        create_attempt = getattr(self.repository, "create_attempt", None)
+        if callable(create_attempt):
+            create_attempt(f"attempt_{turn.turn_id}_001", turn.turn_id, profile_snapshot=profile_snapshot)
         return self.execute_turn(turn.turn_id, progress)
 
     def execute_turn(
@@ -162,14 +236,129 @@ class AgentApplicationService:
         turn = self.repository.get_turn(turn_id)
         if turn is None:
             raise KeyError(turn_id)
+        latest = getattr(self.repository, "latest_attempt", lambda _turn_id: None)(turn_id)
+        if latest is None:
+            create_attempt = getattr(self.repository, "create_attempt", None)
+            if not callable(create_attempt):
+                raise ValueError("The turn has no executable Attempt.")
+            create_attempt(
+                f"attempt_{turn_id}_001",
+                turn_id,
+                profile_snapshot=(
+                    self.model_profile.model_dump(mode="json")
+                    if callable(getattr(self.model_profile, "model_dump", None))
+                    else {}
+                ),
+            )
+            latest = getattr(self.repository, "latest_attempt")(turn_id)
+        return self.execute_attempt(turn_id, latest.attempt_id, progress, should_pause=should_pause)
+
+    def prepare_recovery(
+        self,
+        turn_id: str,
+        attempt_id: str,
+        target_attempt_id: str,
+        *,
+        reason: str,
+    ) -> tuple[ResearchCheckpointState, Any]:
+        """Validate all local recovery facts before allocating a successor."""
+
+        turn = self.repository.get_turn(turn_id)
+        if turn is None:
+            raise KeyError(turn_id)
+        load_checkpoint = getattr(self.repository, "load_latest_checkpoint", None)
+        if not callable(load_checkpoint):
+            raise ValueError("Checkpoint recovery is unavailable.")
+        stored = load_checkpoint(attempt_id)
+        if stored is None:
+            raise ValueError("The Attempt has no recoverable checkpoint.")
+        payload = {
+            "schema_version": stored.schema_version,
+            "attempt_id": stored.attempt_id,
+            "revision_fingerprint": stored.revision_fingerprint,
+            "state": stored.state,
+            "digest": stored.digest,
+        }
+        state = restore_checkpoint(
+            payload,
+            attempt_id=attempt_id,
+            revision_fingerprint=stored.revision_fingerprint,
+        )
+        snapshot = ResearchCheckpointState.model_validate(state)
+        attempt_reader = getattr(self.repository, "get_attempt", None)
+        source_attempt = attempt_reader(attempt_id) if callable(attempt_reader) else None
+        if source_attempt is None:
+            raise ValueError("The Attempt is unavailable.")
+        if snapshot.protocol_fingerprint != source_attempt.protocol_fingerprint:
+            raise ValueError("The checkpoint protocol is incompatible with the source Attempt.")
+        message = self.repository.get_user_message(turn_id)
+        if message is None:
+            raise ValueError("The original question is unavailable.")
+        documents = self._scope_documents(turn.scope_doc_ids)
+        history_reader = getattr(self.repository, "public_history", None)
+        history = history_reader(turn.conversation_id) if callable(history_reader) else []
+        saved_request = TurnRequest.model_validate(snapshot.state.get("request"))
+        request = saved_request.model_copy(
+            update={
+                "turn_id": turn_id,
+                "conversation_id": turn.conversation_id,
+                "user_message_id": message.message_id,
+                "question": message.content,
+                "scope_doc_ids": list(turn.scope_doc_ids),
+                "recent_turns": history,
+                "public_history": history,
+                "documents": documents,
+                "resolved_context": turn.resolved_context or saved_request.resolved_context,
+            }
+        )
+        base = ResearchContext.create(request)
+        if stored.revision_fingerprint != base.scope_fingerprint:
+            raise ValueError("The checkpoint revision is stale.")
+        recovery = RecoveryContext(
+            reason=reason,
+            source_attempt_id=attempt_id,
+            target_attempt_id=target_attempt_id,
+            previous_error=(
+                {"code": snapshot.state.get("control", {}).get("stop_reason")}
+                if isinstance(snapshot.state.get("control"), Mapping)
+                and snapshot.state.get("control", {}).get("stop_reason")
+                else None
+            ),
+        )
+        restored = restore_context(request, snapshot, recovery)
+        return snapshot, restored
+
+    def execute_attempt(
+        self,
+        turn_id: str,
+        attempt_id: str,
+        progress: ProgressCallback | None = None,
+        *,
+        should_pause: Callable[[], bool] | None = None,
+        restored_context: Any | None = None,
+        recovery_context: RecoveryContext | Mapping[str, Any] | None = None,
+    ) -> TurnResult | PublicFailure:
+        """Execute one persisted Attempt without reviving an older Attempt."""
+
+        turn = self.repository.get_turn(turn_id)
+        if turn is None:
+            raise KeyError(turn_id)
+        attempt_reader = getattr(self.repository, "get_attempt", None)
+        attempt = attempt_reader(attempt_id) if callable(attempt_reader) else None
+        if attempt is not None and attempt.turn_id != turn_id:
+            raise ValueError("The Attempt does not belong to the requested turn.")
         self.get_conversation(turn.conversation_id)
         message = self.repository.get_user_message(turn_id)
         if message is None:
             raise ValueError("The original question is unavailable.")
+        profile_values = dict(attempt.profile_snapshot) if attempt is not None else {}
+
+        def profile_value(name: str, fallback: Any) -> Any:
+            return profile_values.get(name, getattr(self.model_profile, name, fallback))
         history_reader = getattr(self.repository, "public_history", None)
         public_history = history_reader(turn.conversation_id) if callable(history_reader) else self.repository.recent_completed_turns(turn.conversation_id, 1_000_000, 1_000_000_000)
-        context_window = int(getattr(self.model_profile, "context_window_tokens", getattr(self.runtime, "context_window_tokens", 1_000_000)))
-        max_output_tokens = int(getattr(self.model_profile, "max_output_tokens", getattr(self.runtime, "max_output_tokens", 8_192)))
+        context_window = int(profile_value("context_window_tokens", getattr(self.runtime, "context_window_tokens", 1_000_000)))
+        max_output_tokens = int(profile_value("max_output_tokens", getattr(self.runtime, "max_output_tokens", 8_192)))
         protocol_margin = int(getattr(self.runtime, "protocol_margin_tokens", 8_192))
         finalization_margin = int(getattr(self.runtime, "finalization_margin_tokens", 32_768))
         estimated_input_tokens = sum(
@@ -182,13 +371,21 @@ class AgentApplicationService:
                 retryable=False,
                 public_message="The complete public conversation history no longer fits the active model context window.",
             )
-            self.repository.fail_turn(turn_id, failure)
+            finish = getattr(self.repository, "finish_attempt", None)
+            if callable(finish) and attempt is not None:
+                finish(attempt_id, "error", failure=failure)
+            else:
+                self.repository.fail_turn(turn_id, failure)
             return failure
         progress_events: list[ProgressRecord] = []
+        active_hooks: _AttemptHooks | None = None
 
         def capture_progress(event: ProgressEvent) -> None:
             if should_pause is not None and should_pause():
                 raise PauseRequested
+            if attempt is not None:
+                hooks = _AttemptHooks(self, turn_id, attempt_id, attempt)
+                hooks.assert_attempt_active("progress")
             record = ProgressRecord(
                 kind=event.kind,
                 message=event.message,
@@ -307,6 +504,23 @@ class AgentApplicationService:
                         finalization_margin_tokens=finalization_margin,
                     ),
                 )
+                active_hooks = _AttemptHooks(self, turn_id, attempt_id, attempt) if attempt is not None else None
+                restored = restored_context
+                if restored is None and recovery_context is not None:
+                    load_checkpoint = getattr(self.repository, "load_latest_checkpoint", None)
+                    if not callable(load_checkpoint):
+                        raise ValueError("Checkpoint recovery is unavailable.")
+                    stored = load_checkpoint(attempt_id)
+                    if stored is None:
+                        raise ValueError("The Attempt has no recoverable checkpoint.")
+                    restored = restore_context(request, stored.state, recovery_context)
+                if active_hooks is not None:
+                    # Legacy test and adapter runners may not implement hooks.  A
+                    # valid baseline still makes a paused in-flight Attempt recoverable.
+                    active_hooks.commit_checkpoint(
+                        "attempt_started",
+                        restored if restored is not None else ResearchContext.create(request),
+                    )
                 if resolved_context.ambiguity is not None:
                     result = TurnResult(
                         outcome="clarification_required",
@@ -314,18 +528,72 @@ class AgentApplicationService:
                         stop_reason="clarification_required",
                     )
                 else:
-                    result = self.runner.run(request, capture_progress)
+                    runner = self.runner
+                    if self.runner_factory is not None and attempt is not None:
+                        runner = self.runner_factory(attempt.profile_snapshot)
+                    run = runner.run
+                    kwargs = {
+                        "restored_context": restored,
+                        "recovery_context": recovery_context,
+                        "hooks": active_hooks,
+                    }
+                    try:
+                        import inspect
+
+                        parameters = inspect.signature(run).parameters
+                        if not any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
+                            kwargs = {key: value for key, value in kwargs.items() if key in parameters}
+                    except (TypeError, ValueError):
+                        pass
+                    result = run(request, capture_progress, **kwargs)
+        except AttemptOwnershipLost:
+            raise
         except PauseRequested:
-            pause = getattr(self.repository, "pause_turn", None)
+            pause = getattr(self.repository, "pause_attempt", None)
             if callable(pause):
-                pause(turn_id, progress_events)
+                pause(attempt_id)
+            else:
+                pause = getattr(self.repository, "pause_turn", None)
+                if callable(pause):
+                    pause(turn_id, progress_events)
             raise
         except Exception as exc:
+            log_exception(
+                "pageindex_agent.application",
+                "research attempt failed",
+                exc,
+                turn_id=turn_id,
+                attempt_id=attempt_id,
+            )
             failure = self._failure(exc)
-            self.repository.fail_turn(turn.turn_id, failure, progress_events)
+            finish = getattr(self.repository, "finish_attempt", None)
+            if callable(finish) and attempt is not None:
+                finish(
+                    attempt_id,
+                    "error",
+                    failure=failure,
+                    progress_events=progress_events,
+                    checkpoint=(active_hooks.last_checkpoint.model_dump(mode="json") if active_hooks and active_hooks.last_checkpoint is not None else None),
+                )
+            else:
+                self.repository.fail_turn(turn.turn_id, failure, progress_events)
             record_agent_event("agent.turn.failed", payload={"code": failure.failure_code, "retryable": failure.retryable})
             return failure
-        self.repository.complete_turn(turn.turn_id, result, progress_events)
+        finish = getattr(self.repository, "finish_attempt", None)
+        if callable(finish) and attempt is not None:
+            _AttemptHooks(self, turn_id, attempt_id, attempt).assert_attempt_active("finish")
+            finish_hooks = active_hooks
+            completed_attempt = finish(
+                attempt_id,
+                "completed",
+                result=result,
+                progress_events=progress_events,
+                checkpoint=(finish_hooks.last_checkpoint.model_dump(mode="json") if finish_hooks and finish_hooks.last_checkpoint is not None else None),
+            )
+            if completed_attempt.status != "completed":
+                raise AttemptOwnershipLost(attempt_id)
+        else:
+            self.repository.complete_turn(turn.turn_id, result, progress_events)
         record_agent_event("agent.turn.completed", payload={"outcome": result.outcome, "research_status": result.research_status, "citation_count": len(result.citations)})
         return result
 
@@ -335,19 +603,46 @@ class AgentApplicationService:
             raise KeyError(turn_id)
         if turn.status not in {"failed", "interrupted"}:
             raise ValueError("Only failed or interrupted turns can be retried.")
-        if any(
-            candidate.retry_of_turn_id == turn_id
-            for candidate in self.repository.list_turns(turn.conversation_id)
-        ):
+        latest_reader = getattr(self.repository, "latest_attempt", None)
+        source = latest_reader(turn_id) if callable(latest_reader) else None
+        if source is None:
+            raise ValueError("The failed turn has no recoverable Attempt.")
+        provisional = f"attempt_{turn_id}_{source.attempt_number + 1:03d}"
+        try:
+            snapshot, restored = self.prepare_recovery(
+                turn_id,
+                source.attempt_id,
+                provisional,
+                reason="error_recovery",
+            )
+            create = getattr(self.repository, "create_recovery_attempt", None)
+            if not callable(create):
+                raise ValueError("Checkpoint recovery is unavailable.")
+            successor = create(
+                turn_id,
+                source.attempt_id,
+                profile_snapshot=source.profile_snapshot,
+                protocol_fingerprint=source.protocol_fingerprint,
+                resume_reason="error_recovery",
+                checkpoint=snapshot.model_dump(mode="json"),
+            )
+        except ValueError as exc:
             return PublicFailure(
                 failure_code="internal_error",
                 retryable=False,
-                public_message="A retry attempt already exists for this turn.",
+                public_message=str(exc),
             )
-        message = self.repository.get_user_message(turn_id)
-        if message is None:
-            raise ValueError("The original question is unavailable.")
-        return self.submit_turn(turn.conversation_id, message.content, progress, retry_of_turn_id=turn_id)
+        return self.execute_attempt(
+            turn_id,
+            successor.attempt_id,
+            progress,
+            restored_context=restored,
+            recovery_context=RecoveryContext(
+                reason="error_recovery",
+                source_attempt_id=source.attempt_id,
+                target_attempt_id=successor.attempt_id,
+            ),
+        )
 
     def _scope_documents(self, scope: Sequence[str]) -> list[DocumentSummary]:
         refs = self.management.list_document_refs()

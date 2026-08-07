@@ -168,7 +168,25 @@ class ModelTurnSession(Protocol):
 
 
 class TurnRunner(Protocol):
-    def run(self, request: TurnRequest, progress: ProgressCallback | None = None) -> TurnResult: ...
+    def run(
+        self,
+        request: TurnRequest,
+        progress: ProgressCallback | None = None,
+        *,
+        restored_context: Any | None = None,
+        recovery_context: Mapping[str, Any] | None = None,
+        hooks: Any | None = None,
+    ) -> TurnResult: ...
+
+
+class RunnerHooks(Protocol):
+    """Application-owned hooks at stable state and ownership boundaries."""
+
+    def commit_checkpoint(self, boundary: str, context: Any) -> None: ...
+
+    def assert_attempt_active(self, stage: str) -> None: ...
+
+    def record_internal_event(self, kind: str, metadata: Mapping[str, Any]) -> None: ...
 
 
 __all__ = [
@@ -178,6 +196,7 @@ __all__ = [
     "PageIndexResearchView",
     "ProgressCallback",
     "ProgressEvent",
+    "RunnerHooks",
     "RetryCallback",
     "TurnRunner",
 ]

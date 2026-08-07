@@ -250,6 +250,10 @@ class TurnSummary(StrictModel):
 class Attempt(StrictModel):
     attempt_id: str = Field(min_length=1)
     turn_id: str = Field(min_length=1)
+    attempt_number: int = Field(default=1, ge=1)
+    source_attempt_id: str | None = None
+    resume_reason: Literal["initial", "manual_continue", "error_recovery", "startup_recovery"] = "initial"
+    protocol_fingerprint: str = "unconfigured"
     status: Literal["running", "paused", "completed", "error", "interrupted"]
     profile_snapshot: dict[str, Any] = Field(default_factory=dict)
     checkpoint_ref: str | None = None

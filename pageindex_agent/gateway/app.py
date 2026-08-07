@@ -7,16 +7,17 @@ import json
 import os
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Mapping
 
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from ..application import AgentApplicationService, PauseRequested
+from ..application import AgentApplicationService, AttemptOwnershipLost, PauseRequested
 from ..config import AgentConfig, load_agent_config
-from ..domain import TurnResult
+from ..domain import Attempt
+from ..diagnostics import log_exception
 from .commands import run_idempotent
 from .dto import (
     BatchDocumentDeleteRequest,
@@ -25,7 +26,6 @@ from .dto import (
     RenameRequest,
     ScopeRequest,
     SubmitRequest,
-    citation_payload,
     conversation_payload,
     document_payload,
     envelope,
@@ -67,6 +67,54 @@ def _attempt_id(turn_id: str) -> str:
     return f"attempt_{turn_id}_001"
 
 
+def _latest_attempt(application: AgentApplicationService, turn_id: str) -> Attempt | None:
+    reader = getattr(_repository(application), "latest_attempt", None)
+    return reader(turn_id) if callable(reader) else None
+
+
+def _attempt_checkpoint_available(application: AgentApplicationService, attempt: Attempt | None) -> bool:
+    if attempt is None:
+        return False
+    reader = getattr(_repository(application), "load_latest_checkpoint", None)
+    if not callable(reader):
+        return False
+    checkpoint = reader(attempt.attempt_id)
+    if checkpoint is None:
+        return False
+    try:
+        from ..research.checkpoint import ResearchCheckpointState
+
+        ResearchCheckpointState.model_validate(checkpoint.state)
+    except Exception:
+        return False
+    return True
+
+
+def _execution_view(application: AgentApplicationService, turn: Any, attempt: Attempt | None = None) -> dict[str, Any]:
+    attempt = attempt or _latest_attempt(application, turn.turn_id)
+    available = _attempt_checkpoint_available(application, attempt)
+    if turn.status == "completed" or (attempt is not None and attempt.status == "completed"):
+        public_status, action = "completed", None
+    elif attempt is not None and attempt.status == "running":
+        public_status, action = "running", "pause"
+    elif attempt is not None and attempt.status == "paused":
+        public_status, action = ("paused", "continue") if available else ("unrecoverable_error", None)
+    elif attempt is not None and attempt.status in {"error", "interrupted"}:
+        public_status, action = ("recoverable_error", "resume_from_checkpoint") if available else ("unrecoverable_error", None)
+    else:
+        public_status, action = "unrecoverable_error", None
+    return {
+        "attemptId": attempt.attempt_id if attempt else None,
+        "attemptNumber": attempt.attempt_number if attempt else None,
+        "publicStatus": public_status,
+        "primaryAction": action,
+        "checkpointAvailable": available,
+        "status": attempt.status if attempt else None,
+        "errorCode": attempt.error_code if attempt else None,
+        "errorMessage": attempt.error_message if attempt else None,
+    }
+
+
 def _repository(application: AgentApplicationService) -> Any:
     return application.repository
 
@@ -75,7 +123,7 @@ def _active_turn(application: AgentApplicationService) -> tuple[str, str] | None
     for conversation in application.list_conversations():
         turns = _repository(application).list_turns(conversation.conversation_id)
         for turn in turns:
-            if turn.status in {"running", "paused"}:
+            if turn.status == "running":
                 return turn.turn_id, conversation.conversation_id
     return None
 
@@ -200,6 +248,38 @@ def _write_sse(event: dict[str, Any]) -> str:
     return f"id: {event['id']}\nevent: {event['event']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
+def _trace_event_payload(event: Any) -> dict[str, Any]:
+    return {
+        "id": event.event_id,
+        "event": event.kind,
+        "turnId": event.turn_id,
+        "attemptId": event.attempt_id,
+        "seq": event.seq,
+        "createdAt": event.created_at,
+        "data": dict(event.payload),
+    }
+
+
+def _publish_committed_events(request: Request, application: AgentApplicationService, turn_id: str, attempt_id: str) -> None:
+    reader = getattr(_repository(application), "list_turn_events", None)
+    publisher = getattr(request.app.state.events, "publish_committed", None)
+    if not callable(reader) or not callable(publisher):
+        return
+    for event in reader(turn_id):
+        if event.attempt_id == attempt_id:
+            publisher(_trace_event_payload(event))
+
+
+def _append_public_event(request: Request, application: AgentApplicationService, attempt_id: str, turn_id: str, kind: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    append = getattr(_repository(application), "append_public_event", None)
+    if callable(append):
+        event = append(turn_id, attempt_id, kind, payload)
+        result = _trace_event_payload(event)
+        request.app.state.events.publish_committed(result)
+        return result
+    return request.app.state.events.append(attempt_id, turn_id, kind, dict(payload))
+
+
 def _progress_payload(event: Any) -> dict[str, Any]:
     return {
         "message": event.message,
@@ -238,10 +318,77 @@ def _health(application: AgentApplicationService | None, config: AgentConfig | N
     return {"status": status, "components": components, "error": str(bootstrap_error)[:200] if bootstrap_error else None}
 
 
+def _launch_attempt(
+    request: Request,
+    application: AgentApplicationService,
+    turn: Any,
+    attempt: Attempt,
+    *,
+    restored_context: Any | None = None,
+    recovery_context: Mapping[str, Any] | None = None,
+    state_data: Mapping[str, Any] | None = None,
+    phase_data: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    repository = _repository(application)
+    attempt_id = attempt.attempt_id
+    _append_public_event(
+        request,
+        application,
+        attempt_id,
+        turn.turn_id,
+        "state",
+        dict(state_data or {"status": "running", "attemptNumber": attempt.attempt_number}),
+    )
+    if phase_data is not None:
+        _append_public_event(request, application, attempt_id, turn.turn_id, "phase", dict(phase_data))
+    pause_event = Event()
+    with request.app.state.execution_lock:
+        request.app.state.executions[turn.turn_id] = pause_event
+
+    def progress(event: Any) -> None:
+        current = repository.get_attempt(attempt_id)
+        if current is not None and current.status == "running":
+            _append_public_event(request, application, attempt_id, turn.turn_id, event.kind, _progress_payload(event))
+
+    def execute() -> None:
+        try:
+            application.execute_attempt(
+                turn.turn_id,
+                attempt_id,
+                progress,
+                should_pause=pause_event.is_set,
+                restored_context=restored_context,
+                recovery_context=recovery_context,
+            )
+            _publish_committed_events(request, application, turn.turn_id, attempt_id)
+            current = repository.get_attempt(attempt_id)
+            if current is None or current.status not in {"completed", "error"}:
+                return
+        except (AttemptOwnershipLost, PauseRequested):
+            _publish_committed_events(request, application, turn.turn_id, attempt_id)
+            return
+        except Exception as exc:
+            log_exception("pageindex_agent.gateway", "background research attempt failed", exc, turn_id=turn.turn_id, attempt_id=attempt_id)
+            current = repository.get_attempt(attempt_id)
+            if current is not None and current.status == "running":
+                repository.set_attempt_status(attempt_id, "error", error_code="internal_error", error_message="研究执行失败。")
+                _publish_committed_events(request, application, turn.turn_id, attempt_id)
+        finally:
+            with request.app.state.execution_lock:
+                request.app.state.executions.pop(turn.turn_id, None)
+                request.app.state.execution_threads.pop(turn.turn_id, None)
+
+    thread = Thread(target=execute, name=f"agent-attempt-{attempt_id}", daemon=True)
+    with request.app.state.execution_lock:
+        request.app.state.execution_threads[turn.turn_id] = thread
+    thread.start()
+    status = "recovering" if recovery_context and recovery_context.get("reason") == "error_recovery" else "running"
+    return envelope(conversation_id=turn.conversation_id, turn_id=turn.turn_id, attempt_id=attempt_id, status=status, data={"turnId": turn.turn_id, "attemptId": attempt_id, "attemptNumber": attempt.attempt_number, "status": "running"})
+
+
 def _start_turn(request: Request, conversation_id: str, question: str, *, command_id: str, retry_of_turn_id: str | None = None, hide_turn_id: str | None = None) -> dict[str, Any]:
     application = _require_application(request)
-    active = _active_turn(application)
-    if active is not None:
+    if _active_turn(application) is not None:
         raise GatewayError("active_turn_conflict", "Only one research turn can run at a time.", status_code=409)
     application = _apply_pending_model(request)
     conversation = application.get_conversation(conversation_id)
@@ -250,100 +397,41 @@ def _start_turn(request: Request, conversation_id: str, question: str, *, comman
         raise GatewayError("invalid_request", "Question cannot be empty.", status_code=422)
     if not conversation.scope_doc_ids:
         raise GatewayError("scope_required", "Select at least one document before asking a question.", status_code=409)
-    turn = _repository(application).begin_turn(
-        conversation_id,
-        question,
-        conversation.scope_doc_ids,
-        retry_of_turn_id,
-    )
+    repository = _repository(application)
+    profile = getattr(application, "model_profile", None)
+    profile_snapshot = profile.model_dump(mode="json") if callable(getattr(profile, "model_dump", None)) else {}
+    begin = getattr(repository, "begin_turn_with_attempt", None)
+    if callable(begin):
+        turn, attempt = begin(
+            conversation_id,
+            question,
+            conversation.scope_doc_ids,
+            retry_of_turn_id=retry_of_turn_id,
+            profile_snapshot=profile_snapshot,
+            protocol_fingerprint=str(getattr(profile, "tool_schema_version", "unconfigured")),
+            initial_checkpoint={"turn_id": f"pending:{conversation_id}", "scope_doc_ids": list(conversation.scope_doc_ids)},
+        )
+    else:
+        turn = repository.begin_turn(conversation_id, question, conversation.scope_doc_ids, retry_of_turn_id)
+        attempt_id = _attempt_id(turn.turn_id)
+        repository.create_attempt(attempt_id, turn.turn_id, profile_snapshot=profile_snapshot)
+        attempt = repository.get_attempt(attempt_id)
     if hide_turn_id:
-        mark_hidden = getattr(_repository(application), "mark_turn_rewritten", None)
+        mark_hidden = getattr(repository, "mark_turn_rewritten", None)
         if callable(mark_hidden):
             mark_hidden(hide_turn_id, turn.turn_id)
-    attempt_id = _attempt_id(turn.turn_id)
-    create_attempt = getattr(_repository(application), "create_attempt", None)
-    if callable(create_attempt):
-        profile = getattr(request.app.state.config, "profile", None)
-        profile_snapshot = profile().model_dump(mode="json") if callable(profile) else {}
-        create_attempt(attempt_id, turn.turn_id, profile_snapshot=profile_snapshot)
-    request.app.state.events.append(
-        attempt_id,
-        turn.turn_id,
-        "state",
-        {"status": "running", "scopeDocIds": turn.scope_doc_ids, "commandId": command_id},
-    )
-    request.app.state.events.append(attempt_id, turn.turn_id, "phase", {"label": "研究已开始", "message": "正在冻结文档范围和 revision。"})
-    pause_event = Event()
-    with request.app.state.execution_lock:
-        request.app.state.executions[turn.turn_id] = pause_event
-
-    def progress(event: Any) -> None:
-        request.app.state.events.append(
-            attempt_id,
-            turn.turn_id,
-            event.kind,
-            _progress_payload(event),
-        )
-
-    def execute() -> None:
-        try:
-            result = application.execute_turn(
-                turn.turn_id,
-                progress,
-                should_pause=pause_event.is_set,
-            )
-            if isinstance(result, TurnResult):
-                set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
-                if callable(set_attempt_status):
-                    set_attempt_status(attempt_id, "completed")
-                request.app.state.events.append(
-                    attempt_id,
-                    turn.turn_id,
-                    "answer",
-                    {
-                        "outcome": result.outcome,
-                        "researchStatus": result.research_status,
-                        "content": result.assistant_content,
-                        "citations": [citation_payload(item) for item in result.citations],
-                        "limitations": result.limitations,
-                    },
-                )
-                request.app.state.events.append(attempt_id, turn.turn_id, "complete", {"status": "completed", "outcome": result.outcome})
-            else:
-                set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
-                if callable(set_attempt_status):
-                    set_attempt_status(attempt_id, "error", error_code=result.failure_code, error_message=result.public_message)
-                request.app.state.events.append(
-                    attempt_id,
-                    turn.turn_id,
-                    "error",
-                    {"code": result.failure_code, "message": result.public_message, "retryable": result.retryable},
-                )
-        except PauseRequested:
-            set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
-            if callable(set_attempt_status):
-                set_attempt_status(attempt_id, "paused")
-            request.app.state.events.append(attempt_id, turn.turn_id, "paused", {"status": "paused", "message": "研究已暂停，可以在同一轮继续。"})
-        except Exception:
-            set_attempt_status = getattr(_repository(application), "set_attempt_status", None)
-            if callable(set_attempt_status):
-                set_attempt_status(attempt_id, "error", error_code="internal_error", error_message="研究执行失败。")
-            request.app.state.events.append(attempt_id, turn.turn_id, "error", {"code": "internal_error", "message": "研究执行失败。"})
-        finally:
-            with request.app.state.execution_lock:
-                request.app.state.executions.pop(turn.turn_id, None)
-                request.app.state.execution_threads.pop(turn.turn_id, None)
-
-    thread = Thread(target=execute, name=f"agent-turn-{turn.turn_id}", daemon=True)
-    with request.app.state.execution_lock:
-        request.app.state.execution_threads[turn.turn_id] = thread
-    thread.start()
-    return envelope(
-        conversation_id=conversation_id,
-        turn_id=turn.turn_id,
-        attempt_id=attempt_id,
-        status="running",
-        data={"turnId": turn.turn_id, "attemptId": attempt_id, "scopeDocIds": turn.scope_doc_ids},
+    return _launch_attempt(
+        request,
+        application,
+        turn,
+        attempt,
+        state_data={
+            "status": "running",
+            "attemptNumber": attempt.attempt_number,
+            "scopeDocIds": turn.scope_doc_ids,
+            "commandId": command_id,
+        },
+        phase_data={"label": "研究已开始", "message": "正在冻结文档范围和 revision。"},
     )
 
 
@@ -408,6 +496,7 @@ def create_app(
 
     @app.exception_handler(Exception)
     async def gateway_unexpected_handler(_request: Request, exc: Exception) -> JSONResponse:
+        log_exception("pageindex_agent.gateway", "gateway request failed", exc)
         error = _safe_exception(exc)
         return JSONResponse(status_code=error.status_code, content=failure_envelope(error.code, error.message, details=error.details))
 
@@ -474,7 +563,7 @@ def create_app(
         conversations = []
         for value in service.list_conversations():
             turns = _repository(service).list_turns(value.conversation_id)
-            active_status = next((item.status for item in turns if item.status in {"running", "paused"}), "idle")
+            active_status = next((item.status for item in turns if item.status == "running"), "idle")
             conversations.append(conversation_payload(value, turn_count=len(turns), active_status=active_status))
         documents = [document_payload(item) for item in service.list_documents()]
         current = service.get_conversation(conversation_id) if conversation_id else (service.list_conversations()[0] if service.list_conversations() else None)
@@ -497,7 +586,7 @@ def create_app(
         values = []
         for conversation in service.list_conversations():
             turns = _repository(service).list_turns(conversation.conversation_id)
-            active = next((turn.status for turn in turns if turn.status in {"running", "paused"}), "idle")
+            active = next((turn.status for turn in turns if turn.status == "running"), "idle")
             values.append(conversation_payload(conversation, turn_count=len(turns), active_status=active))
         return envelope(data={"items": values})
 
@@ -639,7 +728,7 @@ def create_app(
         by_turn: dict[str, list[Any]] = {}
         for message in messages:
             by_turn.setdefault(message.turn_id, []).append(message)
-        return envelope(conversation_id=conversation_id, data={"items": [turn_payload(turn, by_turn.get(turn.turn_id)) for turn in turns], "offset": offset, "limit": limit})
+        return envelope(conversation_id=conversation_id, data={"items": [turn_payload(turn, by_turn.get(turn.turn_id), execution=_execution_view(service, turn)) for turn in turns], "offset": offset, "limit": limit})
 
     @app.get("/api/v1/turns/{turn_id}")
     def get_turn(turn_id: str, request: Request) -> dict[str, Any]:
@@ -647,7 +736,9 @@ def create_app(
         turn = _repository(service).get_turn(turn_id)
         if turn is None:
             raise GatewayError("not_found", "The requested turn was not found.", status_code=404)
-        return envelope(conversation_id=turn.conversation_id, turn_id=turn_id, attempt_id=_attempt_id(turn_id), status=turn.status, data=turn_payload(turn, _turn_messages(service, turn.conversation_id, turn_id)))
+        attempt = _latest_attempt(service, turn_id)
+        execution = _execution_view(service, turn, attempt)
+        return envelope(conversation_id=turn.conversation_id, turn_id=turn_id, attempt_id=execution["attemptId"], status=turn.status, data=turn_payload(turn, _turn_messages(service, turn.conversation_id, turn_id), execution=execution))
 
     @app.post("/api/v1/conversations/{conversation_id}/turns")
     async def submit_turn(conversation_id: str, request: Request) -> dict[str, Any]:
@@ -658,7 +749,8 @@ def create_app(
         async def handler(turn_id: str, attempt_id: str, request: Request) -> dict[str, Any]:
             service = _require_application(request)
             turn = _repository(service).get_turn(turn_id)
-            if turn is None or _attempt_id(turn_id) != attempt_id:
+            attempt = _repository(service).get_attempt(attempt_id) if turn is not None else None
+            if turn is None or attempt is None or attempt.turn_id != turn_id:
                 raise GatewayError("not_found", "The requested attempt was not found.", status_code=404)
             raw_body = await request.json()
             body = SubmitRequest.model_validate(raw_body) if action == "rewrite" else CommandRequest.model_validate(raw_body)
@@ -667,30 +759,47 @@ def create_app(
             def action_body() -> dict[str, Any]:
                 pause_event = request.app.state.executions.get(turn_id)
                 if action == "pause":
-                    if turn.status != "running":
+                    if attempt.status != "running":
                         raise GatewayError("state_conflict", "Only a running attempt can be paused.", status_code=409)
-                    if pause_event is None:
-                        _repository(service).pause_turn(turn_id, turn.progress_events)
-                        set_attempt_status = getattr(_repository(service), "set_attempt_status", None)
-                        if callable(set_attempt_status):
-                            set_attempt_status(attempt_id, "paused")
-                        request.app.state.events.append(attempt_id, turn_id, "paused", {"status": "paused"})
+                    paused = getattr(_repository(service), "pause_attempt", None)
+                    if callable(paused):
+                        paused_attempt = paused(attempt_id)
                     else:
+                        _repository(service).pause_turn(turn_id, turn.progress_events)
+                        _repository(service).set_attempt_status(attempt_id, "paused")
+                        paused_attempt = _repository(service).get_attempt(attempt_id)
+                    if paused_attempt is None or paused_attempt.status != "paused":
+                        raise GatewayError("state_conflict", "The attempt completed before it could be paused.", status_code=409)
+                    if pause_event is not None:
                         pause_event.set()
-                    status = "paused" if pause_event is None else "pausing"
-                    return envelope(conversation_id=turn.conversation_id, turn_id=turn_id, attempt_id=attempt_id, status=status, data={"status": status})
+                    _publish_committed_events(request, service, turn_id, attempt_id)
+                    return envelope(conversation_id=turn.conversation_id, turn_id=turn_id, attempt_id=attempt_id, status="paused", data={"status": "paused", "attemptId": paused_attempt.attempt_id if paused_attempt else attempt_id})
                 if action == "resume":
-                    if turn.status != "paused":
-                        raise GatewayError("state_conflict", "Only a paused attempt can resume.", status_code=409)
-                    _repository(service).resume_turn(turn_id)
-                    return _resume_turn(request, service, turn_id, attempt_id)
-                if action == "retry":
-                    if turn.status not in {"failed", "interrupted"}:
-                        raise GatewayError("state_conflict", "Only a failed or interrupted turn can retry.", status_code=409)
-                    message = _repository(service).get_user_message(turn_id)
-                    if message is None:
-                        raise GatewayError("not_found", "The original question is unavailable.", status_code=404)
-                    return _start_turn(request, turn.conversation_id, message.content, command_id=command_id, retry_of_turn_id=turn_id)
+                    if attempt.status not in {"paused", "error", "interrupted"}:
+                        raise GatewayError("state_conflict", "Only a paused or failed attempt can resume.", status_code=409)
+                    reason = "manual_continue" if attempt.status == "paused" else "error_recovery"
+                    next_number = attempt.attempt_number + 1
+                    provisional = f"attempt_{turn_id}_{next_number:03d}"
+                    try:
+                        snapshot, restored = service.prepare_recovery(turn_id, attempt_id, provisional, reason=reason)
+                    except Exception as exc:
+                        raise GatewayError("recovery_unavailable", "The latest checkpoint cannot be restored.", status_code=409, details={"reason": str(exc)[:200]}) from exc
+                    create_recovery = getattr(_repository(service), "create_recovery_attempt", None)
+                    if not callable(create_recovery):
+                        raise GatewayError("recovery_unavailable", "Checkpoint recovery is unavailable.", status_code=409)
+                    try:
+                        successor = create_recovery(
+                            turn_id,
+                            attempt_id,
+                            profile_snapshot=attempt.profile_snapshot,
+                            protocol_fingerprint=attempt.protocol_fingerprint,
+                            resume_reason=reason,
+                            checkpoint=snapshot.model_dump(mode="json"),
+                        )
+                    except ValueError as exc:
+                        raise GatewayError("state_conflict", "Another recovery is already active for this turn.", status_code=409) from exc
+                    _publish_committed_events(request, service, turn_id, successor.attempt_id)
+                    return _launch_attempt(request, service, turn, successor, restored_context=restored, recovery_context={"reason": reason, "source_attempt_id": attempt_id, "target_attempt_id": successor.attempt_id})
                 if action == "rewrite":
                     if turn.status not in {"paused", "failed", "interrupted", "completed"}:
                         raise GatewayError("state_conflict", "This turn cannot be rewritten while it is running.", status_code=409)
@@ -710,17 +819,23 @@ def create_app(
 
     @app.post("/api/v1/turns/{turn_id}/attempts/{attempt_id}/retry")
     async def retry_turn(turn_id: str, attempt_id: str, request: Request) -> dict[str, Any]:
-        return await lifecycle("retry")(turn_id, attempt_id, request)
+        # Compatibility alias: legacy retry now resumes the same Turn.
+        return await lifecycle("resume")(turn_id, attempt_id, request)
 
     @app.post("/api/v1/turns/{turn_id}/rewrite")
     async def rewrite_turn(turn_id: str, request: Request) -> dict[str, Any]:
-        return await lifecycle("rewrite")(turn_id, _attempt_id(turn_id), request)
+        service = _require_application(request)
+        attempt = _latest_attempt(service, turn_id)
+        if attempt is None:
+            raise GatewayError("not_found", "The requested turn has no Attempt.", status_code=404)
+        return await lifecycle("rewrite")(turn_id, attempt.attempt_id, request)
 
     @app.get("/api/v1/turns/{turn_id}/attempts/{attempt_id}/events")
     async def events(turn_id: str, attempt_id: str, request: Request, last_event_id: str | None = Query(default=None, alias="lastEventId")) -> StreamingResponse:
         service = _require_application(request)
         turn = _repository(service).get_turn(turn_id)
-        if turn is None or _attempt_id(turn_id) != attempt_id:
+        attempt = _repository(service).get_attempt(attempt_id) if turn is not None else None
+        if turn is None or attempt is None or attempt.turn_id != turn_id:
             raise GatewayError("not_found", "The requested attempt was not found.", status_code=404)
         after = 0
         requested = last_event_id or request.headers.get("last-event-id")
@@ -759,10 +874,9 @@ def create_app(
         turn = _repository(service).get_turn(turn_id)
         if turn is None:
             raise GatewayError("not_found", "The requested turn was not found.", status_code=404)
-        items = request.app.state.events.replay(_attempt_id(turn_id))
-        if kind:
-            items = [item for item in items if item.get("event") == kind]
-        return envelope(turn_id=turn_id, attempt_id=_attempt_id(turn_id), data={"items": items, "redacted": True})
+        items = request.app.state.events.replay_turn(turn_id, kind=kind)
+        latest = _latest_attempt(service, turn_id)
+        return envelope(turn_id=turn_id, attempt_id=latest.attempt_id if latest else None, data={"items": items, "redacted": True})
 
     @app.post("/api/v1/turns/{turn_id}/trace/export")
     def trace_export(turn_id: str, request: Request) -> dict[str, Any]:
@@ -772,8 +886,9 @@ def create_app(
         output = Path(".local/agent-runs")
         output.mkdir(parents=True, exist_ok=True)
         target = output / f"trace-{turn_id}.json"
-        target.write_text(json.dumps({"turnId": turn_id, "events": request.app.state.events.replay(_attempt_id(turn_id)), "redacted": True}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return envelope(turn_id=turn_id, status="created", data={"fileName": target.name, "eventCount": len(request.app.state.events.replay(_attempt_id(turn_id)))})
+        events = request.app.state.events.replay_turn(turn_id)
+        target.write_text(json.dumps({"turnId": turn_id, "events": events, "redacted": True}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return envelope(turn_id=turn_id, status="created", data={"fileName": target.name, "eventCount": len(events)})
 
     if frontend.is_dir() and (frontend / "index.html").is_file():
         app.mount("/", StaticFiles(directory=frontend, html=True), name="frontend")
@@ -783,43 +898,6 @@ def create_app(
             return HTMLResponse("<h1>Agent workspace frontend is not built.</h1><p>Run scripts/build_agent_workspace.ps1.</p>", status_code=503)
 
     return app
-
-
-def _resume_turn(request: Request, service: AgentApplicationService, turn_id: str, attempt_id: str) -> dict[str, Any]:
-    pause_event = Event()
-    with request.app.state.execution_lock:
-        request.app.state.executions[turn_id] = pause_event
-    set_attempt_status = getattr(_repository(service), "set_attempt_status", None)
-    if callable(set_attempt_status):
-        set_attempt_status(attempt_id, "running")
-
-    def execute() -> None:
-        try:
-            result = service.execute_turn(turn_id, lambda event: request.app.state.events.append(attempt_id, turn_id, event.kind, _progress_payload(event)), should_pause=pause_event.is_set)
-            if isinstance(result, TurnResult):
-                if callable(set_attempt_status):
-                    set_attempt_status(attempt_id, "completed")
-                request.app.state.events.append(attempt_id, turn_id, "answer", {"content": result.assistant_content, "outcome": result.outcome, "citations": [citation_payload(item) for item in result.citations]})
-                request.app.state.events.append(attempt_id, turn_id, "complete", {"status": "completed", "outcome": result.outcome})
-            else:
-                if callable(set_attempt_status):
-                    set_attempt_status(attempt_id, "error", error_code=result.failure_code, error_message=result.public_message)
-                request.app.state.events.append(attempt_id, turn_id, "error", {"code": result.failure_code, "message": result.public_message, "retryable": result.retryable})
-        except PauseRequested:
-            if callable(set_attempt_status):
-                set_attempt_status(attempt_id, "paused")
-            request.app.state.events.append(attempt_id, turn_id, "paused", {"status": "paused"})
-        finally:
-            with request.app.state.execution_lock:
-                request.app.state.executions.pop(turn_id, None)
-                request.app.state.execution_threads.pop(turn_id, None)
-
-    thread = Thread(target=execute, name=f"agent-resume-{turn_id}", daemon=True)
-    with request.app.state.execution_lock:
-        request.app.state.execution_threads[turn_id] = thread
-    thread.start()
-    turn = _repository(service).get_turn(turn_id)
-    return envelope(conversation_id=turn.conversation_id if turn else None, turn_id=turn_id, attempt_id=attempt_id, status="running", data={"status": "running"})
 
 
 __all__ = ["GatewayError", "create_app"]

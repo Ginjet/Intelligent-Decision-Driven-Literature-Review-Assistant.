@@ -417,7 +417,7 @@ def test_gateway_batch_delete_documents_rejects_frozen_scope(tmp_path):
     repository.close()
 
 
-def test_gateway_pause_resume_keeps_attempt_and_replays_after_pause(tmp_path):
+def test_gateway_pause_returns_immediately_and_resume_creates_successor_attempt(tmp_path):
     runner = PausableRunner()
     client, repository = _client(tmp_path, runner)
     with client:
@@ -437,7 +437,9 @@ def test_gateway_pause_resume_keeps_attempt_and_replays_after_pause(tmp_path):
             f"/api/v1/turns/{turn_id}/attempts/{attempt_id}/pause",
             json={"commandId": "pause_lifecycle_test_001"},
         ).json()
-        assert paused_request["status"] == "pausing"
+        assert paused_request["status"] == "paused"
+        assert paused_request["attemptId"] == attempt_id
+        assert client.get(f"/api/v1/turns/{turn_id}").json()["status"] == "paused"
         runner.release.set()
         _wait_for_status(client, turn_id, "paused")
 
@@ -451,19 +453,35 @@ def test_gateway_pause_resume_keeps_attempt_and_replays_after_pause(tmp_path):
             json={"commandId": "resume_lifecycle_test_001"},
         ).json()
         assert resumed["turnId"] == turn_id
-        assert resumed["attemptId"] == attempt_id
+        assert resumed["attemptId"] != attempt_id
+        assert resumed["data"]["attemptNumber"] == 2
         _wait_for_status(client, turn_id, "completed")
 
-        after_resume = client.get(
+        old_attempt_after_resume = client.get(
             f"/api/v1/turns/{turn_id}/attempts/{attempt_id}/events",
             headers={"Last-Event-ID": paused_event_id},
         ).text
-        assert "event: complete" in after_resume
+        assert "event: complete" not in old_attempt_after_resume
+        new_attempt_events = client.get(
+            f"/api/v1/turns/{turn_id}/attempts/{resumed['attemptId']}/events"
+        ).text
+        assert "event: complete" in new_attempt_events
+        sse_ids = {line[4:] for line in new_attempt_events.splitlines() if line.startswith("id: ")}
+        trace_ids = {
+            item["id"]
+            for item in client.get(f"/api/v1/turns/{turn_id}/trace").json()["data"]["items"]
+            if item["attemptId"] == resumed["attemptId"]
+        }
+        assert sse_ids <= trace_ids
+        execution = client.get(f"/api/v1/turns/{turn_id}").json()["data"]["execution"]
+        assert execution["attemptId"] == resumed["attemptId"]
+        assert execution["attemptNumber"] == 2
+        assert execution["publicStatus"] == "completed"
         assert runner.calls == 2
     repository.close()
 
 
-def test_gateway_retry_creates_a_new_attempted_turn(tmp_path):
+def test_gateway_error_recovery_creates_successor_attempt_in_same_turn(tmp_path):
     client, repository = _client(tmp_path, RetryRunner())
     with client:
         conversation_id = client.post("/api/v1/conversations", json={"title": "Retry test"}).json()["conversationId"]
@@ -475,14 +493,16 @@ def test_gateway_retry_creates_a_new_attempted_turn(tmp_path):
         failed = _wait_for_status(client, first["turnId"], "failed")
         assert failed["data"]["failure"]["retryable"] is True
 
-        retried = client.post(
+        assert failed["data"]["execution"]["publicStatus"] == "recoverable_error"
+
+        recovered = client.post(
             f"/api/v1/turns/{first['turnId']}/attempts/{first['attemptId']}/retry",
-            json={"commandId": "retry_lifecycle_test_001"},
+            json={"commandId": "recover_lifecycle_test_001"},
         ).json()
-        assert retried["turnId"] != first["turnId"]
-        assert retried["attemptId"] != first["attemptId"]
-        completed = _wait_for_status(client, retried["turnId"], "completed")
-        assert completed["data"]["retryOfTurnId"] == first["turnId"]
+        assert recovered["turnId"] == first["turnId"]
+        assert recovered["attemptId"] != first["attemptId"]
+        completed = _wait_for_status(client, recovered["turnId"], "completed")
+        assert completed["data"]["execution"]["attemptNumber"] == 2
     repository.close()
 
 
@@ -509,4 +529,57 @@ def test_gateway_rewrite_hides_replaced_turn_from_public_history(tmp_path):
         assert rewritten["turnId"] in visible_ids
         replacement = client.get(f"/api/v1/turns/{rewritten['turnId']}").json()
         assert replacement["data"]["retryOfTurnId"] == first["turnId"]
+    repository.close()
+
+
+def test_gateway_rewrite_can_replace_a_stopped_turn(tmp_path):
+    runner = PausableRunner()
+    client, repository = _client(tmp_path, runner)
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Stopped rewrite"}).json()["conversationId"]
+        client.put(f"/api/v1/conversations/{conversation_id}/scope", json={"docIds": ["doc_1"]})
+        first = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Original question", "commandId": "submit_stopped_rewrite_001"},
+        ).json()
+        assert runner.started.wait(1)
+
+        stopped = client.post(
+            f"/api/v1/turns/{first['turnId']}/attempts/{first['attemptId']}/pause",
+            json={"commandId": "stop_stopped_rewrite_001"},
+        )
+        assert stopped.status_code == 200, stopped.text
+
+        rewritten = client.post(
+            f"/api/v1/turns/{first['turnId']}/rewrite",
+            json={"question": "Rewritten question", "commandId": "rewrite_stopped_rewrite_001"},
+        )
+        assert rewritten.status_code == 200, rewritten.text
+        assert rewritten.json()["turnId"] != first["turnId"]
+        _wait_for_status(client, rewritten.json()["turnId"], "completed")
+        runner.release.set()
+    repository.close()
+
+
+def test_gateway_stopped_turn_does_not_block_conversation_delete(tmp_path):
+    runner = PausableRunner()
+    client, repository = _client(tmp_path, runner)
+    with client:
+        conversation_id = client.post("/api/v1/conversations", json={"title": "Stopped delete"}).json()["conversationId"]
+        client.put(f"/api/v1/conversations/{conversation_id}/scope", json={"docIds": ["doc_1"]})
+        started = client.post(
+            f"/api/v1/conversations/{conversation_id}/turns",
+            json={"question": "Stop before deleting", "commandId": "submit_stopped_delete_001"},
+        ).json()
+        assert runner.started.wait(1)
+
+        stopped = client.post(
+            f"/api/v1/turns/{started['turnId']}/attempts/{started['attemptId']}/pause",
+            json={"commandId": "stop_stopped_delete_001"},
+        )
+        assert stopped.status_code == 200, stopped.text
+
+        deleted = client.delete(f"/api/v1/conversations/{conversation_id}")
+        assert deleted.status_code == 200, deleted.text
+        runner.release.set()
     repository.close()

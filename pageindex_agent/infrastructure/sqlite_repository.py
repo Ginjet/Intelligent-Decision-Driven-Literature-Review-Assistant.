@@ -10,7 +10,11 @@ from functools import wraps
 from pathlib import Path
 from threading import RLock
 
+from .checkpoint_store import serialize_checkpoint
+
 from ..domain import (
+    Attempt,
+    Checkpoint,
     CitationSnapshot,
     Conversation,
     Message,
@@ -21,6 +25,7 @@ from ..domain import (
     TurnRecord,
     TurnSummary,
     TurnResult,
+    TraceEvent,
     utc_now,
 )
 
@@ -67,6 +72,10 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS attempts (
     attempt_id TEXT PRIMARY KEY,
     turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    attempt_number INTEGER NOT NULL DEFAULT 1,
+    source_attempt_id TEXT,
+    resume_reason TEXT NOT NULL DEFAULT 'initial',
+    protocol_fingerprint TEXT NOT NULL DEFAULT 'unconfigured',
     status TEXT NOT NULL,
     profile_snapshot_json TEXT NOT NULL DEFAULT '{}',
     checkpoint_ref TEXT,
@@ -159,6 +168,27 @@ class SQLiteConversationRepository:
             self._connection.execute(
                 "ALTER TABLE turns ADD COLUMN resolved_context_json TEXT"
             )
+        attempt_columns = {
+            row[1]
+            for row in self._connection.execute("PRAGMA table_info(attempts)").fetchall()
+        }
+        for name, definition in {
+            "attempt_number": "INTEGER NOT NULL DEFAULT 1",
+            "source_attempt_id": "TEXT",
+            "resume_reason": "TEXT NOT NULL DEFAULT 'initial'",
+            "protocol_fingerprint": "TEXT NOT NULL DEFAULT 'unconfigured'",
+        }.items():
+            if name not in attempt_columns:
+                self._connection.execute(f"ALTER TABLE attempts ADD COLUMN {name} {definition}")
+        self._connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempt_turn_number ON attempts(turn_id, attempt_number)"
+        )
+        self._connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempt_source ON attempts(source_attempt_id) WHERE source_attempt_id IS NOT NULL"
+        )
+        self._connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempt_running_turn ON attempts(turn_id) WHERE status='running'"
+        )
         self._connection.commit()
 
     @_database_locked
@@ -344,6 +374,41 @@ class SQLiteConversationRepository:
             finished_at=row["finished_at"],
         )
 
+    @staticmethod
+    def _attempt(row: sqlite3.Row | None) -> Attempt | None:
+        if row is None:
+            return None
+        return Attempt(
+            attempt_id=row["attempt_id"],
+            turn_id=row["turn_id"],
+            attempt_number=int(row["attempt_number"] or 1),
+            source_attempt_id=row["source_attempt_id"],
+            resume_reason=row["resume_reason"] or "initial",
+            protocol_fingerprint=row["protocol_fingerprint"] or "unconfigured",
+            status=row["status"],
+            profile_snapshot=json.loads(row["profile_snapshot_json"] or "{}"),
+            checkpoint_ref=row["checkpoint_ref"],
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+    @staticmethod
+    def _checkpoint(row: sqlite3.Row | None) -> Checkpoint | None:
+        if row is None:
+            return None
+        return Checkpoint(
+            checkpoint_id=row["checkpoint_id"],
+            attempt_id=row["attempt_id"],
+            sequence=int(row["sequence"]),
+            schema_version=int(row["schema_version"]),
+            revision_fingerprint=row["revision_fingerprint"],
+            state=json.loads(row["state_json"]),
+            digest=row["digest"],
+            created_at=row["created_at"],
+        )
+
     @_database_locked
     def get_turn(self, turn_id: str) -> TurnRecord | None:
         return self._turn(self._connection.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,)).fetchone())
@@ -461,6 +526,170 @@ class SQLiteConversationRepository:
             if result.rowcount != 1:
                 raise KeyError(turn_id)
 
+    @staticmethod
+    def _checkpoint_payload(
+        payload: Mapping[str, object],
+        *,
+        attempt_id: str,
+        revision_fingerprint: str,
+    ) -> dict[str, object]:
+        raw = dict(payload)
+        if {"schema_version", "attempt_id", "revision_fingerprint", "state", "digest"}.issubset(raw):
+            state = raw.get("state")
+            if not isinstance(state, Mapping):
+                raise ValueError("checkpoint state is invalid")
+        else:
+            state = raw
+        return serialize_checkpoint(
+            dict(state),
+            attempt_id=attempt_id,
+            revision_fingerprint=revision_fingerprint,
+        )
+
+    def _insert_checkpoint_tx(
+        self,
+        attempt_id: str,
+        payload: Mapping[str, object],
+        *,
+        revision_fingerprint: str,
+        boundary: str | None = None,
+    ) -> Checkpoint:
+        normalized = self._checkpoint_payload(
+            payload,
+            attempt_id=attempt_id,
+            revision_fingerprint=revision_fingerprint,
+        )
+        checkpoint_id = f"checkpoint_{uuid.uuid4().hex[:16]}"
+        now = utc_now()
+        self._connection.execute("DELETE FROM checkpoints WHERE attempt_id=?", (attempt_id,))
+        self._connection.execute(
+            "INSERT INTO checkpoints(checkpoint_id, attempt_id, sequence, schema_version, revision_fingerprint, state_json, digest, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?)",
+            (
+                checkpoint_id,
+                attempt_id,
+                normalized["schema_version"],
+                normalized["revision_fingerprint"],
+                json.dumps(normalized["state"], ensure_ascii=False, separators=(",", ":")),
+                normalized["digest"],
+                now,
+            ),
+        )
+        self._connection.execute(
+            "UPDATE attempts SET checkpoint_ref=? WHERE attempt_id=?",
+            (checkpoint_id, attempt_id),
+        )
+        checkpoint = Checkpoint(
+            checkpoint_id=checkpoint_id,
+            attempt_id=attempt_id,
+            sequence=1,
+            schema_version=int(normalized["schema_version"]),
+            revision_fingerprint=str(normalized["revision_fingerprint"]),
+            state=dict(normalized["state"]),
+            digest=str(normalized["digest"]),
+            created_at=now,
+        )
+        if boundary is not None:
+            row = self._connection.execute(
+                "SELECT turn_id FROM attempts WHERE attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+            if row is not None:
+                self._insert_public_event_tx(
+                    row["turn_id"],
+                    attempt_id,
+                    "checkpoint",
+                    {
+                        "boundary": boundary,
+                        "checkpointId": checkpoint.checkpoint_id,
+                        "sequence": checkpoint.sequence,
+                        "digest": checkpoint.digest,
+                        "revisionFingerprint": checkpoint.revision_fingerprint,
+                    },
+                    created_at=now,
+                )
+        return checkpoint
+
+    def _insert_public_event_tx(
+        self,
+        turn_id: str,
+        attempt_id: str,
+        kind: str,
+        payload: Mapping[str, object],
+        *,
+        created_at: str | None = None,
+    ) -> TraceEvent:
+        event_id = f"evt_{uuid.uuid4().hex[:16]}"
+        now = created_at or utc_now()
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM interaction_trace_events WHERE attempt_id=?",
+            (attempt_id,),
+        ).fetchone()
+        seq = int(row[0])
+        encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
+        self._connection.execute(
+            "INSERT INTO interaction_trace_events(event_id, turn_id, attempt_id, seq, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (event_id, turn_id, attempt_id, seq, kind, encoded, now),
+        )
+        return TraceEvent(
+            event_id=event_id,
+            seq=seq,
+            turn_id=turn_id,
+            attempt_id=attempt_id,
+            kind=kind,
+            payload=dict(payload),
+            created_at=now,
+        )
+
+    @_database_locked
+    def begin_turn_with_attempt(
+        self,
+        conversation_id: str,
+        question: str,
+        scope_doc_ids: Sequence[str],
+        *,
+        retry_of_turn_id: str | None = None,
+        profile_snapshot: Mapping[str, object] | None = None,
+        protocol_fingerprint: str = "unconfigured",
+        initial_checkpoint: Mapping[str, object] | None = None,
+    ) -> tuple[TurnRecord, Attempt]:
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            raise KeyError(conversation_id)
+        question = question.strip()
+        if not question:
+            raise ValueError("Question cannot be empty")
+        now = utc_now()
+        turn_id = f"turn_{uuid.uuid4().hex[:12]}"
+        attempt_id = f"attempt_{turn_id}_001"
+        scope = list(dict.fromkeys(scope_doc_ids))
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(turn_number), 0) + 1 FROM turns WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        turn_number = int(row[0])
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO turns (turn_id, conversation_id, turn_number, retry_of_turn_id, status, scope_doc_ids_json, outcome, stop_reason, observed_revisions_json, progress_events_json, failure_code, retryable, public_message, started_at, finished_at) VALUES (?, ?, ?, ?, 'running', ?, NULL, NULL, ?, '[]', NULL, NULL, NULL, ?, NULL)",
+                (turn_id, conversation_id, turn_number, retry_of_turn_id, json.dumps(scope), "{}", now),
+            )
+            self._connection.execute(
+                "INSERT INTO messages VALUES (?, ?, 'user', ?, '[]', ?)",
+                (f"msg_{uuid.uuid4().hex[:12]}", turn_id, question, now),
+            )
+            self._connection.execute(
+                "INSERT INTO attempts(attempt_id, turn_id, attempt_number, source_attempt_id, resume_reason, protocol_fingerprint, status, profile_snapshot_json, started_at) VALUES (?, ?, 1, NULL, 'initial', ?, 'running', ?, ?)",
+                (attempt_id, turn_id, protocol_fingerprint, json.dumps(dict(profile_snapshot or {}), ensure_ascii=False), now),
+            )
+            self._connection.execute("UPDATE conversations SET updated_at=? WHERE conversation_id=?", (now, conversation_id))
+            if initial_checkpoint is not None:
+                self._insert_checkpoint_tx(
+                    attempt_id,
+                    initial_checkpoint,
+                    revision_fingerprint=str(initial_checkpoint.get("revision_fingerprint", "unconfigured")),
+                    boundary="initial",
+                )
+        return self.get_turn(turn_id), self.get_attempt(attempt_id)  # type: ignore[return-value]
+
     @_database_locked
     def create_attempt(
         self,
@@ -468,11 +697,21 @@ class SQLiteConversationRepository:
         turn_id: str,
         *,
         profile_snapshot: Mapping[str, object] | None = None,
+        attempt_number: int | None = None,
+        source_attempt_id: str | None = None,
+        resume_reason: str = "initial",
+        protocol_fingerprint: str = "unconfigured",
     ) -> None:
+        if attempt_number is None:
+            row = self._connection.execute(
+                "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM attempts WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()
+            attempt_number = int(row[0])
         with self._connection:
             self._connection.execute(
-                "INSERT OR IGNORE INTO attempts(attempt_id, turn_id, status, profile_snapshot_json, started_at) VALUES (?, ?, 'running', ?, ?)",
-                (attempt_id, turn_id, json.dumps(dict(profile_snapshot or {})), utc_now()),
+                "INSERT OR IGNORE INTO attempts(attempt_id, turn_id, attempt_number, source_attempt_id, resume_reason, protocol_fingerprint, status, profile_snapshot_json, started_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+                (attempt_id, turn_id, attempt_number, source_attempt_id, resume_reason, protocol_fingerprint, json.dumps(dict(profile_snapshot or {}), ensure_ascii=False), utc_now()),
             )
 
     @_database_locked
@@ -486,20 +725,354 @@ class SQLiteConversationRepository:
     ) -> None:
         finished = utc_now() if status in {"paused", "completed", "error", "interrupted"} else None
         with self._connection:
-            self._connection.execute(
+            row = self._connection.execute(
+                "SELECT turn_id FROM attempts WHERE attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+            changed = self._connection.execute(
                 "UPDATE attempts SET status=?, error_code=?, error_message=?, finished_at=? WHERE attempt_id=?",
                 (status, error_code, error_message, finished, attempt_id),
             )
+            if row is not None and changed.rowcount == 1:
+                self._insert_public_event_tx(
+                    row["turn_id"],
+                    attempt_id,
+                    "error" if status == "error" else "state",
+                    {
+                        "status": status,
+                        "code": error_code,
+                        "message": error_message,
+                    },
+                )
+
+    @_database_locked
+    def get_attempt(self, attempt_id: str) -> Attempt | None:
+        return self._attempt(
+            self._connection.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        )
+
+    @_database_locked
+    def list_attempts(self, turn_id: str) -> list[Attempt]:
+        rows = self._connection.execute(
+            "SELECT * FROM attempts WHERE turn_id=? ORDER BY attempt_number",
+            (turn_id,),
+        ).fetchall()
+        return [item for row in rows if (item := self._attempt(row)) is not None]
+
+    @_database_locked
+    def latest_attempt(self, turn_id: str) -> Attempt | None:
+        return self._attempt(
+            self._connection.execute(
+                "SELECT * FROM attempts WHERE turn_id=? ORDER BY attempt_number DESC LIMIT 1",
+                (turn_id,),
+            ).fetchone()
+        )
+
+    @_database_locked
+    def load_latest_checkpoint(self, attempt_id: str) -> Checkpoint | None:
+        return self._checkpoint(
+            self._connection.execute(
+                "SELECT * FROM checkpoints WHERE attempt_id=? ORDER BY sequence DESC LIMIT 1",
+                (attempt_id,),
+            ).fetchone()
+        )
+
+    @_database_locked
+    def commit_stable_checkpoint(
+        self,
+        attempt_id: str,
+        checkpoint: Mapping[str, object],
+        *,
+        revision_fingerprint: str | None = None,
+        boundary: str | None = None,
+    ) -> Checkpoint:
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT turn_id, status FROM attempts WHERE attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(attempt_id)
+            if row["status"] != "running":
+                raise ValueError("attempt is no longer active")
+            fingerprint = revision_fingerprint or str(checkpoint.get("revision_fingerprint", "unconfigured"))
+            return self._insert_checkpoint_tx(
+                attempt_id,
+                checkpoint,
+                revision_fingerprint=fingerprint,
+                boundary=boundary,
+            )
+
+    @_database_locked
+    def create_recovery_attempt(
+        self,
+        turn_id: str,
+        source_attempt_id: str,
+        *,
+        profile_snapshot: Mapping[str, object] | None = None,
+        protocol_fingerprint: str | None = None,
+        resume_reason: str = "error_recovery",
+        checkpoint: Mapping[str, object] | None = None,
+    ) -> Attempt:
+        """Atomically allocate one successor Attempt from a source checkpoint."""
+
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            source = self._connection.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND turn_id=?",
+                (source_attempt_id, turn_id),
+            ).fetchone()
+            if source is None:
+                raise KeyError(source_attempt_id)
+            if source["status"] not in {"paused", "error", "interrupted"}:
+                raise ValueError("only a stopped attempt can be recovered")
+            running = self._connection.execute(
+                "SELECT 1 FROM attempts WHERE turn_id=? AND status='running' LIMIT 1",
+                (turn_id,),
+            ).fetchone()
+            if running is not None:
+                raise ValueError("the turn already has an active attempt")
+            latest = self._connection.execute(
+                "SELECT * FROM checkpoints WHERE attempt_id=? ORDER BY sequence DESC LIMIT 1",
+                (source_attempt_id,),
+            ).fetchone()
+            if latest is None and checkpoint is None:
+                raise ValueError("the source attempt has no checkpoint")
+            row = self._connection.execute(
+                "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM attempts WHERE turn_id=?",
+                (turn_id,),
+            ).fetchone()
+            number = int(row[0])
+            attempt_id = f"attempt_{turn_id}_{number:03d}"
+            profile = profile_snapshot if profile_snapshot is not None else json.loads(source["profile_snapshot_json"] or "{}")
+            fingerprint = protocol_fingerprint or source["protocol_fingerprint"] or "unconfigured"
+            now = utc_now()
+            self._connection.execute(
+                "INSERT INTO attempts(attempt_id, turn_id, attempt_number, source_attempt_id, resume_reason, protocol_fingerprint, status, profile_snapshot_json, started_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+                (attempt_id, turn_id, number, source_attempt_id, resume_reason, fingerprint, json.dumps(dict(profile), ensure_ascii=False), now),
+            )
+            source_checkpoint = checkpoint
+            if source_checkpoint is None and latest is not None:
+                source_state = json.loads(latest["state_json"])
+                if isinstance(source_state, dict):
+                    source_state = dict(source_state)
+                    source_state["attempt_id"] = attempt_id
+                    source_state["source_attempt_id"] = source_attempt_id
+                    source_state["recovery_reason"] = resume_reason
+                source_checkpoint = source_state
+                revision = str(latest["revision_fingerprint"])
+            else:
+                if isinstance(source_checkpoint, Mapping):
+                    source_checkpoint = dict(source_checkpoint)
+                    source_checkpoint["attempt_id"] = attempt_id
+                    source_checkpoint["source_attempt_id"] = source_attempt_id
+                    source_checkpoint["recovery_reason"] = resume_reason
+                revision = str(source_checkpoint.get("revision_fingerprint", "unconfigured")) if source_checkpoint else "unconfigured"
+            self._insert_checkpoint_tx(
+                attempt_id,
+                source_checkpoint or {},
+                revision_fingerprint=revision,
+                boundary="recovery_restored",
+            )
+            self._connection.execute(
+                "UPDATE turns SET status='running', failure_code=NULL, retryable=NULL, public_message=NULL, finished_at=NULL WHERE turn_id=?",
+                (turn_id,),
+            )
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
+        return self.get_attempt(attempt_id)  # type: ignore[return-value]
+
+    @_database_locked
+    def pause_attempt(self, attempt_id: str) -> Attempt:
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT turn_id FROM attempts WHERE attempt_id=? AND status='running'",
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                current = self.get_attempt(attempt_id)
+                if current is None:
+                    raise KeyError(attempt_id)
+                return current
+            self._connection.execute(
+                "UPDATE attempts SET status='paused', finished_at=? WHERE attempt_id=? AND status='running'",
+                (utc_now(), attempt_id),
+            )
+            self._connection.execute(
+                "UPDATE turns SET status='paused' WHERE turn_id=? AND status='running'",
+                (row["turn_id"],),
+            )
+            self._insert_public_event_tx(
+                row["turn_id"],
+                attempt_id,
+                "paused",
+                {"status": "paused", "message": "研究已停止，可以继续或重写。"},
+            )
+        return self.get_attempt(attempt_id)  # type: ignore[return-value]
+
+    @_database_locked
+    def finish_attempt(
+        self,
+        attempt_id: str,
+        status: str,
+        *,
+        result: TurnResult | None = None,
+        failure: PublicFailure | None = None,
+        progress_events: Sequence[ProgressRecord] = (),
+        checkpoint: Mapping[str, object] | None = None,
+    ) -> Attempt:
+        if status not in {"completed", "error", "interrupted", "paused"}:
+            raise ValueError("invalid attempt terminal status")
+        now = utc_now()
+        with self._connection:
+            row = self._connection.execute("SELECT turn_id, status FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if row is None:
+                raise KeyError(attempt_id)
+            if row["status"] != "running":
+                return self.get_attempt(attempt_id)  # type: ignore[return-value]
+            changed = self._connection.execute(
+                "UPDATE attempts SET status=?, error_code=?, error_message=?, finished_at=? WHERE attempt_id=? AND status='running'",
+                (status, failure.failure_code if failure else None, failure.public_message if failure else None, now, attempt_id),
+            )
+            if changed.rowcount != 1:
+                return self.get_attempt(attempt_id)  # type: ignore[return-value]
+            if checkpoint is not None:
+                self._insert_checkpoint_tx(
+                    attempt_id,
+                    checkpoint,
+                    revision_fingerprint=str(checkpoint.get("revision_fingerprint", "unconfigured")),
+                    boundary=f"finish_{status}",
+                )
+            if progress_events:
+                self._connection.execute(
+                    "UPDATE turns SET progress_events_json=? WHERE turn_id=?",
+                    (json.dumps([item.model_dump(mode="json") for item in progress_events], ensure_ascii=False), row["turn_id"]),
+                )
+            if result is not None:
+                self._connection.execute(
+                    "UPDATE turns SET status='completed', outcome=?, research_status=?, stop_reason=?, observed_revisions_json=?, finished_at=? WHERE turn_id=?",
+                    (result.outcome, result.research_status, result.stop_reason, json.dumps(result.observed_revisions), now, row["turn_id"]),
+                )
+                self._connection.execute(
+                    "INSERT OR REPLACE INTO messages(message_id, turn_id, role, content, citations_json, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)",
+                    (f"msg_{uuid.uuid4().hex[:12]}", row["turn_id"], result.assistant_content, json.dumps([item.model_dump(mode="json") for item in result.citations]), now),
+                )
+                self._insert_public_event_tx(
+                    row["turn_id"],
+                    attempt_id,
+                    "answer",
+                    {
+                        "outcome": result.outcome,
+                        "researchStatus": result.research_status,
+                        "content": result.assistant_content,
+                        "citations": [item.model_dump(mode="json") for item in result.citations],
+                        "limitations": result.limitations,
+                    },
+                    created_at=now,
+                )
+                self._insert_public_event_tx(
+                    row["turn_id"],
+                    attempt_id,
+                    "complete",
+                    {"status": "completed", "outcome": result.outcome},
+                    created_at=now,
+                )
+            elif failure is not None:
+                self._connection.execute(
+                    "UPDATE turns SET status='failed', failure_code=?, retryable=?, public_message=?, finished_at=? WHERE turn_id=?",
+                    (failure.failure_code, int(failure.retryable), failure.public_message, now, row["turn_id"]),
+                )
+                self._insert_public_event_tx(
+                    row["turn_id"],
+                    attempt_id,
+                    "error",
+                    {
+                        "code": failure.failure_code,
+                        "message": failure.public_message,
+                        "retryable": failure.retryable,
+                    },
+                    created_at=now,
+                )
+            elif status == "completed":
+                self._insert_public_event_tx(
+                    row["turn_id"],
+                    attempt_id,
+                    "complete",
+                    {"status": "completed"},
+                    created_at=now,
+                )
+            else:
+                self._insert_public_event_tx(
+                    row["turn_id"],
+                    attempt_id,
+                    "state",
+                    {"status": status},
+                    created_at=now,
+                )
+        return self.get_attempt(attempt_id)  # type: ignore[return-value]
 
     @_database_locked
     def mark_running_interrupted(self) -> int:
         now = utc_now()
         with self._connection:
-            result = self._connection.execute(
+            running_attempts = self._connection.execute(
+                "SELECT attempt_id, turn_id FROM attempts WHERE status='running'"
+            ).fetchall()
+            attempt_result = self._connection.execute(
+                "UPDATE attempts SET status='interrupted', error_code='internal_error', error_message='The previous run was interrupted.', finished_at=? WHERE status='running'",
+                (now,),
+            )
+            turn_result = self._connection.execute(
                 "UPDATE turns SET status='interrupted', failure_code='internal_error', retryable=1, public_message='The previous run was interrupted.', finished_at=? WHERE status='running'",
                 (now,),
             )
-        return result.rowcount
+            for item in running_attempts:
+                self._insert_public_event_tx(
+                    item["turn_id"],
+                    item["attempt_id"],
+                    "error",
+                    {"code": "internal_error", "message": "The previous run was interrupted.", "retryable": True},
+                    created_at=now,
+                )
+        return attempt_result.rowcount or turn_result.rowcount
+
+    def mark_running_attempts_interrupted(self) -> int:
+        return self.mark_running_interrupted()
+
+    @_database_locked
+    def append_public_event(
+        self,
+        turn_id: str,
+        attempt_id: str,
+        kind: str,
+        payload: Mapping[str, object],
+    ) -> TraceEvent:
+        with self._connection:
+            return self._insert_public_event_tx(turn_id, attempt_id, kind, payload)
+
+    @_database_locked
+    def list_turn_events(self, turn_id: str, *, kind: str | None = None) -> list[TraceEvent]:
+        query = "SELECT * FROM interaction_trace_events WHERE turn_id=?"
+        args: list[object] = [turn_id]
+        if kind:
+            query += " AND kind=?"
+            args.append(kind)
+        query += " ORDER BY rowid"
+        rows = self._connection.execute(query, args).fetchall()
+        return [
+            TraceEvent(
+                event_id=row["event_id"],
+                seq=int(row["seq"]),
+                turn_id=row["turn_id"],
+                attempt_id=row["attempt_id"],
+                kind=row["kind"],
+                payload=json.loads(row["payload_json"]),
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
 
     def _message(self, row: sqlite3.Row | None) -> Message | None:
         if row is None:

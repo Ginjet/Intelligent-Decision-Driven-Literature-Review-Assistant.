@@ -152,7 +152,47 @@ def test_open_item_submission_returns_structured_error_then_repairs():
     assert result.outcome == "answered"
     rejected = session.inputs[2].tool_outputs[0].result["error"]
     assert rejected["code"] == "item_still_open"
-    assert rejected["details"] == {"attempt": 1, "max_attempts": 2}
+    assert rejected["details"]["attempt"] == 1
+    assert rejected["details"]["max_attempts"] == 2
+    assert rejected["details"]["stage"] == "terminal_validation"
+    assert rejected["details"]["errors"] == [
+        {
+            "type": "item_still_open",
+            "path": [],
+            "message": "Every Research Ledger item must be terminal before submission.",
+        }
+    ]
+
+
+def test_terminal_schema_error_returns_every_safe_pydantic_issue():
+    class InvalidTerminalSession(TerminalRepairNativeSession):
+        def next_step(self, step_input):
+            self.inputs.append(step_input)
+            self.step += 1
+            if self.step == 1:
+                return _model_step(_ledger_call("ledger_1", "create", _item()))
+            return _model_step(
+                {
+                    "call_id": f"invalid_{self.step}",
+                    "name": "submit_answer",
+                    "arguments": {
+                        "research_status": 7,
+                        "answer_blocks": "not-an-array",
+                        "unexpected": "must-not-be-echoed",
+                    },
+                }
+            )
+
+    session = InvalidTerminalSession()
+    with pytest.raises(ResearchContractError, match="repair attempts"):
+        ResearchTurnRunner(FakeResearch(), lambda: session).run(_request())
+    error = session.inputs[2].tool_outputs[0].result["error"]
+    assert error["code"] == "invalid_terminal_submission"
+    assert error["message"] == "Terminal submission does not match the required schema."
+    assert error["details"]["stage"] == "terminal_schema"
+    assert len(error["details"]["errors"]) >= 5
+    assert "'input':" not in str(error["details"])
+    assert "must-not-be-echoed" not in str(error["details"])
 
 
 def test_clarification_after_terminal_failure_is_not_user_clarification():

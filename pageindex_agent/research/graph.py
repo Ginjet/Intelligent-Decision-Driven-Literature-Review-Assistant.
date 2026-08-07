@@ -6,14 +6,46 @@ from collections.abc import Callable, Mapping
 from typing import Any, NotRequired, TypedDict
 
 from langgraph.graph import END, StateGraph
+from pydantic import ValidationError
 
 from ..domain import CitationSnapshot, TurnRequest, TurnResult
 from ..model_contracts import ModelStepInput, ModelToolOutput
 from ..ports import ModelTurnSession, PageIndexResearchView, ProgressCallback, ProgressEvent
 from ..trace import record_agent_event
+from ..diagnostics import log_exception
 from .contracts import Clarification, Decision, FinalAnswer, RequestClarificationArguments, SubmitAnswerArguments, ToolResult
+from .checkpoint import RecoveryContext
 from .state import CitationRegistry, ResearchContext, ResearchContractError, derive_research_status, normalize_answer_evidence
 from .tools import ResearchTools
+
+
+def _safe_validation_details(error: ValidationError, *, stage: str) -> dict[str, Any]:
+    """Expose every schema violation without echoing model-supplied values."""
+
+    errors: list[dict[str, Any]] = []
+    for item in error.errors(include_input=False, include_context=False, include_url=False):
+        location = item.get("loc", ())
+        path = [str(part) for part in location] if isinstance(location, tuple) else []
+        errors.append(
+            {
+                "type": str(item.get("type", "validation_error")),
+                "path": path,
+                "message": str(item.get("msg", "Invalid value."))[:500],
+            }
+        )
+    return {
+        "code": "invalid_terminal_submission",
+        "stage": stage,
+        "errors": errors or [{"type": "validation_error", "path": [], "message": "Invalid terminal submission."}],
+    }
+
+
+def _safe_contract_details(code: str, message: str, *, stage: str) -> dict[str, Any]:
+    return {
+        "code": code,
+        "stage": stage,
+        "errors": [{"type": code, "path": [], "message": message[:500]}],
+    }
 
 
 def _emit(
@@ -216,20 +248,74 @@ class ResearchTurnRunner:
         self.max_no_progress_actions = max_no_progress_actions
         self.max_visual_actions = max_vision_calls if max_vision_calls is not None else max_visual_actions
 
-    def run(self, request: TurnRequest, progress: ProgressCallback | None = None) -> TurnResult:
-        session = self.session_factory()
-        if callable(getattr(session, "next_step", None)):
-            return self._run_function_loop(request, progress, session)
-        return self._run_legacy(request, progress, session)
+    def run(
+        self,
+        request: TurnRequest,
+        progress: ProgressCallback | None = None,
+        *,
+        restored_context: ResearchContext | None = None,
+        recovery_context: RecoveryContext | Mapping[str, Any] | None = None,
+        hooks: Any | None = None,
+    ) -> TurnResult:
+        try:
+            session = self.session_factory()
+            if callable(getattr(session, "next_step", None)):
+                return self._run_function_loop(
+                    request,
+                    progress,
+                    session,
+                    restored_context=restored_context,
+                    recovery_context=recovery_context,
+                    hooks=hooks,
+                )
+            return self._run_legacy(
+                request,
+                progress,
+                session,
+                restored_context=restored_context,
+                recovery_context=recovery_context,
+                hooks=hooks,
+            )
+        except Exception as exc:
+            log_exception("pageindex_agent.research", "research runner failed", exc, turn_id=request.turn_id)
+            raise
 
-    def _run_legacy(self, request: TurnRequest, progress: ProgressCallback | None, session: ModelTurnSession) -> TurnResult:
-        context = ResearchContext.create(request)
+    @staticmethod
+    def _assert_attempt_active(hooks: Any | None, stage: str) -> None:
+        callback = getattr(hooks, "assert_attempt_active", None)
+        if callable(callback):
+            callback(stage)
+
+    @staticmethod
+    def _commit_checkpoint(hooks: Any | None, boundary: str, context: ResearchContext) -> None:
+        callback = getattr(hooks, "commit_checkpoint", None)
+        if callable(callback):
+            callback(boundary, context)
+
+    @staticmethod
+    def _record_internal_event(hooks: Any | None, kind: str, metadata: Mapping[str, Any]) -> None:
+        callback = getattr(hooks, "record_internal_event", None)
+        if callable(callback):
+            callback(kind, metadata)
+
+    def _run_legacy(
+        self,
+        request: TurnRequest,
+        progress: ProgressCallback | None,
+        session: ModelTurnSession,
+        *,
+        restored_context: ResearchContext | None = None,
+        recovery_context: RecoveryContext | Mapping[str, Any] | None = None,
+        hooks: Any | None = None,
+    ) -> TurnResult:
+        context = restored_context or ResearchContext.create(request)
         if self.max_actions is not None:
             context.budget.max_evidence_actions = self.max_actions
         if self.max_no_progress_actions is not None:
             context.budget.max_no_progress = self.max_no_progress_actions
         tools = ResearchTools(self.view, context, vision=bool(getattr(session, "vision", False)))
         context.vision_enabled = tools.vision
+        self._commit_checkpoint(hooks, "initial", context)
         progress = progress or (lambda _event: None)
         set_retry_callback = getattr(session, "set_retry_callback", None)
         if callable(set_retry_callback):
@@ -496,11 +582,15 @@ class ResearchTurnRunner:
         request: TurnRequest,
         progress: ProgressCallback | None,
         session: ModelTurnSession,
+        *,
+        restored_context: ResearchContext | None = None,
+        recovery_context: RecoveryContext | Mapping[str, Any] | None = None,
+        hooks: Any | None = None,
     ) -> TurnResult:
         """Run the formal native-function protocol for one frozen turn."""
 
         progress = progress or (lambda _event: None)
-        context = ResearchContext.create(request)
+        context = restored_context or ResearchContext.create(request)
         # Formal and legacy loops share the request's hard action boundaries.
         # Reaching the boundary switches the model to finalization, where
         # insufficient/blocked items can be closed with an explicit missing
@@ -516,6 +606,7 @@ class ResearchTurnRunner:
         configure = getattr(session, "configure_turn", None)
         if callable(configure):
             configure(request, context.model_context(), tools=catalog)
+        self._commit_checkpoint(hooks, "initial", context)
         set_retry_callback = getattr(session, "set_retry_callback", None)
         if callable(set_retry_callback):
             set_retry_callback(lambda attempt, total, classification="transient": _emit(progress, "action", f"模型调用失败，正在重试（第 {attempt}/{total} 次，{classification}）"))
@@ -523,8 +614,10 @@ class ResearchTurnRunner:
         pending_outputs: list[ModelToolOutput] = []
         replay_offset = 0
         repair_attempts = 0
+        recovery_emitted = False
         try:
             while True:
+                self._assert_attempt_active(hooks, "before_model_request")
                 temporary_images, shown_ids = self._pending_images(context)
                 if context.context_budget.hard_exhausted_with_images(len(temporary_images)):
                     context.control.must_finalize = True
@@ -543,9 +636,25 @@ class ResearchTurnRunner:
                 must_finalize = context.control.must_finalize or context.budget.requires_finalization
                 if must_finalize:
                     context.control.enter_finalization(context.control.stop_reason or context.budget.stop_reason)
+                    self._commit_checkpoint(hooks, "finalization_entered", context)
                 _emit(progress, "phase", "正在收敛研究结果" if must_finalize else "正在判断下一项研究动作")
                 state_events = context.replay.since(replay_offset)
                 replay_offset = len(context.replay.events)
+                if recovery_context is not None and not recovery_emitted:
+                    recovery = (
+                        recovery_context.model_dump(mode="json")
+                        if isinstance(recovery_context, RecoveryContext)
+                        else dict(recovery_context)
+                    )
+                    state_events = (
+                        *state_events,
+                        {
+                            "kind": "RecoveryContext",
+                            "reason": str(recovery.get("reason", "error_recovery")),
+                            "previous_error": recovery.get("previous_error"),
+                        },
+                    )
+                    recovery_emitted = True
                 operation = "protocol_repair" if repair_attempts else (
                     "finalization" if must_finalize else "visual_finding" if temporary_images else "research"
                 )
@@ -567,6 +676,7 @@ class ResearchTurnRunner:
                     repair_attempts += 1
                     context.replay.append("ProtocolRepairRequested", message=str(exc)[:500])
                     continue
+                self._assert_attempt_active(hooks, "after_model_result")
                 context.mark_visual_source_shown(shown_ids)
                 context.context_budget.record(step.usage)
                 context.replay.append(
@@ -576,6 +686,7 @@ class ResearchTurnRunner:
                     total_input_tokens=context.context_budget.input_tokens,
                     total_output_tokens=context.context_budget.output_tokens,
                 )
+                self._commit_checkpoint(hooks, "model_result", context)
                 if step.status == "failed":
                     failure = step.failure
                     raise ResearchContractError(
@@ -614,6 +725,7 @@ class ResearchTurnRunner:
                                     call,
                                     "invalid_terminal_submission",
                                     "Clarification cannot replace a rejected terminal submission.",
+                                    hooks=hooks,
                                 )
                             )
                             continue
@@ -622,6 +734,8 @@ class ResearchTurnRunner:
                         except Exception as exc:
                             pending_outputs.append(self._error_output(call, "invalid_terminal_submission", str(exc)))
                             continue
+                        self._assert_attempt_active(hooks, "clarification")
+                        self._commit_checkpoint(hooks, "clarification", context)
                         return TurnResult(
                             outcome="clarification_required",
                             assistant_content=clarification.question,
@@ -630,19 +744,55 @@ class ResearchTurnRunner:
                         )
                     try:
                         answer = SubmitAnswerArguments.model_validate(call.arguments)
-                        return self._finalize_submission(context, answer)
-                    except ResearchContractError as exc:
-                        pending_outputs.append(self._terminal_error_output(context, call, exc.code, exc.public_message))
+                        self._assert_attempt_active(hooks, "finalization_result")
+                        result = self._finalize_submission(context, answer)
+                        self._commit_checkpoint(hooks, "completed", context)
+                        return result
+                    except ValidationError as exc:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                "invalid_terminal_submission",
+                                "Terminal submission does not match the required schema.",
+                                details=_safe_validation_details(exc, stage="terminal_schema"),
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
                         continue
-                    except Exception as exc:
-                        pending_outputs.append(self._terminal_error_output(context, call, "invalid_terminal_submission", str(exc)))
+                    except ResearchContractError as exc:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                exc.code,
+                                exc.public_message,
+                                details=_safe_contract_details(exc.code, exc.public_message, stage="terminal_validation"),
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
+                        continue
+                    except Exception:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                "invalid_terminal_submission",
+                                "Terminal submission could not be validated.",
+                                details=_safe_contract_details("invalid_terminal_submission", "Terminal submission could not be validated.", stage="terminal_validation"),
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
                         continue
                 if controls and (len(controls) != 1 or len(calls) != 1):
                     pending_outputs.extend(self._error_outputs(calls, "control_call_must_be_exclusive", "A control call must be the only call in a response."))
                     continue
                 if controls:
                     call = controls[0]
-                    result = self._execute_function_call(tools, context, call, progress)
+                    result = self._execute_function_call(tools, context, call, progress, hooks=hooks)
                     pending_outputs.append(ModelToolOutput(call_id=call.call_id, name=call.name, result=result))
                     continue
 
@@ -660,7 +810,7 @@ class ResearchTurnRunner:
                     elif self._depends_on_sibling(call, available_handles, available_continuations, context):
                         result = self._error_result(call, "dependency_requires_next_decision", "This call depends on an ID created by a sibling call.")
                     else:
-                        result = self._execute_function_call(tools, context, call, progress)
+                        result = self._execute_function_call(tools, context, call, progress, hooks=hooks)
                         available_handles = {item.handle_id for item in context.handles.items.values() if item.active}
                         available_continuations = {item.continuation_id for item in context.continuations.active()} if context.continuations else set()
                     pending_outputs.append(ModelToolOutput(call_id=call.call_id, name=call.name, result=result))
@@ -727,6 +877,10 @@ class ResearchTurnRunner:
         call: Any,
         code: str,
         message: str,
+        *,
+        details: Mapping[str, Any] | None = None,
+        progress: ProgressCallback | None = None,
+        hooks: Any | None = None,
     ) -> ModelToolOutput:
         attempt = self._record_terminal_failure(
             context,
@@ -735,11 +889,21 @@ class ResearchTurnRunner:
             message=message,
             research_item_ids=self._terminal_item_ids(call),
         )
+        self._commit_checkpoint(hooks, "terminal_rejected", context)
+        if progress is not None:
+            _emit(
+                progress,
+                "error",
+                "终态提交被拒绝，需要修正后重新提交",
+                error_code=code,
+            )
+        safe_details = dict(details or _safe_contract_details(code, message, stage="terminal_validation"))
+        safe_details.update({"attempt": attempt, "max_attempts": 2})
         return self._error_output(
             call,
             code,
             message,
-            details={"attempt": attempt, "max_attempts": 2},
+            details=safe_details,
         )
 
     @staticmethod
@@ -835,7 +999,15 @@ class ResearchTurnRunner:
             shown.append(observation_id)
         return tuple(images), shown
 
-    def _execute_function_call(self, tools: ResearchTools, context: ResearchContext, call: Any, progress: ProgressCallback) -> dict[str, Any]:
+    def _execute_function_call(
+        self,
+        tools: ResearchTools,
+        context: ResearchContext,
+        call: Any,
+        progress: ProgressCallback,
+        *,
+        hooks: Any | None = None,
+    ) -> dict[str, Any]:
         arguments = dict(call.arguments)
         arguments["call_id"] = call.call_id
         objective = _event_objective(arguments)
@@ -849,6 +1021,7 @@ class ResearchTurnRunner:
             locator=locator,
         )
         logical_key = tools.logical_operation_key(call.name, call.arguments)
+        self._assert_attempt_active(hooks, "before_budget_reservation")
         if not context.budget.try_consume(call.name, logical_key):
             result = self._error_result(
                 call,
@@ -856,12 +1029,14 @@ class ResearchTurnRunner:
                 "The evidence research budget does not allow a new logical operation.",
             )
         else:
+            self._commit_checkpoint(hooks, "budget_reserved", context)
             try:
                 result = tools.execute(call.name, arguments)
             except ResearchContractError as exc:
                 if exc.code == "stale_revision":
                     raise
                 result = self._error_result(call, exc.code, exc.public_message)
+            self._assert_attempt_active(hooks, "after_tool_result")
         research_item_ids = call.arguments.get("research_item_ids", [])
         context.record_tool_result(
             result,
@@ -883,6 +1058,7 @@ class ResearchTurnRunner:
                         context.evidence_links.append(link)
                         context.replay.append("EvidenceLinked", **link)
         context.replay.append("ToolResult", call_id=call.call_id, tool_name=call.name, status=result.get("status"))
+        self._commit_checkpoint(hooks, "tool_result", context)
         record_agent_event("agent.tool.result", payload={"call_id": call.call_id, "tool_name": call.name, "result": result})
         effect = result.get("effect") if isinstance(result.get("effect"), Mapping) else {}
         context.budget.record(str(result.get("status", "error")), effect)
@@ -1016,8 +1192,6 @@ class ResearchTurnRunner:
                 except ResearchContractError as exc:
                     raise ResearchContractError(exc.code, exc.public_message, status="error") from exc
             text, evidence_ids = normalize_answer_evidence(block.text, block.evidence_ids, context.observations)
-            if block.claim_type == "inference" and not any(word in text.casefold() for word in ("may", "might", "likely", "suggest", "可能", "推断", "推测")):
-                raise ResearchContractError("invalid_terminal_submission", "Inference claims must use inference wording.", status="error")
             block_citations = registry.citations_for(evidence_ids)
             for citation in block_citations:
                 if citation.citation_id not in seen:

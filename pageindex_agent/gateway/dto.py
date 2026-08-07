@@ -145,7 +145,12 @@ def message_payload(value: Message) -> dict[str, Any]:
     }
 
 
-def turn_payload(value: TurnRecord, messages: list[Message] | None = None) -> dict[str, Any]:
+def turn_payload(
+    value: TurnRecord,
+    messages: list[Message] | None = None,
+    *,
+    execution: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     progress_events: list[dict[str, Any]] = []
     for item in value.progress_events:
         event = {"kind": item.kind, "message": item.message}
@@ -185,6 +190,7 @@ def turn_payload(value: TurnRecord, messages: list[Message] | None = None) -> di
         "messages": [message_payload(item) for item in messages or []],
         "startedAt": value.started_at,
         "finishedAt": value.finished_at,
+        "execution": execution,
     }
 
 

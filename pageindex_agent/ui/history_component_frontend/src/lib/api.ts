@@ -76,6 +76,20 @@ export type Failure = {
   publicMessage: string;
 };
 
+export type ExecutionPublicStatus = "running" | "paused" | "recoverable_error" | "unrecoverable_error" | "completed";
+export type PrimaryAction = "pause" | "continue" | "resume_from_checkpoint" | null;
+
+export type ExecutionView = {
+  attemptId: string | null;
+  attemptNumber: number | null;
+  publicStatus: ExecutionPublicStatus;
+  primaryAction: PrimaryAction;
+  checkpointAvailable: boolean;
+  status: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+};
+
 export type Turn = {
   turnId: string;
   conversationId: string;
@@ -92,6 +106,7 @@ export type Turn = {
   messages: Message[];
   startedAt: string;
   finishedAt: string | null;
+  execution: ExecutionView;
 };
 
 export type Document = {
@@ -192,7 +207,7 @@ export const api = {
   turns: (conversationId: string) => request<{ items: Turn[]; offset: number; limit: number }>(`/api/v1/conversations/${conversationId}/turns?offset=0&limit=200`),
   turn: (turnId: string) => request<Turn>(`/api/v1/turns/${turnId}`),
   submit: (conversationId: string, question: string, commandId: string) => request<{ turnId: string; attemptId: string; scopeDocIds: string[] }>(`/api/v1/conversations/${conversationId}/turns`, { method: "POST", body: JSON.stringify({ question, commandId }), headers: { "Content-Type": "application/json" } }),
-  command: (turnId: string, attemptId: string, command: "pause" | "resume" | "retry", commandId: string) => request<{ turnId: string; attemptId: string; status: string }>(`/api/v1/turns/${turnId}/attempts/${attemptId}/${command}`, { method: "POST", body: JSON.stringify({ commandId }), headers: { "Content-Type": "application/json" } }),
+  command: (turnId: string, attemptId: string, command: "pause" | "resume", commandId: string) => request<{ turnId: string; attemptId: string; attemptNumber?: number; status: string }>(`/api/v1/turns/${turnId}/attempts/${attemptId}/${command}`, { method: "POST", body: JSON.stringify({ commandId }), headers: { "Content-Type": "application/json" } }),
   rewrite: (turnId: string, question: string, commandId: string) => request<{ turnId: string; attemptId: string }>(`/api/v1/turns/${turnId}/rewrite`, { method: "POST", body: JSON.stringify({ question, commandId }), headers: { "Content-Type": "application/json" } }),
   preview: (citationId: string) => request<Record<string, unknown>>(`/api/v1/citations/${citationId}/preview`),
   trace: (turnId: string) => request<{ items: WorkspaceEvent[]; redacted: boolean }>(`/api/v1/turns/${turnId}/trace`),

@@ -73,7 +73,22 @@ class DemoManagement:
 
 
 class DemoRunner:
+    def __init__(self) -> None:
+        self.pause_calls: dict[str, int] = {}
+
     def run(self, _request, progress=None):
+        if _request.question == "Pause fixture":
+            count = self.pause_calls.get(_request.turn_id, 0) + 1
+            self.pause_calls[_request.turn_id] = count
+            if count == 1:
+                if progress:
+                    progress(ProgressEvent(kind="phase", message="Fixture pause boundary"))
+                # The gateway must persist pause before this late model result returns.
+                time.sleep(0.9)
+                return TurnResult(outcome="answered", assistant_content="Late fixture answer")
+            if progress:
+                progress(ProgressEvent(kind="phase", message="Fixture recovery phase"))
+            return TurnResult(outcome="answered", assistant_content="Recovered fixture answer")
         if progress:
             progress(ProgressEvent(kind="phase", message="Fixture phase"))
             time.sleep(0.2)
@@ -153,9 +168,13 @@ def main() -> int:
             browser = playwright.chromium.launch(headless=True)
             context = browser.new_context(viewport={"width": 1440, "height": 1000})
             page = context.new_page()
+            console_errors: list[str] = []
+            page_errors: list[str] = []
+            http_errors: list[str] = []
             page.on("dialog", lambda dialog: dialog.accept())
-            page.on("console", lambda message: print(f"browser console [{message.type}]: {message.text}"))
-            page.on("pageerror", lambda error: print(f"browser page error: {error}"))
+            page.on("console", lambda message: console_errors.append(message.text) if message.type == "error" else print(f"browser console [{message.type}]: {message.text}"))
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.on("response", lambda response: http_errors.append(f"{response.status} {response.url}") if response.status >= 400 else None)
             page.on("requestfailed", lambda request: print(f"browser request failed: {request.url} {request.failure}"))
             base_url = f"http://127.0.0.1:{port}/"
             page.goto(base_url, wait_until="domcontentloaded")
@@ -206,6 +225,22 @@ def main() -> int:
             page.locator(".trace-content").wait_for(timeout=10_000)
             page.locator(".trace-item").first.wait_for(timeout=10_000)
             page.get_by_text("正在查找：fixture answer", exact=True).first.wait_for(timeout=10_000)
+
+            composer = page.locator("textarea[aria-label='研究问题']")
+            composer.fill("Pause fixture")
+            composer.press("Control+Enter")
+            pause_button = page.get_by_role("button", name="暂停", exact=True)
+            pause_button.wait_for(timeout=10_000)
+            pause_button.click()
+            page.get_by_role("button", name="继续", exact=True).wait_for(timeout=10_000)
+            page.wait_for_timeout(1_100)
+            if page.get_by_text("Late fixture answer", exact=True).count():
+                raise AssertionError("a paused Attempt published a late answer")
+            page.get_by_role("button", name="继续", exact=True).click()
+            page.get_by_text("Recovered fixture answer", exact=True).wait_for(timeout=10_000)
+            if page.get_by_text("Late fixture answer", exact=True).count():
+                raise AssertionError("a paused Attempt leaked into the recovered trace")
+
             for index in range(7):
                 composer = page.locator("textarea[aria-label='研究问题']")
                 expected_turns = index + 2
@@ -305,6 +340,20 @@ def main() -> int:
                 raise AssertionError("mobile workspace has horizontal overflow")
             if args.screenshots:
                 page.screenshot(path=str(args.output_root / "mobile.png"), full_page=True)
+            expected_model_catalog_errors = [
+                item for item in http_errors
+                if item.startswith("503 ") and item.endswith("/api/v1/models")
+            ]
+            unexpected_http_errors = [item for item in http_errors if item not in expected_model_catalog_errors]
+            unexpected_console_errors = [
+                item for item in console_errors
+                if "status of 503" not in item
+            ]
+            if unexpected_console_errors or page_errors or unexpected_http_errors:
+                raise AssertionError(
+                    "browser runtime errors: "
+                    f"console={unexpected_console_errors!r}, page={page_errors!r}, http={unexpected_http_errors!r}"
+                )
             context.close()
             browser.close()
     finally:
