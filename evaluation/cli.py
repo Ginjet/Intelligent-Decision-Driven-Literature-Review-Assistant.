@@ -22,6 +22,7 @@ from typing import Any
 from .config import EvaluationError, load_evaluation_config, profile_manifest
 from .dataset import (
     CollectedCase,
+    EVALUATION_PROTOCOL_VERSION,
     RunManifest,
     load_case_inputs,
     load_corpus,
@@ -38,7 +39,6 @@ from .isolation import (
 from .report import publish_report
 
 PROTOCOL_VERSION = "ragas-evaluation-protocol.v1"
-EVALUATION_PROTOCOL_VERSION = "ragas-0.4.3-collections.v1"
 
 
 def _git_revision() -> str:
@@ -130,6 +130,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     score.add_argument("--request-timeout-seconds", type=float, default=None)
     score.add_argument("--max-concurrency", type=int, default=None)
     score.add_argument("--provider-retries", type=int, default=None)
+    score.add_argument("--overwrite-score", action="store_true")
 
     run = subparsers.add_parser("run")
     _add_common(run)
@@ -490,6 +491,7 @@ def _score_impl(args: argparse.Namespace) -> int:
             else profile.runtime.provider_retries
         ),
         only_case=args.only_case,
+        overwrite=getattr(args, "overwrite_score", False),
     )
     manifest.judge_profile = profile_manifest(profile, profile_name=config.active_profile)
     manifest.judge_profile["model"] = args.evaluator_model or profile.model

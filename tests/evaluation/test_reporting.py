@@ -21,7 +21,7 @@ def _manifest() -> RunManifest:
     return RunManifest(
         run_id="run-test",
         protocol_version="ragas-evaluation-protocol.v1",
-        evaluation_protocol_version="ragas-0.4.3-collections.v1",
+        evaluation_protocol_version="ragas-0.4.3-collections.v2",
         dataset_sha256="X" * 64,
         corpus_sha256="Y" * 64,
         git_revision="abc1234",
@@ -150,7 +150,7 @@ def test_publish_report_is_atomic_and_readable(tmp_path: Path) -> None:
 
 def test_report_markdown_includes_judge_and_fingerprint() -> None:
     markdown = build_report_markdown(_manifest(), _cases(), [_scored("Q0001")])
-    assert "ragas-0.4.3-collections.v1" in markdown
+    assert "ragas-0.4.3-collections.v2" in markdown
     assert "deepseek-v4-pro" in markdown
     assert "baseline" in markdown
 

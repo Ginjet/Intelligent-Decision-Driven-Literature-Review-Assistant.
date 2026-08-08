@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -21,6 +22,7 @@ from pydantic import ValidationError
 from .config import EvaluatorProfile, resolve_credential
 from .dataset import (
     CollectedCase,
+    EVALUATION_PROTOCOL_VERSION,
     GoldCase,
     MetricValue,
     ScoredCase,
@@ -354,12 +356,16 @@ def score_run(
     max_concurrency: int | None = None,
     provider_retries: int = 2,
     only_case: str | None = None,
+    overwrite: bool = False,
 ) -> tuple[list[ScoredCase], dict[str, int], str]:
     """Score all immutable collected cases and append score JSONL records.
 
     Returns ``(scored_cases, status_counts, fingerprint)``.  Does not launch the
     Agent, does not read gold into the collect path, and never overwrites the
-    original cases.jsonl.
+    original cases.jsonl.  With ``overwrite=True`` the selected cases are all
+    re-scored (existing scores included); the previous scores.jsonl is backed
+    up to scores.legacy.jsonl first and the file is replaced atomically.
+    Unselected existing scores are preserved either way.
     """
     run_dir = Path(run_dir)
     cases = _load_cases(run_dir / "cases.jsonl")
@@ -379,25 +385,51 @@ def score_run(
         max_concurrency=max_concurrency,
         provider_retries=provider_retries,
     )
-    existing = _existing_scores(run_dir / "scores.jsonl")
-    pending = [case for case in cases.values() if case.case_id not in existing]
+    scores_path = run_dir / "scores.jsonl"
+    existing = _existing_scores(scores_path)
+    if overwrite:
+        selected_ids = set(cases)
+        to_score = list(cases.values())
+        preserved = {
+            case_id: case
+            for case_id, case in existing.items()
+            if case_id not in selected_ids
+        }
+        if scores_path.is_file():
+            backup_path = run_dir / "scores.legacy.jsonl"
+            backup_path.write_text(
+                scores_path.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+    else:
+        to_score = [case for case in cases.values() if case.case_id not in existing]
+        preserved = {}
     start = time.monotonic()
-    if pending:
-        results = asyncio.run(scorer.score_all(pending, gold))
+    if to_score:
+        results = asyncio.run(scorer.score_all(to_score, gold))
     else:
         results = []
     elapsed = time.monotonic() - start
-    combined = list(existing.values()) + results
-    combined.sort(key=lambda item: item.case_id)
-    scores_path = run_dir / "scores.jsonl"
-    for case in results:
-        _append_score(scores_path, case)
+    if overwrite:
+        combined = {**preserved, **{case.case_id: case for case in results}}
+        combined = [combined[case_id] for case_id in sorted(combined)]
+        scores_path.parent.mkdir(parents=True, exist_ok=True)
+        temp = scores_path.with_name(scores_path.name + ".tmp")
+        with temp.open("w", encoding="utf-8") as stream:
+            for case in combined:
+                stream.write(case.model_dump_json() + "\n")
+        os.replace(temp, scores_path)
+    else:
+        combined = list(existing.values()) + results
+        combined.sort(key=lambda item: item.case_id)
+        for case in results:
+            _append_score(scores_path, case)
     counts: dict[str, int] = {}
     for case in combined:
         counts[case.record_status] = counts.get(case.record_status, 0) + 1
     counts["score_elapsed_seconds"] = int(elapsed)
     fingerprint = model_fingerprint(profile, model=model)
-    fingerprint["score_protocol_version"] = "ragas-0.4.3-collections-v1"
+    fingerprint["score_protocol_version"] = EVALUATION_PROTOCOL_VERSION
     return combined, counts, json.dumps(fingerprint, sort_keys=True)
 
 

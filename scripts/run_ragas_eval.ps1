@@ -17,7 +17,8 @@ param(
     [string]$CaseIds = "",
     [string]$EvaluatorModel = "",
     [switch]$SkipPreflight,
-    [switch]$KeepServices
+    [switch]$KeepServices,
+    [switch]$OverwriteScore
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,6 +57,7 @@ try {
                 "--profile", $Profile
             ))
             if ($EvaluatorModel) { $args += @("--evaluator-model", $EvaluatorModel) }
+            if ($OverwriteScore) { $args += "--overwrite-score" }
             & uv @args
         }
         "Smoke" {

@@ -303,3 +303,89 @@ def test_score_only_rerun_uses_existing_collection(monkeypatch, sample_run_dir: 
     )
     assert (sample_run_dir / "scores.jsonl").read_text(encoding="utf-8") == before
     assert len(scored2) == 2
+
+
+def test_score_run_overwrite_rescores_selected_and_backs_up(
+    monkeypatch, sample_run_dir: Path, tmp_path: Path
+) -> None:
+    """overwrite=True re-scores selected cases, preserves unselected, backs up legacy."""
+    import json
+
+    from evaluation.config import EvaluatorProfile
+    from evaluation.scorer import score_run
+
+    profile = EvaluatorProfile(
+        provider_id="fake",
+        base_url="http://127.0.0.1",
+        model="fake",
+        credential_env="FAKE_EVAL_KEY",
+        wire_api="chat_completions",
+    )
+
+    class FakeRagasScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def score_all(self, collected_cases, gold_cases):
+            results = []
+            for collected in collected_cases:
+                gold = gold_cases.get(collected.case_id)
+                if gold is None:
+                    continue
+                from evaluation.dataset import MetricValue
+
+                kwargs = {
+                    "case_id": collected.case_id,
+                    "record_status": collected.record_status,
+                    "answerability": gold.answerability,
+                    "metrics": [MetricValue(metric="factual_correctness", value=0.9, reason="ok")],
+                }
+                if not gold.answerable:
+                    kwargs["refusal_basis"] = "structural"
+                    kwargs["correct_refusal"] = True
+                results.append(
+                    __import__("evaluation.dataset", fromlist=["ScoredCase"]).ScoredCase(**kwargs)
+                )
+            return results
+
+    monkeypatch.setenv("FAKE_EVAL_KEY", "test-key")
+    monkeypatch.setattr("evaluation.scorer.RagasScorer", FakeRagasScorer)
+
+    gold_path = tmp_path / "gold.json"
+    gold_path.write_text(json.dumps(
+        {
+            "test_cases": [
+                {"id": "Q0001", "gold": {"answerability": "answerable", "reference_answer_zh": "r", "claims": [], "evidence_sets": []}},
+                {"id": "Q0103", "gold": {"answerability": "unanswerable", "reference_answer_zh": "r"}},
+            ]
+        },
+        ensure_ascii=False,
+    ), encoding="utf-8")
+
+    # First pass scores both cases.
+    score_run(run_dir=sample_run_dir, gold_path=gold_path, profile=profile, env_file=None)
+    first_lines = [
+        line for line in (sample_run_dir / "scores.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(first_lines) == 2
+
+    # Second pass overwrites only Q0103; Q0001's existing score must be preserved.
+    score_run(
+        run_dir=sample_run_dir,
+        gold_path=gold_path,
+        profile=profile,
+        env_file=None,
+        only_case="Q0103",
+        overwrite=True,
+    )
+    assert (sample_run_dir / "scores.legacy.jsonl").is_file()
+    assert (sample_run_dir / "scores.legacy.jsonl").read_text(encoding="utf-8") == "\n".join(first_lines) + "\n"
+    records = {
+        json.loads(line)["case_id"]: json.loads(line)
+        for line in (sample_run_dir / "scores.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    assert set(records) == {"Q0001", "Q0103"}
+    assert records["Q0001"]["refusal_basis"] is None  # preserved, not re-scored
+    assert records["Q0103"]["refusal_basis"] == "structural"  # re-scored with the new field
+    assert not (sample_run_dir / "scores.jsonl.tmp").exists()  # atomic replace left no temp file

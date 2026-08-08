@@ -7,6 +7,9 @@ from pathlib import Path
 import pytest
 
 from evaluation.dataset import (
+    EVALUATION_PROTOCOL_VERSION,
+    ScoredCase,
+    SemanticRefusalVerdict,
     load_case_inputs,
     load_corpus,
     load_gold,
@@ -93,3 +96,41 @@ def test_collect_artifacts_never_contain_gold(sample_run_dir: Path) -> None:
         assert "quote_en" not in record
         assert "evidence_sets" not in record
         assert "supports_claims" not in record
+
+
+def test_evaluation_protocol_version_is_v2() -> None:
+    assert EVALUATION_PROTOCOL_VERSION == "ragas-0.4.3-collections.v2"
+
+
+def test_semantic_refusal_verdict_rejects_extra_fields() -> None:
+    with pytest.raises(ValueError):
+        SemanticRefusalVerdict(
+            refused_semantically=True,
+            asserts_definite_conclusion=False,
+            reason="ok",
+            extra_field="boom",
+        )
+
+
+def test_scored_case_refusal_fields_default_to_none() -> None:
+    case = ScoredCase(case_id="Q0103", record_status="completed")
+    assert case.refusal_basis is None
+    assert case.refusal_verdict is None
+    assert case.refusal_judge_error is None
+
+
+def test_legacy_v1_scored_record_loads_with_refusal_fields_none(tmp_path: Path) -> None:
+    """A v1 scores.jsonl record without the new fields must load unchanged."""
+    from evaluation.scorer import _existing_scores
+
+    scores_path = tmp_path / "scores.jsonl"
+    scores_path.write_text(
+        '{"case_id":"Q0103","record_status":"completed","answerability":"unanswerable","correct_refusal":false,"metrics":[]}\n',
+        encoding="utf-8",
+    )
+    loaded = _existing_scores(scores_path)
+    case = loaded["Q0103"]
+    assert case.correct_refusal is False
+    assert case.refusal_basis is None
+    assert case.refusal_verdict is None
+    assert case.refusal_judge_error is None

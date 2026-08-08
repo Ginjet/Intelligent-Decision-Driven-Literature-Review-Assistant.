@@ -43,6 +43,9 @@ def _json_hash(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+EVALUATION_PROTOCOL_VERSION = "ragas-0.4.3-collections.v2"
+
+
 # ---------------------------------------------------------------------------
 # collect-side objects (no gold fields)
 # ---------------------------------------------------------------------------
@@ -250,6 +253,14 @@ class GoldEvidenceAudit(StrictModel):
     supports_claims: list[str] = Field(default_factory=list)
 
 
+class SemanticRefusalVerdict(StrictModel):
+    """Structured verdict from the semantic refusal judge (rubric v1)."""
+
+    refused_semantically: bool
+    asserts_definite_conclusion: bool
+    reason: str
+
+
 class ScoredCase(StrictModel):
     case_id: str
     record_status: str
@@ -257,6 +268,9 @@ class ScoredCase(StrictModel):
     correct_refusal: bool | None = None
     false_refusal: bool = False
     refusal_detected: bool = False
+    refusal_basis: Literal["structural", "semantic", "none", "error"] | None = None
+    refusal_verdict: SemanticRefusalVerdict | None = None
+    refusal_judge_error: str | None = None
     citation_locator_hits: int = 0
     citation_locator_total: int = 0
     elapsed_seconds: float | None = None
@@ -456,6 +470,7 @@ __all__ = [
     "CitationAudit",
     "CollectedCase",
     "CorpusDocument",
+    "EVALUATION_PROTOCOL_VERSION",
     "FailureEnvelope",
     "GoldCase",
     "GoldClaim",
@@ -466,6 +481,7 @@ __all__ = [
     "RunManifest",
     "ScoredCase",
     "ScoreInputs",
+    "SemanticRefusalVerdict",
     "UNANSWERABLE_REFUSAL_REFERENCE",
     "gold_evidence_audit",
     "load_case_inputs",
