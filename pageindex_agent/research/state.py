@@ -425,13 +425,31 @@ class BudgetState:
         self.evidence_actions_used += 1
         return True
 
+    def release(self, logical_operation_key: str | None = None) -> None:
+        """Return a reservation that was rejected before external evidence ran."""
+
+        if logical_operation_key is None or logical_operation_key not in self.billed_operation_keys:
+            return
+        self.billed_operation_keys.remove(logical_operation_key)
+        self.evidence_actions_used = max(self.evidence_actions_used - 1, 0)
+        if self.stop_reason == "budget_exhausted" and self.evidence_actions_used < self.max_evidence_actions:
+            self.stop_reason = None
+
     def can_attempt(self, name: str, logical_operation_key: str | None = None) -> bool:
         return self.try_consume(name, logical_operation_key)
 
     def consume(self, name: str, logical_operation_key: str | None = None) -> bool:
         return self.try_consume(name, logical_operation_key)
 
-    def record(self, status: str, effect: Mapping[str, Any] | None = None) -> None:
+    def record(
+        self,
+        status: str,
+        effect: Mapping[str, Any] | None = None,
+        *,
+        count_no_progress: bool = True,
+    ) -> None:
+        if not count_no_progress:
+            return
         delta = effect or {}
         has_delta = any(
             isinstance(delta.get(key), int) and delta.get(key, 0) > 0

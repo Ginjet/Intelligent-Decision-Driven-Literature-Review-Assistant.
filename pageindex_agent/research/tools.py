@@ -553,6 +553,11 @@ class ResearchTools:
             details=self._repair_details(name) if retryable else None,
         )
 
+    @staticmethod
+    def is_model_correction_result(result: Mapping[str, Any]) -> bool:
+        error = result.get("error")
+        return isinstance(error, Mapping) and error.get("code") in _MODEL_CORRECTABLE_CODES
+
     def validate_evidence_tasks(self, arguments: Mapping[str, Any]) -> tuple[str, ...]:
         """Validate research intent before a budget reservation or PageIndex call."""
 
@@ -576,6 +581,37 @@ class ResearchTools:
                 raise ResearchContractError("evidence_task_not_open", f"The evidence task {item_id} is not open.")
         return ids
 
+    def validate_model_call(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Return model-facing correction output before reserving evidence budget."""
+
+        if name in _VISUAL_TOOL_NAMES | {"record_visual_findings"} and not self.vision:
+            return _error_result(
+                "research",
+                "visual_capability_disabled" if name in _VISUAL_TOOL_NAMES else "capability_not_available",
+                "Visual research tools are disabled for the active model profile.",
+            )
+        try:
+            self._validate_model_fields(name, arguments)
+            self._objective(arguments)
+            if name in {
+                "search",
+                "continue_result",
+                "inspect",
+                "read_text",
+                "locate_page",
+                "view_page",
+                "view_asset",
+                "record_visual_findings",
+            }:
+                self.validate_evidence_tasks(arguments)
+        except ResearchContractError as exc:
+            return self.correction_result(name, arguments, exc)
+        return None
+
     def _validate_model_fields(self, name: str, arguments: Mapping[str, Any]) -> None:
         schema = next((item for item in self.schemas() if item["name"] == name), None)
         if schema is None:
@@ -590,19 +626,13 @@ class ResearchTools:
             )
 
     def execute(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        try:
-            self._validate_model_fields(name, arguments)
-            objective = self._objective(arguments)
-        except ResearchContractError as exc:
-            return self.correction_result(name, arguments, exc)
+        correction = self.validate_model_call(name, arguments)
+        if correction is not None:
+            return correction
+        objective = self._objective(arguments)
         if name in _VISUAL_TOOL_NAMES | {"record_visual_findings"} and not self.vision:
             code = "visual_capability_disabled" if name in _VISUAL_TOOL_NAMES else "capability_not_available"
             return _error_result(objective, code, "Visual research tools are disabled for the active model profile.")
-        if name in {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}:
-            try:
-                self.validate_evidence_tasks(arguments)
-            except ResearchContractError as exc:
-                return self.correction_result(name, arguments, exc)
         method = getattr(self, name, None)
         if method is None or not callable(method):
             return self.correction_result(

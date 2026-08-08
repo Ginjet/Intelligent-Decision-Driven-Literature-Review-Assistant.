@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import pytest
+
 from pageindex_agent.application import AgentApplicationService
 from pageindex_agent.domain import DocumentSummary, TurnRequest
 from pageindex_agent.model_contracts import ModelFunctionCall, ModelStep
 from pageindex_agent.research.graph import ResearchTurnRunner
 from pageindex_agent.research.prompts import RESEARCH_FUNCTION_PROMPT
+from pageindex_agent.research.state import ResearchContractError
 
 from conftest import FakeManagement, FakeResearch, ScriptedSession, make_repository, make_runtime, REVISION
 
@@ -73,6 +76,75 @@ def test_request_clarification_is_a_native_terminal_call():
     result = ResearchTurnRunner(FakeResearch(), ClarifyingSession).run(_request("Which one?"))
     assert result.outcome == "clarification_required"
     assert result.assistant_content == "Which document do you mean?"
+
+
+def test_repeated_multi_call_argument_errors_are_bounded_without_spending_evidence_budget():
+    class RepeatingInvalidSession:
+        vision = False
+
+        def __init__(self):
+            self.step = 0
+            self.requests = []
+            self.closed = False
+
+        def configure_turn(self, request, context, *, tools=()):
+            self.tools = tools
+
+        def next_step(self, step_input):
+            self.requests.append(step_input)
+            self.step += 1
+            if self.step == 1:
+                return ModelStep(
+                    status="completed",
+                    function_calls=(
+                        ModelFunctionCall(
+                            call_id="ledger_1",
+                            name="manage_research_ledger",
+                            arguments={
+                                "objective": "create an evidence task",
+                                "action": "create",
+                                "new_items": [{"kind": "evidence_task", "text": "find evidence"}],
+                                "updates": [],
+                            },
+                        ),
+                    ),
+                )
+            if self.step <= 4:
+                return ModelStep(
+                    status="completed",
+                    function_calls=tuple(
+                        ModelFunctionCall(
+                            call_id=f"read_{self.step}_{index}",
+                            name="read_text",
+                            arguments={"evidence_task_ids": ["et_001"]},
+                        )
+                        for index in range(3)
+                    ),
+                )
+            raise AssertionError("the runner must stop after three correction attempts")
+
+        def close(self):
+            self.closed = True
+
+    class Hooks:
+        def __init__(self):
+            self.context = None
+
+        def commit_checkpoint(self, _boundary, context):
+            self.context = context
+
+    session = RepeatingInvalidSession()
+    hooks = Hooks()
+    with pytest.raises(ResearchContractError) as error:
+        ResearchTurnRunner(FakeResearch(), lambda: session, max_actions=6).run(_request(), hooks=hooks)
+
+    assert error.value.code == "invalid_model_output"
+    assert error.value.retryable is True
+    assert session.step == 4
+    assert session.closed is True
+    assert hooks.context is not None
+    assert hooks.context.budget.evidence_actions_used == 0
+    assert hooks.context.budget.no_progress_streak == 0
 
 
 def test_prompt_keeps_pageindex_purpose_and_answer_sources_explicit():

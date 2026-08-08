@@ -26,6 +26,9 @@ from .state import (
 from .tools import ResearchTools
 
 
+_MAX_MODEL_CORRECTION_ATTEMPTS = 3
+
+
 def _safe_validation_details(error: ValidationError, *, stage: str) -> dict[str, Any]:
     """Expose every schema violation without echoing model-supplied values."""
 
@@ -331,7 +334,31 @@ class ResearchTurnRunner:
         pending_outputs: list[ModelToolOutput] = []
         replay_offset = 0
         repair_attempts = 0
+        correction_attempts = 0
         recovery_emitted = False
+
+        def record_model_correction_batch(outputs: Sequence[ModelToolOutput]) -> None:
+            nonlocal correction_attempts
+            if not outputs:
+                return
+            results = [output.result for output in outputs]
+            if any(not tools.is_model_correction_result(result) for result in results):
+                correction_attempts = 0
+                return
+            correction_attempts += 1
+            context.replay.append(
+                "ModelCorrectionRequested",
+                attempt=correction_attempts,
+                max_attempts=_MAX_MODEL_CORRECTION_ATTEMPTS,
+            )
+            if correction_attempts >= _MAX_MODEL_CORRECTION_ATTEMPTS:
+                raise ResearchContractError(
+                    "invalid_model_output",
+                    "The model could not correct its tool arguments after three attempts.",
+                    status="error",
+                    retryable=True,
+                )
+
         try:
             while True:
                 self._assert_attempt_active(hooks, "before_model_request")
@@ -427,7 +454,7 @@ class ResearchTurnRunner:
                 controls = [call for call in calls if call.name in {"manage_research_ledger", "record_visual_findings"}]
                 unknown = [call for call in calls if call.name not in {"submit_answer", "request_clarification", "manage_research_ledger", "record_visual_findings", "search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset"}]
                 if unknown:
-                    pending_outputs.extend(
+                    correction_outputs = [
                         self._correction_output(
                             tools,
                             call,
@@ -437,22 +464,24 @@ class ResearchTurnRunner:
                             ),
                         )
                         for call in unknown
-                    )
+                    ]
+                    pending_outputs.extend(correction_outputs)
+                    record_model_correction_batch(correction_outputs)
                     continue
                 if terminal:
                     if len(terminal) != 1 or len(calls) != 1:
-                        pending_outputs.extend(
-                            self._error_outputs(
-                                calls,
-                                "terminal_call_must_be_exclusive",
-                                "A terminal call must be the only call in a response.",
-                                retryable=True,
-                                details={
-                                    "retry_instruction": "Send exactly one terminal call in the next response.",
-                                    "allowed_terminal_tools": ["submit_answer", "request_clarification"],
-                                },
-                            )
+                        correction_outputs = self._error_outputs(
+                            calls,
+                            "terminal_call_must_be_exclusive",
+                            "A terminal call must be the only call in a response.",
+                            retryable=True,
+                            details={
+                                "retry_instruction": "Send exactly one terminal call in the next response.",
+                                "allowed_terminal_tools": ["submit_answer", "request_clarification"],
+                            },
                         )
+                        pending_outputs.extend(correction_outputs)
+                        record_model_correction_batch(correction_outputs)
                         continue
                     call = terminal[0]
                     if call.name == "request_clarification":
@@ -553,27 +582,30 @@ class ResearchTurnRunner:
                         )
                         continue
                 if controls and (len(controls) != 1 or len(calls) != 1):
-                    pending_outputs.extend(
-                        self._error_outputs(
-                            calls,
-                            "control_call_must_be_exclusive",
-                            "A control call must be the only call in a response.",
-                            retryable=True,
-                            details={
-                                "retry_instruction": "Send exactly one control call in the next response.",
-                                "allowed_control_tools": ["manage_research_ledger", "record_visual_findings"],
-                            },
-                        )
+                    correction_outputs = self._error_outputs(
+                        calls,
+                        "control_call_must_be_exclusive",
+                        "A control call must be the only call in a response.",
+                        retryable=True,
+                        details={
+                            "retry_instruction": "Send exactly one control call in the next response.",
+                            "allowed_control_tools": ["manage_research_ledger", "record_visual_findings"],
+                        },
                     )
+                    pending_outputs.extend(correction_outputs)
+                    record_model_correction_batch(correction_outputs)
                     continue
                 if controls:
                     call = controls[0]
                     result = self._execute_function_call(tools, context, call, progress, hooks=hooks)
-                    pending_outputs.append(ModelToolOutput(call_id=call.call_id, name=call.name, result=result))
+                    output = ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
+                    pending_outputs.append(output)
+                    record_model_correction_batch([output])
                     continue
 
                 available_handles = {item.handle_id for item in context.handles.items.values() if item.active}
                 available_continuations = {item.continuation_id for item in context.continuations.active()} if context.continuations else set()
+                response_outputs: list[ModelToolOutput] = []
                 for index, call in enumerate(calls):
                     if index >= 3:
                         result = tools.correction_result(
@@ -603,7 +635,10 @@ class ResearchTurnRunner:
                         result = self._execute_function_call(tools, context, call, progress, hooks=hooks)
                         available_handles = {item.handle_id for item in context.handles.items.values() if item.active}
                         available_continuations = {item.continuation_id for item in context.continuations.active()} if context.continuations else set()
-                    pending_outputs.append(ModelToolOutput(call_id=call.call_id, name=call.name, result=result))
+                    output = ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
+                    pending_outputs.append(output)
+                    response_outputs.append(output)
+                record_model_correction_batch(response_outputs)
                 if not pending_outputs:
                     raise ResearchContractError("invalid_model_output", "No research call was accepted.", status="error")
         finally:
@@ -891,39 +926,39 @@ class ResearchTurnRunner:
             locator=locator,
         )
         evidence_task_ids: list[str] = []
-        if call.name in {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}:
-            try:
-                evidence_task_ids = list(tools.validate_evidence_tasks(call.arguments))
-            except ResearchContractError as exc:
-                result = tools.correction_result(call.name, call.arguments, exc)
-                context.record_tool_result(result, source_call_id=call.call_id, evidence_task_ids=())
-                context.budget.record(str(result.get("status", "blocked")), {})
-                if context.budget.no_progress_streak >= 3:
-                    context.control.must_finalize = True
-                    context.control.stop_reason = "no_progress_limit"
-                return {**result, "call_id": call.call_id, "tool_name": call.name}
-            for evidence_task_id in evidence_task_ids:
-                link = {"call_id": call.call_id, "tool_name": call.name, "evidence_task_id": evidence_task_id}
-                if link not in context.research_action_links:
-                    context.research_action_links.append(link)
-                    context.replay.append("ResearchActionLinked", **link)
-        logical_key = tools.logical_operation_key(call.name, call.arguments)
-        self._assert_attempt_active(hooks, "before_budget_reservation")
-        if not context.budget.try_consume(call.name, logical_key):
-            result = self._error_result(
-                call,
-                context.budget.stop_reason or "budget_exhausted",
-                "The evidence research budget does not allow a new logical operation.",
-            )
+        correction = tools.validate_model_call(call.name, arguments)
+        logical_key: str | None = None
+        new_reservation = False
+        if correction is not None:
+            result = correction
         else:
-            self._commit_checkpoint(hooks, "budget_reserved", context)
-            try:
-                result = tools.execute(call.name, arguments)
-            except ResearchContractError as exc:
-                if exc.code == "stale_revision":
-                    raise
-                result = tools.correction_result(call.name, arguments, exc)
-            self._assert_attempt_active(hooks, "after_tool_result")
+            if call.name in {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}:
+                evidence_task_ids = list(arguments.get("evidence_task_ids", ()))
+                for evidence_task_id in evidence_task_ids:
+                    link = {"call_id": call.call_id, "tool_name": call.name, "evidence_task_id": evidence_task_id}
+                    if link not in context.research_action_links:
+                        context.research_action_links.append(link)
+                        context.replay.append("ResearchActionLinked", **link)
+            logical_key = tools.logical_operation_key(call.name, call.arguments)
+            new_reservation = logical_key not in context.budget.billed_operation_keys
+            self._assert_attempt_active(hooks, "before_budget_reservation")
+            if not context.budget.try_consume(call.name, logical_key):
+                result = self._error_result(
+                    call,
+                    context.budget.stop_reason or "budget_exhausted",
+                    "The evidence research budget does not allow a new logical operation.",
+                )
+            else:
+                self._commit_checkpoint(hooks, "budget_reserved", context)
+                try:
+                    result = tools.execute(call.name, arguments)
+                except ResearchContractError as exc:
+                    if exc.code == "stale_revision":
+                        raise
+                    result = tools.correction_result(call.name, arguments, exc)
+                if new_reservation and tools.is_model_correction_result(result):
+                    context.budget.release(logical_key)
+                self._assert_attempt_active(hooks, "after_tool_result")
         context.record_tool_result(
             result,
             source_call_id=call.call_id,
@@ -945,8 +980,13 @@ class ResearchTurnRunner:
         self._commit_checkpoint(hooks, "tool_result", context)
         record_agent_event("agent.tool.result", payload={"call_id": call.call_id, "tool_name": call.name, "result": result})
         effect = result.get("effect") if isinstance(result.get("effect"), Mapping) else {}
-        context.budget.record(str(result.get("status", "error")), effect)
-        if context.budget.no_progress_streak >= 3:
+        is_model_correction = tools.is_model_correction_result(result)
+        context.budget.record(
+            str(result.get("status", "error")),
+            effect,
+            count_no_progress=not is_model_correction,
+        )
+        if context.budget.no_progress_streak >= context.budget.max_no_progress:
             context.control.must_finalize = True
             context.control.stop_reason = "no_progress_limit"
         observation_count = int(effect.get("new_observations", 0) or 0)
