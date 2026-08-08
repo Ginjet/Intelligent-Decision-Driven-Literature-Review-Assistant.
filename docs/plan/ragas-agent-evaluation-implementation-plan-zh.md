@@ -486,9 +486,10 @@ uv run --frozen --group evaluation python -m evaluation.cli score `
 **执行记录（2026-08-08，run `ragas-20260808T134759Z-6fff4f5d`）**：
 
 - 4/4 case 采集完成（每 case 新会话、严格串行）；语料工作空间复用生效，未重复上传/解析 PDF。
-- Ragas 指标：context_recall 1.0、context_precision 0.8756、factual_correctness 0.2425（`mode="f1"`，逐 case
-  0.4/0.57/0.0/0.0）；faithfulness 3/4 报 `IncompleteOutputException`（judge `max_tokens=2048` 截断；已将运行时
-  改为不限制 max_tokens 后复测，见下）。
+- Ragas 指标（不限制 judge max_tokens 复测）：context_recall 1.0、context_precision 0.8789、
+  factual_correctness 0.1975（`mode="f1"`，逐 case 0.0/0.5/0.29/0.0）、faithfulness 0.8498（3/3 有效，0
+  score_error）。首测 faithfulness 3/4 报 `IncompleteOutputException`，根因是 judge `max_tokens=2048` 截断
+  结构化输出；改为不限制后全部恢复。
 - unanswerable 规则：Q0103 未拒答（`correct_refusal=0`，agent 给出了“不必然”式论证答案），按设计记为
   wrong_refusal。
 - 结论：链路与隔离成立；正式 baseline 建议用 `deepseek-v4-pro` 复跑。
@@ -508,8 +509,8 @@ uv run --frozen --group evaluation python -m evaluation.cli score `
 - **失败**：gold 泄漏、scope 被 gold 引导、替代 context 冒充真实 Observation、生产状态被污染或 Ragas 结果被
   过滤/改写。
 
-**2026-08-08 4-case smoke 验收：部分通过**（faithfulness 首测 3/4 score_error，其余指标与采集成立；已定位为
-judge `max_tokens` 截断并改为不限制复测）。
+**2026-08-08 4-case smoke 验收：通过**（4/4 采集、四项指标复测 0 score_error；隔离指纹与既有测试通过；
+unanswerable 规则生效但 Q0103 未拒答，属于 agent 拒答策略问题，不影响链路验收）。
 
 ## 6. CLI 与运行参数合同
 
