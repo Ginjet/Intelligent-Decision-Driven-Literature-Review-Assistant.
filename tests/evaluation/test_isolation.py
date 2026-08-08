@@ -1,0 +1,122 @@
+"""Safety-contract tests for isolation path handling and Agent TOML generation.
+
+These tests exercise pure logic only (no service subprocess launch): free-port
+selection, run-specific Agent TOML overrides, and rejection of dangerous
+reuse of default production paths.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from evaluation.isolation import (
+    IsolationError,
+    _resolve_danger_paths,
+    ensure_run_dirs,
+    find_free_port,
+    generate_agent_toml,
+)
+
+
+def test_find_free_port_returns_usable_localhost_port() -> None:
+    import socket
+
+    port = find_free_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", port))
+        assert sock.getsockname()[1] == port
+
+
+def test_ensure_run_dirs_layout(tmp_path: Path) -> None:
+    dirs = ensure_run_dirs("run-test", repo_root=tmp_path)
+    assert dirs["artifacts"] == tmp_path / ".local" / "artifacts" / "ragas" / "run-test"
+    assert dirs["runtime"] == tmp_path / ".local" / "runtime" / "ragas" / "run-test"
+    assert dirs["scratch"] == tmp_path / ".local" / "scratch" / "ragas" / "run-test"
+    for path in dirs.values():
+        assert path.is_dir()
+
+
+def test_generate_agent_toml_overrides_only_storage_and_base_url(tmp_path: Path) -> None:
+    source = tmp_path / "agent.toml"
+    source.write_text(
+        "active_profile = \"gpt-responses\"\n"
+        "[pageindex]\nbase_url = \"http://127.0.0.1:8000\"\ntimeout_seconds = 300\n"
+        "[storage]\nsqlite_path = \".local/runtime/agent/agent.db\"\n"
+        "[runtime]\nmax_actions = 24\n"
+        "[profiles.gpt-responses]\nprovider = \"openai\"\nmodel = \"gpt-5.6-luna\"\n"
+        "[profiles.deepseek-v4-flash]\nprovider = \"deepseek\"\nmodel = \"deepseek-v4-flash\"\n",
+        encoding="utf-8",
+    )
+    data = generate_agent_toml(
+        source,
+        sqlite_path=tmp_path / "isolated" / "agent.db",
+        pageindex_base_url="http://127.0.0.1:8123",
+        active_profile="deepseek-v4-flash",
+    )
+    assert data["storage"]["sqlite_path"] == str(tmp_path / "isolated" / "agent.db")
+    assert data["pageindex"]["base_url"] == "http://127.0.0.1:8123"
+    assert data["pageindex"]["timeout_seconds"] == 300  # untouched
+    assert data["runtime"]["max_actions"] == 24  # untouched
+    assert data["active_profile"] == "deepseek-v4-flash"
+    assert "gpt-responses" in data["profiles"]
+
+
+def test_generate_agent_toml_rejects_unknown_profile(tmp_path: Path) -> None:
+    source = tmp_path / "agent.toml"
+    source.write_text(
+        "active_profile = \"a\"\n[pageindex]\nbase_url = \"http://x\"\n"
+        "[storage]\nsqlite_path = \"db\"\n[profiles.a]\nprovider = \"openai\"\nmodel = \"m\"\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(IsolationError, match="Unknown Agent profile"):
+        generate_agent_toml(
+            source,
+            sqlite_path=tmp_path / "db",
+            pageindex_base_url="http://x",
+            active_profile="nope",
+        )
+
+
+def test_danger_path_rejects_default_workspace(tmp_path: Path) -> None:
+    repo_root = tmp_path
+    with pytest.raises(IsolationError, match="workspace"):
+        _resolve_danger_paths(
+            repo_root / "workspace",
+            repo_root / ".local" / "scratch" / "agent.db",
+            repo_root / ".local" / "scratch" / "sessions.sqlite3",
+            repo_root,
+        )
+
+
+def test_danger_path_rejects_default_agent_db(tmp_path: Path) -> None:
+    repo_root = tmp_path
+    with pytest.raises(IsolationError, match="agent database"):
+        _resolve_danger_paths(
+            repo_root / ".local" / "scratch" / "workspace",
+            repo_root / ".local" / "runtime" / "agent" / "agent.db",
+            repo_root / ".local" / "scratch" / "sessions.sqlite3",
+            repo_root,
+        )
+
+
+def test_danger_path_rejects_default_session_db(tmp_path: Path) -> None:
+    repo_root = tmp_path
+    with pytest.raises(IsolationError, match="session database"):
+        _resolve_danger_paths(
+            repo_root / ".local" / "scratch" / "workspace",
+            repo_root / ".local" / "scratch" / "agent.db",
+            repo_root / ".local" / "runtime" / "sessions.sqlite3",
+            repo_root,
+        )
+
+
+def test_isolated_paths_are_accepted(tmp_path: Path) -> None:
+    repo_root = tmp_path
+    _resolve_danger_paths(
+        repo_root / ".local" / "scratch" / "ragas" / "run-x" / "workspace",
+        repo_root / ".local" / "scratch" / "ragas" / "run-x" / "agent.db",
+        repo_root / ".local" / "scratch" / "ragas" / "run-x" / "sessions.sqlite3",
+        repo_root,
+    )  # should not raise
