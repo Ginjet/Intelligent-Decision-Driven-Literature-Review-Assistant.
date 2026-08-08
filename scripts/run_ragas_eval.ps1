@@ -57,7 +57,6 @@ try {
                 "--profile", $Profile
             ))
             if ($EvaluatorModel) { $args += @("--evaluator-model", $EvaluatorModel) }
-            if ($OverwriteScore) { $args += "--overwrite-score" }
             & uv @args
         }
         "Smoke" {
@@ -110,6 +109,7 @@ try {
                 "--output-root", $OutputRoot
             ))
             if ($EvaluatorModel) { $args += @("--evaluator-model", $EvaluatorModel) }
+            if ($OverwriteScore) { $args += "--overwrite-score" }
             & uv @args
         }
         "Resume" {
