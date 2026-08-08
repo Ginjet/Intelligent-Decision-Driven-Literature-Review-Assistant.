@@ -28,7 +28,7 @@ def build_protocol_llm(
     api_key: str,
     base_url: str,
     temperature: float = 0.0,
-    max_tokens: int = 2048,
+    max_tokens: int | None = None,
     request_timeout_seconds: float = 120,
 ):
     """Build a protocol-aware judge LLM bound to Ragas' ``InstructorBaseRagasLLM``."""
@@ -45,7 +45,7 @@ def build_protocol_llm(
             api_key: str,
             base_url: str,
             temperature: float,
-            max_tokens: int,
+            max_tokens: int | None,
             request_timeout_seconds: float,
         ):
             if protocol not in {"chat_completions", "responses", "messages"}:
@@ -113,19 +113,25 @@ def build_protocol_llm(
         def _request_kwargs(self) -> dict[str, Any]:
             if self.protocol == "responses":
                 # Reasoning/Responses models may reject temperature; only cap length.
+                if self.max_tokens is None:
+                    return {}
                 return {"max_output_tokens": self.max_tokens}
             if self.protocol == "messages":
-                # Anthropic Messages requires max_tokens; temperature is optional.
+                # Anthropic Messages requires max_tokens (no "unlimited" mode);
+                # fall back to a generous cap when the profile leaves it unset.
                 return {
                     "temperature": self.temperature,
-                    "max_tokens": self.max_tokens,
+                    "max_tokens": self.max_tokens if self.max_tokens is not None else 8192,
                 }
             from .config import requires_temperature_one
 
             temperature = (
                 1.0 if requires_temperature_one(self.model) else self.temperature
             )
-            return {"temperature": temperature, "max_tokens": self.max_tokens}
+            kwargs: dict[str, Any] = {"temperature": temperature}
+            if self.max_tokens is not None:
+                kwargs["max_tokens"] = self.max_tokens
+            return kwargs
 
         async def agenerate(self, prompt: str, response_model: type[T]) -> T:
             instructor_client = self._ensure_client()

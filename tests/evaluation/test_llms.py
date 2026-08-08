@@ -117,7 +117,7 @@ def _build(protocol: str, **overrides: Any):
         api_key="k",
         base_url=overrides.pop("base_url", "https://example.com/v1"),
         temperature=overrides.pop("temperature", 0.0),
-        max_tokens=overrides.pop("max_tokens", 2048),
+        max_tokens=overrides.pop("max_tokens", None),
         **overrides,
     )
 
@@ -154,6 +154,14 @@ def test_chat_completions_uses_std_kwargs(fake_providers) -> None:
     assert call["max_tokens"] == 4096
 
 
+def test_chat_completions_omits_max_tokens_when_unset(fake_providers) -> None:
+    llm = _build("chat_completions")
+    asyncio.run(llm.agenerate("hello", _Probe))
+    call = llm._instructor.calls[-1]
+    assert "max_tokens" not in call
+    assert call["temperature"] == 0.0
+
+
 def test_responses_uses_output_tokens_kwarg_only(fake_providers) -> None:
     llm = _build("responses", max_tokens=4096)
     asyncio.run(llm.agenerate("hello", _Probe))
@@ -161,6 +169,13 @@ def test_responses_uses_output_tokens_kwarg_only(fake_providers) -> None:
     assert call["response_model"] is _Probe
     assert "temperature" not in call  # reasoning models reject temperature
     assert call["max_output_tokens"] == 4096
+
+
+def test_responses_omits_output_tokens_when_unset(fake_providers) -> None:
+    llm = _build("responses")
+    asyncio.run(llm.agenerate("hello", _Probe))
+    call = llm._instructor.calls[-1]
+    assert "max_output_tokens" not in call
 
 
 def test_messages_uses_anthropic_kwargs(fake_providers) -> None:
@@ -171,6 +186,13 @@ def test_messages_uses_anthropic_kwargs(fake_providers) -> None:
     assert call["response_model"] is _Probe
     assert call["max_tokens"] == 4096
     assert call["temperature"] == 0.0
+
+
+def test_messages_falls_back_to_generous_cap_when_unset(fake_providers) -> None:
+    llm = _build("messages")
+    asyncio.run(llm.agenerate("hello", _Probe))
+    call = llm._instructor.calls[-1]
+    assert call["max_tokens"] == 8192  # Anthropic requires max_tokens
 
 
 def test_messages_strips_v1_from_anthropic_base_url(fake_providers) -> None:

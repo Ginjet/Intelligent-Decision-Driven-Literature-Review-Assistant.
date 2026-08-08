@@ -109,7 +109,9 @@ _WIRE_URL_SUFFIXES = {
 
 class ProfileRuntime(StrictModel):
     temperature: float = Field(default=0.0, ge=0, le=2)
-    max_tokens: int = Field(default=2048, ge=1)
+    # None means "no explicit cap": chat_completions/responses omit the
+    # parameter and the provider applies its own default output limit.
+    max_tokens: int | None = Field(default=None, ge=1)
     request_timeout_seconds: float = Field(default=120, gt=0)
     max_concurrency: int = Field(default=2, ge=1)
     provider_retries: int = Field(default=2, ge=0)
