@@ -62,12 +62,17 @@ def test_score_impl_bumps_manifest_protocol_only_on_overwrite(
     from evaluation import cli
 
     run_dir = _run_dir(tmp_path)
+    published: dict[str, str] = {}
 
     def fake_score_run(**kwargs):
         return [], {"completed": 0}, "{}"
 
     monkeypatch.setattr("evaluation.scorer.score_run", fake_score_run)
-    monkeypatch.setattr(cli, "publish_report", lambda **kwargs: {})
+
+    def fake_publish_report(*, run_dir, manifest, cases, scores):
+        published["version"] = manifest.evaluation_protocol_version
+
+    monkeypatch.setattr(cli, "publish_report", fake_publish_report)
     monkeypatch.setattr(cli, "_load_cases_for_report", lambda run_dir: [])
 
     args = _score_args(tmp_path, overwrite=overwrite)
@@ -76,3 +81,6 @@ def test_score_impl_bumps_manifest_protocol_only_on_overwrite(
     manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
     expected = EVALUATION_PROTOCOL_VERSION if overwrite else "ragas-0.4.3-collections.v1"
     assert manifest["evaluation_protocol_version"] == expected
+    # The report must be generated with the same version so report.md and the
+    # manifest never diverge.
+    assert published["version"] == expected

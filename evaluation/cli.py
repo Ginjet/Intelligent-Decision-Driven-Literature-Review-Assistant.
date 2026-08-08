@@ -495,11 +495,11 @@ def _score_impl(args: argparse.Namespace) -> int:
     )
     manifest.judge_profile = profile_manifest(profile, profile_name=config.active_profile)
     manifest.judge_profile["model"] = args.evaluator_model or profile.model
-    cases = _load_cases_for_report(run_dir)
-    publish_report(run_dir=run_dir, manifest=manifest, cases=cases, scores=scored)
     if getattr(args, "overwrite_score", False):
         # v2 refusal semantics are only materialized by an explicit re-score.
         manifest.evaluation_protocol_version = EVALUATION_PROTOCOL_VERSION
+    cases = _load_cases_for_report(run_dir)
+    publish_report(run_dir=run_dir, manifest=manifest, cases=cases, scores=scored)
     manifest.finished_at = utc_now()
     _write_manifest(run_dir, manifest)
     print(
