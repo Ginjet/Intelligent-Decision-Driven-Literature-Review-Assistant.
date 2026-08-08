@@ -14,10 +14,17 @@ import pytest
 from evaluation.isolation import (
     IsolationError,
     _resolve_danger_paths,
+    backend_ready_url,
     ensure_run_dirs,
     find_free_port,
     generate_agent_toml,
 )
+
+
+def test_backend_ready_url_uses_existing_catalog_endpoint() -> None:
+    assert backend_ready_url("http://127.0.0.1:18000/") == (
+        "http://127.0.0.1:18000/agent/documents"
+    )
 
 
 def test_find_free_port_returns_usable_localhost_port() -> None:

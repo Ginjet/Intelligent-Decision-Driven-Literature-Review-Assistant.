@@ -26,6 +26,12 @@ class IsolationError(RuntimeError):
     pass
 
 
+# The PageIndex backend has no /health route.  The Agent Gateway's own health
+# check treats the backend as ready when GET /agent/documents succeeds, so the
+# isolation probe uses the same catalog endpoint on the fresh empty workspace.
+BACKEND_READY_PATH = "/agent/documents"
+
+
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
@@ -34,6 +40,10 @@ def find_free_port(*, host: str = "127.0.0.1") -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
+
+
+def backend_ready_url(base_url: str) -> str:
+    return base_url.rstrip("/") + BACKEND_READY_PATH
 
 
 def _health_ready(url: str, *, timeout_seconds: float, poll_interval: float = 0.5) -> bool:
@@ -269,7 +279,7 @@ class IsolatedServices:
             self._backend_environment(base_environment),
         )
         if not _health_ready(
-            f"{self.backend_url}/health",
+            backend_ready_url(self.backend_url),
             timeout_seconds=self.backend_start_timeout_seconds,
             poll_interval=self.poll_interval,
         ):
