@@ -15,7 +15,7 @@ config_version = 1
 # 用途：指定构建目录树、摘要和文档描述时调用的增强 LLM。
 # 可选值：空字符串（禁用 LLM 增强）或任意 OpenAI-compatible 模型标识。
 # 默认值：空字符串。
-model = ""
+model = "deepseek-v4-flash"
 
 # 用途：声明增强 LLM 的 provider 能力集合，用于选择 DeepSeek 原生兼容规则。
 # 可选值：auto（按模型名或地址识别）、deepseek 或 openai-compatible。
@@ -25,7 +25,7 @@ provider = "auto"
 # 用途：指定增强 LLM 的 API 根地址。
 # 可选值：空字符串（使用 provider 默认地址）或 HTTP(S) API 根地址。
 # 默认值：空字符串。
-base_url = ""
+base_url = "https://opencode.ai/zen/go/v1"
 
 # 用途：指定增强 LLM 使用的请求协议。
 # 可选值：responses（首选）或 chat_completions（兼容线路）。
@@ -40,7 +40,7 @@ thinking = ""
 # 用途：控制增强 LLM 在目录和摘要生成时投入的推理强度。
 # 可选值：空字符串或供应商支持的 low、medium、high、xhigh 等值。
 # 默认值：空字符串。
-reasoning_effort = ""
+reasoning_effort = "medium"
 
 # 用途：控制增强请求是否主动请求供应商启用可选的请求存储功能。
 # 可选值：true（主动启用）或 false（不主动启用）。

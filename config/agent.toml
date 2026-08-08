@@ -1,4 +1,4 @@
-active_profile = "gpt-responses"
+active_profile = "opencode-deepseek-v4-flash"
 
 [pageindex]
 base_url = "http://127.0.0.1:8000"
@@ -98,3 +98,19 @@ context_window_tokens = 1000000
 send_max_output_tokens = false
 responses_replay_mode = "tool_compatibility"
 cache_mode = "openai_explicit"
+
+# OpenCode Go endpoint profile (deepseek-v4-flash via OpenAI-compatible Responses).
+[profiles.opencode-deepseek-v4-flash]
+provider = "openai-compatible"
+model = "deepseek-v4-flash"
+base_url = "https://opencode.ai/zen/go/v1"
+wire_api = "responses"
+credential_env = "DEEPSEEK_API_KEY"
+structured_output = true
+tool_calling = true
+vision = false
+reasoning_mode = "fast"
+context_window_tokens = 1000000
+send_max_output_tokens = false
+responses_replay_mode = "tool_compatibility"
+cache_mode = "provider_default"
