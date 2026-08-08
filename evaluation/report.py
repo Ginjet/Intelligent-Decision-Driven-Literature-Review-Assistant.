@@ -86,6 +86,22 @@ def summarize_scores(scores: Sequence[ScoredCase]) -> dict[str, Any]:
     unanswerable = [case for case in scores if case.answerability == "unanswerable"]
     correct_refusals = sum(1 for case in unanswerable if case.correct_refusal)
     false_refusals = sum(1 for case in answerable if case.false_refusal)
+    refusal_structural = 0
+    refusal_semantic = 0
+    refusal_none = 0
+    refusal_error = 0
+    for case in unanswerable:
+        basis = case.refusal_basis
+        if basis == "structural":
+            refusal_structural += 1
+        elif basis == "semantic":
+            refusal_semantic += 1
+        elif basis == "error":
+            refusal_error += 1
+        else:
+            # None (legacy v1 records) and "none" both land here.
+            refusal_none += 1
+    semantic_judge_calls = refusal_semantic + refusal_none + refusal_error
     metric_rows = [_metric_macro(scores, metric) for metric in MACRO_METRICS]
     failure_types: dict[str, int] = defaultdict(int)
     for case in scores:
@@ -99,8 +115,13 @@ def summarize_scores(scores: Sequence[ScoredCase]) -> dict[str, Any]:
         "answerable": len(answerable),
         "unanswerable": len(unanswerable),
         "correct_refusal": correct_refusals,
-        "wrong_refusal": len(unanswerable) - correct_refusals,
+        "wrong_refusal": refusal_none,
         "false_refusal_in_answerable": false_refusals,
+        "refusal_structural": refusal_structural,
+        "refusal_semantic": refusal_semantic,
+        "refusal_none": refusal_none,
+        "refusal_error": refusal_error,
+        "semantic_judge_calls": semantic_judge_calls,
         "metrics": metric_rows,
         "failure_types": dict(failure_types),
     }
@@ -199,6 +220,25 @@ def build_report_markdown(
         f"- Correct refusal (unanswerable): {refusal['correct_refusal']}/{refusal['unanswerable']}"
     )
     lines.append(f"- False refusal in answerable: {refusal['false_refusal_in_answerable']}")
+    lines.append("")
+    lines.append("## Refusal breakdown (unanswerable)")
+    lines.append("")
+    lines.append(
+        f"- Structural refusal: {refusal['refusal_structural']} / "
+        f"{refusal['unanswerable']}"
+    )
+    lines.append(
+        f"- Semantic refusal: {refusal['refusal_semantic']} / "
+        f"{refusal['unanswerable']}"
+    )
+    lines.append(
+        f"- Not refused: {refusal['refusal_none']} / "
+        f"{refusal['unanswerable']}"
+    )
+    lines.append(
+        f"- Judge error (fell back to structural): {refusal['refusal_error']}"
+    )
+    lines.append(f"- Semantic judge calls: {refusal['semantic_judge_calls']}")
     lines.append("")
     lines.append("## Failure classification")
     for kind, count in sorted(summary["scores"]["failure_types"].items()):

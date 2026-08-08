@@ -161,3 +161,64 @@ def test_score_error_failure_types_tracked() -> None:
     case.metrics[0].error_code = "RuntimeError"
     summary = summarize_scores([case])
     assert summary["failure_types"]["RuntimeError"] == 1
+
+
+def _scored_refusal(case_id: str, *, basis: str, correct_refusal: bool) -> ScoredCase:
+    return ScoredCase(
+        case_id=case_id,
+        record_status="completed",
+        answerability="unanswerable",
+        correct_refusal=correct_refusal,
+        refusal_basis=basis,
+        elapsed_seconds=60.0,
+        metrics=[MetricValue(metric="factual_correctness", value=0.6)],
+        gold_evidence_audit=[],
+    )
+
+
+def test_refusal_breakdown_counts_four_bases() -> None:
+    scores = [
+        _scored_refusal("Q0001", basis="structural", correct_refusal=True),
+        _scored_refusal("Q0002", basis="semantic", correct_refusal=True),
+        _scored_refusal("Q0003", basis="none", correct_refusal=False),
+        _scored_refusal("Q0004", basis="error", correct_refusal=False),
+    ]
+    summary = summarize_scores(scores)
+    assert summary["correct_refusal"] == 2
+    assert summary["wrong_refusal"] == 1  # error is not wrong refusal
+    assert summary["refusal_structural"] == 1
+    assert summary["refusal_semantic"] == 1
+    assert summary["refusal_none"] == 1
+    assert summary["refusal_error"] == 1
+    assert summary["semantic_judge_calls"] == 3
+
+
+def test_legacy_v1_record_without_basis_counts_as_none() -> None:
+    legacy = ScoredCase(
+        case_id="Q0103",
+        record_status="completed",
+        answerability="unanswerable",
+        correct_refusal=False,
+        elapsed_seconds=60.0,
+        metrics=[MetricValue(metric="factual_correctness", value=0.6)],
+        gold_evidence_audit=[],
+    )
+    summary = summarize_scores([legacy])
+    assert summary["refusal_none"] == 1
+    assert summary["wrong_refusal"] == 1
+    assert summary["refusal_error"] == 0
+
+
+def test_report_markdown_includes_refusal_breakdown() -> None:
+    scores = [
+        _scored_refusal("Q0001", basis="structural", correct_refusal=True),
+        _scored_refusal("Q0002", basis="semantic", correct_refusal=True),
+        _scored_refusal("Q0003", basis="none", correct_refusal=False),
+    ]
+    markdown = build_report_markdown(_manifest(), _cases(), scores)
+    assert "## Refusal breakdown (unanswerable)" in markdown
+    assert "Structural refusal: 1 / 3" in markdown
+    assert "Semantic refusal: 1 / 3" in markdown
+    assert "Not refused: 1 / 3" in markdown
+    assert "Judge error (fell back to structural): 0" in markdown
+    assert "Semantic judge calls: 2" in markdown
