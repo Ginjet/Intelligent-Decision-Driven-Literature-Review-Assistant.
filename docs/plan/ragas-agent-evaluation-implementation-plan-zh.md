@@ -8,8 +8,8 @@ labels:
 
 > 日期：2026-08-08  
 > 依据：[Ragas Agent 评测接入规范](../spec/ragas-agent-evaluation-spec-zh.md)  
-> 当前状态：已确认（OpenCode Go 接入修订，2026-08-08）。S0-S5 代码与契约测试已完成；S6 真实 4-case smoke 与
-> 115-case baseline 待执行。
+> 当前状态：已确认（OpenCode Go 接入修订，2026-08-08）。S0-S5 代码与契约测试已完成；S6 真实 4-case smoke 已
+> 跑通（run `ragas-20260808T134759Z-6fff4f5d`，2026-08-08，部分通过，见 S6）；115-case baseline 待执行。
 
 ## 1. 计划目标
 
@@ -164,7 +164,8 @@ judge_tier = "reference"
 所有 Go profile 未写的字段使用默认值：`provider_id="opencode-go"`、`ragas_provider="openai"`、
 `adapter="instructor"`、`wire_api="auto"`、`base_url="https://opencode.ai/zen/go/v1"`；每个 profile 还可带
 `[runtime]` 表（`temperature`/`max_tokens`/`request_timeout_seconds`/`max_concurrency`/`provider_retries`，
-默认 `0.0/2048/120/2/2`）。
+默认 `0.0/不限/120/2/2`；`max_tokens` 缺省不限制，chat/responses 协议不传该参数，Anthropic Messages
+协议必须传、回退 8192）。
 
 本地 `.env.evaluation` 只保存秘密：
 
@@ -482,6 +483,16 @@ uv run --frozen --group evaluation python -m evaluation.cli score `
 上述 4-case 命令属于 `budget-smoke`。完整 115-case baseline 将 `--evaluator-model` 固定为
 `deepseek-v4-pro`；若显式使用 Flash，manifest/report 标记 `judge_tier=budget`，不与 Pro baseline 合并比较。
 
+**执行记录（2026-08-08，run `ragas-20260808T134759Z-6fff4f5d`）**：
+
+- 4/4 case 采集完成（每 case 新会话、严格串行）；语料工作空间复用生效，未重复上传/解析 PDF。
+- Ragas 指标：context_recall 1.0、context_precision 0.8756、factual_correctness 0.2425（`mode="f1"`，逐 case
+  0.4/0.57/0.0/0.0）；faithfulness 3/4 报 `IncompleteOutputException`（judge `max_tokens=2048` 截断；已将运行时
+  改为不限制 max_tokens 后复测，见下）。
+- unanswerable 规则：Q0103 未拒答（`correct_refusal=0`，agent 给出了“不必然”式论证答案），按设计记为
+  wrong_refusal。
+- 结论：链路与隔离成立；正式 baseline 建议用 `deepseek-v4-pro` 复跑。
+
 评测关闭/停止：不启动 `evaluation.cli` 即关闭；运行中按 `Ctrl+C`，由隔离编排器清理子进程并保留已发布结果。
 只有显式 `--keep-services` 调试时才保留服务，此时用 run manifest 的 PID 清单停止，不能依赖固定端口或手工删除目录。
 
@@ -496,6 +507,9 @@ uv run --frozen --group evaluation python -m evaluation.cli score `
 - **未知**：外部 provider、凭据、解析器或 corpus 不可用，不能把未运行报告解释为质量结论。
 - **失败**：gold 泄漏、scope 被 gold 引导、替代 context 冒充真实 Observation、生产状态被污染或 Ragas 结果被
   过滤/改写。
+
+**2026-08-08 4-case smoke 验收：部分通过**（faithfulness 首测 3/4 score_error，其余指标与采集成立；已定位为
+judge `max_tokens` 截断并改为不限制复测）。
 
 ## 6. CLI 与运行参数合同
 
