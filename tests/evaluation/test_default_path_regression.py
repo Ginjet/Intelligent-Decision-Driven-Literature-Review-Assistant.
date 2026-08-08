@@ -25,6 +25,15 @@ def test_importing_production_modules_never_loads_ragas() -> None:
     assert not _ragas_loaded()
 
 
+def test_refusal_judge_import_never_loads_ragas() -> None:
+    for name in list(sys.modules):
+        if name == "ragas" or name.startswith("ragas."):
+            del sys.modules[name]
+    import evaluation.refusal_judge  # noqa: F401
+
+    assert not _ragas_loaded()
+
+
 def test_default_agent_config_does_not_require_eval_env(monkeypatch) -> None:
     for key in ("OPENCODE_GO_API_KEY", "OPENAI_EVAL_API_KEY", "PAGEINDEX_ENV_FILE"):
         monkeypatch.delenv(key, raising=False)
