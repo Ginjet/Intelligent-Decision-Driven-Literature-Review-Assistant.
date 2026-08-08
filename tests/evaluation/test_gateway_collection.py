@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -163,6 +164,78 @@ def test_collect_run_resume_skips_completed(tmp_path: Path) -> None:
     assert gateway.command_ids.count(derive_command_id("run-1", "Q0001")) == 1
     assert len(results) == 2
     assert set(gateway.command_ids) >= first_command_ids
+
+
+def test_collect_run_resume_recollects_failed_and_evidence_unavailable(
+    tmp_path: Path,
+) -> None:
+    gateway = CapturedGateway()
+    cases = [_case("Q0001"), _case("Q0085"), _case("Q0103")]
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    # Q0001 previously failed collection, Q0085 completed, Q0103 had no
+    # usable evidence projection.  Only Q0085 may be skipped on resume.
+    (run_dir / "cases.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "case_id": "Q0001",
+                        "question_zh": cases[0].question_zh,
+                        "gateway_status": "error",
+                        "record_status": "agent_failure",
+                        "error_code": "turn_timeout",
+                        "error_message": "timed out",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "case_id": "Q0085",
+                        "question_zh": cases[1].question_zh,
+                        "conversation_id": "conversation_old",
+                        "turn_id": "turn_old",
+                        "attempt_id": "attempt_old",
+                        "gateway_status": "completed",
+                        "outcome": "answered",
+                        "assistant_content": "answer",
+                        "record_status": "completed",
+                        "elapsed_seconds": 10.0,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "case_id": "Q0103",
+                        "question_zh": cases[2].question_zh,
+                        "gateway_status": "completed",
+                        "outcome": "answered",
+                        "assistant_content": "answer",
+                        "record_status": "evidence_unavailable",
+                        "error_code": "checkpoint_projection_failed",
+                        "error_message": "projection failed",
+                        "elapsed_seconds": 10.0,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    results, counts = collect_run(
+        cases,
+        run_id="run-1",
+        run_dir=run_dir,
+        scope_doc_ids=SCOPE,
+        client=gateway,
+        case_timeout_seconds=30,
+    )
+    # Failed and evidence-unavailable cases are re-collected; completed is not.
+    assert gateway.command_ids.count(derive_command_id("run-1", "Q0001")) == 1
+    assert gateway.command_ids.count(derive_command_id("run-1", "Q0085")) == 0
+    assert gateway.command_ids.count(derive_command_id("run-1", "Q0103")) == 1
+    assert len(results) == 3
+    assert all(record.record_status == "completed" for record in results)
+    assert counts["completed"] == 3
 
 
 def test_incomplete_tail_record_is_ignored_on_resume(tmp_path: Path) -> None:

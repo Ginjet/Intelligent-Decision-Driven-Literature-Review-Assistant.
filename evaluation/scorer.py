@@ -5,6 +5,11 @@ individually against their own parameter contract; ``gold_evidence_contexts``,
 Observation IDs, and locators never enter metric kwargs.  Unanswerable cases
 get Factual Correctness against the fixed refusal reference; retrieval metrics
 stay ``not_applicable``.
+
+Score fill semantics: re-running ``score`` re-scores only records that are
+missing, placeholder failures, or partially errored; valid records are
+preserved, and the merged ``scores.jsonl`` is replaced atomically so stale
+placeholder lines never double-count in reports.
 """
 
 from __future__ import annotations
@@ -43,6 +48,10 @@ ANSWERABLE_METRICS = (
     "context_recall",
 )
 
+PLACEHOLDER_RECORD_STATUSES = frozenset(
+    {"agent_failure", "collection_error", "evidence_unavailable"}
+)
+
 
 def _load_cases(cases_path: Path) -> dict[str, CollectedCase]:
     records: dict[str, CollectedCase] = {}
@@ -78,6 +87,24 @@ def _existing_scores(scores_path: Path) -> dict[str, ScoredCase]:
             continue
         records[record.case_id] = record
     return records
+
+
+def _score_needs_refresh(existing: ScoredCase | None) -> bool:
+    """True when a score record must be recomputed by the fill pass.
+
+    Refreshed records are exactly the ones that do not represent a valid
+    completed judgment: missing records, placeholder failure/evidence records,
+    partially scored records, or records containing at least one ``score_error``
+    metric.  Valid numeric/``not_applicable`` records are never re-scored, so
+    re-running a run never re-pays for completed cases.
+    """
+    if existing is None:
+        return True
+    if existing.record_status in PLACEHOLDER_RECORD_STATUSES:
+        return True
+    if not existing.metrics or len(existing.metrics) < len(ANSWERABLE_METRICS):
+        return True
+    return any(item.status == "score_error" for item in existing.metrics)
 
 
 class RagasScorer:
@@ -377,12 +404,6 @@ def _batched(values: Sequence[Any], size: int) -> list[list[Any]]:
     return [list(values[index : index + size]) for index in range(0, len(values), size)]
 
 
-def _append_score(scores_path: Path, case: ScoredCase) -> None:
-    scores_path.parent.mkdir(parents=True, exist_ok=True)
-    with scores_path.open("a", encoding="utf-8") as stream:
-        stream.write(case.model_dump_json() + "\n")
-
-
 def score_run(
     *,
     run_dir: str | Path,
@@ -397,14 +418,17 @@ def score_run(
     only_case: str | None = None,
     overwrite: bool = False,
 ) -> tuple[list[ScoredCase], dict[str, int], str]:
-    """Score all immutable collected cases and append score JSONL records.
+    """Score all immutable collected cases and publish merged score records.
 
     Returns ``(scored_cases, status_counts, fingerprint)``.  Does not launch the
     Agent, does not read gold into the collect path, and never overwrites the
     original cases.jsonl.  With ``overwrite=True`` the selected cases are all
-    re-scored (existing scores included); the previous scores.jsonl is backed
-    up to scores.legacy.jsonl first and the file is replaced atomically.
-    Unselected existing scores are preserved either way.
+    re-scored (existing scores included).  Without ``overwrite`` the fill pass
+    re-scores only records that are missing, placeholder failures, or partially
+    errored (see ``_score_needs_refresh``); valid existing scores are preserved.
+    Whenever the file is replaced, the previous ``scores.jsonl`` is backed up to
+    ``scores.legacy.jsonl`` first and the merged file is written atomically, so
+    a filled run never leaves duplicate or stale records in reports.
     """
     run_dir = Path(run_dir)
     cases = _load_cases(run_dir / "cases.jsonl")
@@ -434,14 +458,12 @@ def score_run(
             for case_id, case in existing.items()
             if case_id not in selected_ids
         }
-        if scores_path.is_file():
-            backup_path = run_dir / "scores.legacy.jsonl"
-            backup_path.write_text(
-                scores_path.read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
     else:
-        to_score = [case for case in cases.values() if case.case_id not in existing]
+        to_score = [
+            case
+            for case in cases.values()
+            if _score_needs_refresh(existing.get(case.case_id))
+        ]
         preserved = {}
     start = time.monotonic()
     if to_score:
@@ -449,20 +471,27 @@ def score_run(
     else:
         results = []
     elapsed = time.monotonic() - start
-    if overwrite:
-        combined = {**preserved, **{case.case_id: case for case in results}}
-        combined = [combined[case_id] for case_id in sorted(combined)]
+    combined_map = {
+        **existing,
+        **preserved,
+        **{case.case_id: case for case in results},
+    }
+    combined = [combined_map[case_id] for case_id in sorted(combined_map)]
+    if results:
+        # Merged write: replace the file atomically so stale placeholder or
+        # partial records never double-count in later reports.  Back up first.
+        if scores_path.is_file():
+            backup_path = run_dir / "scores.legacy.jsonl"
+            backup_path.write_text(
+                scores_path.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
         scores_path.parent.mkdir(parents=True, exist_ok=True)
         temp = scores_path.with_name(scores_path.name + ".tmp")
         with temp.open("w", encoding="utf-8") as stream:
             for case in combined:
                 stream.write(case.model_dump_json() + "\n")
         os.replace(temp, scores_path)
-    else:
-        combined = list(existing.values()) + results
-        combined.sort(key=lambda item: item.case_id)
-        for case in results:
-            _append_score(scores_path, case)
     counts: dict[str, int] = {}
     for case in combined:
         counts[case.record_status] = counts.get(case.record_status, 0) + 1

@@ -9,7 +9,8 @@ labels:
 > 日期：2026-08-08  
 > 依据：[Ragas Agent 评测接入规范](../spec/ragas-agent-evaluation-spec-zh.md)  
 > 当前状态：已确认（OpenCode Go 接入修订，2026-08-08）。S0-S5 代码与契约测试已完成；S6 真实 4-case smoke 已
-> 跑通（run `ragas-20260808T134759Z-6fff4f5d`，2026-08-08，部分通过，见 S6）；115-case baseline 待执行。
+> 跑通（run `ragas-20260808T134759Z-6fff4f5d`，2026-08-08，部分通过，见 S6）；S7 补漏采集/评分已实现
+> （同一 run 重跑只补未完成与失败题，2026-08-09，见 S7）；115-case baseline 待执行。
 
 ## 1. 计划目标
 
@@ -385,8 +386,10 @@ OPENAI_EVAL_API_KEY=
 
 1. `report.py` 生成逐 case JSONL、`summary.json` 和人类可读 `report.md`；结果追加发布，使用临时文件 + `os.replace`
    原子写入，恢复时忽略不完整尾记录。
-2. 采集恢复：已有完整终态 case 跳过；未完成 case 从下一个 case 继续；不得在同一 run 自动重跑完成 case。
-3. 评分恢复：已有相同协议指纹和样本 hash 的有效分数跳过；`score_error` 可按显式 retry policy 重试；不触发 Agent。
+2. 采集恢复：已完成（`completed`）case 跳过；失败与证据不可用 case 在 S7 补漏时重新采集；不得在同一 run
+   自动重跑已完成 case。
+3. 评分恢复：已有相同协议指纹和样本 hash 的有效分数跳过；缺失/占位/`score_error` 记录在 S7 补漏时重评；
+   不触发 Agent。
 4. 汇总 macro 仅统计 numeric metric，显示 valid/N/A/score_error/agent_failure 数量；同时报告 completion rate、
    正确/错误拒答率、failure 分类、citation locator 命中、P50/P95 latency。
 5. 至少生成 answerability、single/cross-paper、paper ID、evidence type 四类分层；多 evidence type case 可进入多个
@@ -512,6 +515,30 @@ uv run --frozen --group evaluation python -m evaluation.cli score `
 **2026-08-08 4-case smoke 验收：通过**（4/4 采集、四项指标复测 0 score_error；隔离指纹与既有测试通过；
 unanswerable 规则生效但 Q0103 未拒答，属于 agent 拒答策略问题，不影响链路验收）。
 
+### S7：补漏采集与评分（fill）
+
+**目标**：一体化 `run` 中途失败/中断后，重跑同一个 run 只补未完成的题，最终得到全量采集 + 全量评分；
+不重跑已完成成功题，不覆盖已成功的答案与有效分数。
+
+**实施任务**：
+
+1. 采集补漏（`collector.py`）：resume 跳过条件从“完整终态”收窄为 `record_status == "completed"`；
+   `agent_failure` / `collection_error` / `evidence_unavailable` 与从未跑到的 case 一律重新采集。
+   `cases.jsonl` 保持追加式，新记录按 case_id 取最后一条覆盖旧失败记录（旧行保留用于审计）。
+2. 评分补漏（`scorer.py`）：非 overwrite 模式由“无分数才评”改为“缺失、占位（`agent_failure` /
+   `collection_error` / `evidence_unavailable`）、指标不完整或含 `score_error` 的记录才重评”；
+   有效数值/N/A 记录保留。`scores.jsonl` 合并后原子替换（temp + `os.replace`），替换前备份
+   `scores.legacy.jsonl`，报告不再出现重复 case 计数。
+3. 入口不变：`-Step Full -RunId <同一 run>` 即“preflight + 采集补漏 + 评分补漏”；也可
+   `Resume`（只补采集）+ `ScoreOnly`（只补评分）。无需新命令或开关。
+4. 测试与文档：collector/scorer 补漏契约测试；spec 采集执行语义与评分恢复小节同步。
+
+**验收证据**：
+
+- 失败/evidence_unavailable/从未采集的 case 重跑同一 run 时重新采集；completed case 不重发。
+- 补漏评分只重评占位/错误记录，有效分数文件内容不变；合并后无重复 case，`scores.legacy.jsonl` 备份存在。
+- `tests/evaluation`、`tests/pageindex_agent tests/backend`、ruff 全绿。
+
 ## 6. CLI 与运行参数合同
 
 运行公共参数：`--run-id`、`--output-root`、`--case-id`（可重复）、`--case-id-file`、`--limit`、
@@ -536,8 +563,10 @@ timeout；允许 `--evaluator-model`、`--base-url`、`--request-timeout-seconds
 函数里把 gold 传给 Agent。preflight 必须在启动 Agent 采集前完成。
 
 关闭和恢复：不启动 `evaluation.cli` 即关闭；采集运行中按 `Ctrl+C`，隔离编排器清理子进程并保留已发布结果。
-同一个 run 可从下一个未完成 case 继续；score 可单独重试且不触发 Gateway。仅显式 `--keep-services` 调试时保留服务，
-停止时使用 run manifest 的 PID 清单。
+同一个 run 重跑即“补漏”：只跳过 `completed` 的采集记录，失败/证据不可用/未跑到的 case 重新采集，追加到
+`cases.jsonl`；score 补漏只重评缺失、占位或含 `score_error` 的记录，其余有效分数保留，合并后原子替换
+`scores.jsonl`（替换前备份 `scores.legacy.jsonl`）。score 单独重试不触发 Gateway。仅显式 `--keep-services`
+调试时保留服务，停止时使用 run manifest 的 PID 清单。
 
 ## 7. 验证命令总表
 

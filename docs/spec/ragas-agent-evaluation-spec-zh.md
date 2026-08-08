@@ -201,8 +201,11 @@ paper/evidence-type 分层和人工排查；真正传给 Context Precision/Recal
   citations、answer blocks、开始时间、结束时间、耗时和公开失败信息。
 - Turn 只有进入稳定完成、失败或其他已定义终态后才可写入最终 case 记录。超时必须形成显式失败，不得保存为
   表面成功。
-- 每条 case 结果采用追加式、原子发布。恢复运行时只能跳过已经拥有完整终态记录的 case。
-- 同一 run 中不得自动重跑已完成 case。需要重新采集时必须创建新的 run identity，以保留原始回答。
+- 每条 case 结果采用追加式、原子发布。恢复/补漏运行时只跳过 `record_status=completed` 的 case；
+  失败（`agent_failure`/`collection_error`）与证据不可用（`evidence_unavailable`）的 case 会被重新采集，
+  新记录追加到 `cases.jsonl`，消费端按 case_id 取最后一条，旧失败记录保留用于审计。
+- 同一 run 中不得自动重跑已完成 case；已完成答案永不因补漏被覆盖。需要彻底重采已完成 case 时必须创建
+  新的 run identity，以保留原始回答。
 
 ### 4. Retrieved Context 构造
 
@@ -373,7 +376,9 @@ judge_llm = build_protocol_llm(
 - 正在采集时按 `Ctrl+C` 停止即可。隔离子进程由 context manager 清理，已完成 case 和 checkpoint 保留，后续用
   同一个 run 继续；不得用任务管理器强杀后声称 run 已正常结束。
 - 评分阶段不需要 Agent/PageIndex 进程；停止评分不会影响 Agent。已有 `cases.jsonl` 可以在恢复或换评审模型后
-  单独 `score`，不重新消耗 Agent 调用。
+  单独 `score`，不重新消耗 Agent 调用。评分补漏只重评缺失、占位（`agent_failure`/`collection_error`/
+  `evidence_unavailable`）、指标不完整或含 `score_error` 的记录；有效数值/N/A 记录保留。`scores.jsonl`
+  合并后原子替换（temp + `os.replace`），替换前备份 `scores.legacy.jsonl`，报告中同一 case 不重复计数。
 - 只有显式传入调试参数 `--keep-services` 时才允许保留隔离服务；此时关闭使用该 run 的 PID 清单执行停止，默认
   不提供“常驻评测服务”。
 

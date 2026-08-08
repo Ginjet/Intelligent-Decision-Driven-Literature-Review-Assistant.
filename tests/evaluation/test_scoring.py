@@ -356,6 +356,176 @@ def test_score_only_rerun_uses_existing_collection(monkeypatch, sample_run_dir: 
     assert len(scored2) == 2
 
 
+def test_score_needs_refresh_predicate() -> None:
+    from evaluation.dataset import MetricValue, ScoredCase
+    from evaluation.scorer import ANSWERABLE_METRICS, _score_needs_refresh
+
+    def record(*, status: str = "completed", errored: bool = False) -> ScoredCase:
+        metrics = []
+        for name in ANSWERABLE_METRICS:
+            if errored:
+                metrics.append(
+                    MetricValue(metric=name, status="score_error", error_code="boom")
+                )
+            elif name == "factual_correctness":
+                metrics.append(MetricValue(metric=name, value=0.5, reason="ok"))
+            else:
+                metrics.append(MetricValue(metric=name, status="not_applicable"))
+        return ScoredCase(
+            case_id="Q0001",
+            record_status=status,
+            answerability="answerable",
+            metrics=metrics,
+        )
+
+    assert _score_needs_refresh(None) is True
+    assert _score_needs_refresh(record(status="agent_failure")) is True
+    assert _score_needs_refresh(record(status="collection_error")) is True
+    assert _score_needs_refresh(record(status="evidence_unavailable")) is True
+    assert _score_needs_refresh(record(errored=True)) is True
+    partial = record()
+    partial.metrics = partial.metrics[:2]
+    assert _score_needs_refresh(partial) is True
+    assert _score_needs_refresh(record()) is False
+
+
+def test_score_fill_rescores_placeholders_and_preserves_valid(
+    monkeypatch, sample_run_dir: Path, tmp_path: Path
+) -> None:
+    """Non-overwrite fill re-scores only stale records and merges atomically."""
+    import json
+
+    from evaluation.config import EvaluatorProfile
+    from evaluation.scorer import score_run
+
+    profile = EvaluatorProfile(
+        provider_id="fake",
+        base_url="http://127.0.0.1",
+        model="fake",
+        credential_env="FAKE_EVAL_KEY",
+        wire_api="chat_completions",
+    )
+
+    scored_calls: list[list[str]] = []
+
+    class FakeRagasScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def score_all(self, collected_cases, gold_cases):
+            scored_calls.append([c.case_id for c in collected_cases])
+            results = []
+            for collected in collected_cases:
+                gold = gold_cases.get(collected.case_id)
+                if gold is None:
+                    continue
+                from evaluation.dataset import MetricValue
+
+                kwargs = {
+                    "case_id": collected.case_id,
+                    "record_status": "completed",
+                    "answerability": gold.answerability,
+                    "metrics": [
+                        MetricValue(metric="factual_correctness", value=0.8, reason="ok"),
+                        MetricValue(metric="faithfulness", value=0.7, reason="ok"),
+                        MetricValue(metric="context_precision", value=0.6, reason="ok"),
+                        MetricValue(metric="context_recall", value=0.5, reason="ok"),
+                    ],
+                }
+                if not gold.answerable:
+                    kwargs["refusal_basis"] = "structural"
+                    kwargs["correct_refusal"] = True
+                results.append(
+                    __import__(
+                        "evaluation.dataset", fromlist=["ScoredCase"]
+                    ).ScoredCase(**kwargs)
+                )
+            return results
+
+    monkeypatch.setenv("FAKE_EVAL_KEY", "test-key")
+    monkeypatch.setattr("evaluation.scorer.RagasScorer", FakeRagasScorer)
+
+    gold_path = tmp_path / "gold.json"
+    gold_path.write_text(
+        json.dumps(
+            {
+                "test_cases": [
+                    {
+                        "id": "Q0001",
+                        "gold": {
+                            "answerability": "answerable",
+                            "reference_answer_zh": "r",
+                            "claims": [],
+                            "evidence_sets": [],
+                        },
+                    },
+                    {
+                        "id": "Q0103",
+                        "gold": {"answerability": "unanswerable", "reference_answer_zh": "r"},
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # First integrated run scored both cases.
+    score_run(run_dir=sample_run_dir, gold_path=gold_path, profile=profile, env_file=None)
+    assert scored_calls[-1] == ["Q0001", "Q0103"]
+
+    # Simulate a later fill: Q0103 was re-collected after a previous failure, so
+    # its old score record is a placeholder; Q0001's valid score must survive.
+    scores_path = sample_run_dir / "scores.jsonl"
+    lines = [
+        line
+        for line in scores_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    placeholder = json.dumps(
+        {
+            "case_id": "Q0103",
+            "record_status": "agent_failure",
+            "answerability": "unanswerable",
+            "metrics": [
+                {"metric": name, "status": "agent_failure"}
+                for name in (
+                    "factual_correctness",
+                    "faithfulness",
+                    "context_precision",
+                    "context_recall",
+                )
+            ],
+        },
+        ensure_ascii=False,
+    )
+    rewritten = [
+        placeholder if json.loads(line)["case_id"] == "Q0103" else line for line in lines
+    ]
+    scores_path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+
+    scored, counts, _ = score_run(
+        run_dir=sample_run_dir,
+        gold_path=gold_path,
+        profile=profile,
+        env_file=None,
+    )
+    # Only the placeholder Q0103 is re-scored; Q0001 is preserved untouched.
+    assert scored_calls[-1] == ["Q0103"]
+    assert len(scored) == 2
+    records = {
+        json.loads(line)["case_id"]: json.loads(line)
+        for line in scores_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    assert set(records) == {"Q0001", "Q0103"}
+    assert records["Q0103"]["refusal_basis"] == "structural"
+    assert records["Q0001"]["record_status"] == "completed"
+    assert (sample_run_dir / "scores.legacy.jsonl").is_file()
+    assert not (sample_run_dir / "scores.jsonl.tmp").exists()
+    assert counts["completed"] == 2
+
+
 def test_score_run_overwrite_rescores_selected_and_backs_up(
     monkeypatch, sample_run_dir: Path, tmp_path: Path
 ) -> None:

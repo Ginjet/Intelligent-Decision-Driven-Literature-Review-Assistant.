@@ -8,7 +8,10 @@ labels:
 
 > 日期：2026-08-08
 > 依据：[语义拒答判定评测协议调整规范](../spec/ragas-evaluation-semantic-refusal-spec-zh.md)
-> 当前状态：待实现。S0-S4 为代码与契约测试，S5 为真实 4-case 验收（真实评审 LLM 调用，需操作者批准后执行）。
+> 当前状态：已实现。S0-S4 代码与契约测试完成；S5 真实 4-case 验收通过（score-only 重评
+> `ragas-20260808T134759Z-6fff4f5d`，Q0103 三次独立判定一致命中 semantic，report/manifest 均为 v2）。
+> 补漏采集/评分（同一 run 重跑只补未完成题）见
+> [Ragas Agent 评测接入执行计划](ragas-agent-evaluation-implementation-plan-zh.md) 的 S7。
 
 ## 1. 计划目标
 

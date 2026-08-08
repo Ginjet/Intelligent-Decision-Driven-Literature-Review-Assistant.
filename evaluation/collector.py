@@ -3,8 +3,10 @@
 Executes one case at a time (respecting the Gateway's single-active-turn
 constraint), creates a new conversation per case, sets the full corpus scope,
 submits the question, polls to a stable terminal state, and appends immutable
-JSONL records.  Supports resume by skipping cases that already have a complete
-terminal record.
+JSONL records.  Resume/fill semantics: only ``completed`` cases are skipped;
+failure and evidence-unavailable records are re-collected so a re-run of the
+same run identity completes every unfinished case without touching successful
+answers.
 """
 
 from __future__ import annotations
@@ -35,7 +37,14 @@ def _load_manifest(run_dir: str | Path) -> RunManifest:
     return RunManifest.model_validate(value)
 
 
-def _existing_terminal_cases(cases_path: Path) -> dict[str, CollectedCase]:
+def _existing_completed_cases(cases_path: Path) -> dict[str, CollectedCase]:
+    """Completed records keyed by case_id (last record wins).
+
+    Only ``record_status == "completed"`` counts as done on resume.  Failures
+    and evidence-unavailable records are deliberately NOT returned so the fill
+    pass re-collects them; appended records supersede the stale lines because
+    every consumer takes the last record per case_id.
+    """
     records: dict[str, CollectedCase] = {}
     if not cases_path.is_file():
         return records
@@ -46,7 +55,7 @@ def _existing_terminal_cases(cases_path: Path) -> dict[str, CollectedCase]:
             record = CollectedCase.model_validate(json.loads(line))
         except (json.JSONDecodeError, ValueError):
             continue
-        if record.is_terminal:
+        if record.record_status == "completed":
             records[record.case_id] = record
     return records
 
@@ -320,7 +329,13 @@ def collect_run(
     case_timeout_seconds: float = 600,
     poll_interval_seconds: float = 2.0,
 ) -> tuple[list[CollectedCase], dict[str, int]]:
-    """Collect all cases serially, appending to ``cases.jsonl`` with resume."""
+    """Collect all cases serially, appending to ``cases.jsonl`` with fill.
+
+    Already-``completed`` cases are skipped; every other case (never run,
+    agent failure, collection error, evidence unavailable) is re-collected and
+    appended.  Re-running the same run id therefore fills the gaps left by an
+    interrupted or partially failed run without re-running successful answers.
+    """
     run_dir = Path(run_dir)
     cases_path = run_dir / "cases.jsonl"
     collector = Collector(
@@ -329,7 +344,7 @@ def collect_run(
         case_timeout_seconds=case_timeout_seconds,
         poll_interval_seconds=poll_interval_seconds,
     )
-    existing = _existing_terminal_cases(cases_path)
+    existing = _existing_completed_cases(cases_path)
     results: list[CollectedCase] = []
     try:
         for case in cases:
