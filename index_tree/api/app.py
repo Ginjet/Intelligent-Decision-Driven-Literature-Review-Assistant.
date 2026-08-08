@@ -64,6 +64,7 @@ _PUBLIC_ERROR_CODES = frozenset(
         "line_range_unavailable",
         "page_unavailable",
         "render_unavailable",
+        "source_unavailable",
         "reranker_failed",
         "reranker_unavailable",
         "search_contract_violation",
@@ -114,6 +115,7 @@ _NOT_FOUND_CODES = frozenset(
         "page_unavailable",
         "asset_unavailable",
         "render_unavailable",
+        "source_unavailable",
     }
 )
 _CONFLICT_CODES = frozenset({"duplicate_document", "stale_revision"})

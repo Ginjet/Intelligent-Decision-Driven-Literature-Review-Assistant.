@@ -18,10 +18,9 @@ from ..ports import RetryCallback
 
 logger = logging.getLogger(__name__)
 
-# The configured tkapi Responses gateway currently rejects non-empty client
-# User-Agent values with a 502. Keep the SDK header override explicit while
-# sending an empty value for provider compatibility.
-_APPLICATION_USER_AGENT = ""
+# The configured gateway rejects the OpenAI SDK default User-Agent with a 403.
+# Keep the application identifier explicit for both Responses and Chat paths.
+_APPLICATION_USER_AGENT = "pageindex-agent/0.1"
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
 
 
@@ -209,12 +208,19 @@ class OpenAITransport:
         schema: dict[str, Any],
         tools: list[dict[str, Any]] | None = None,
         images: list[dict[str, str]] | None = None,
+        prompt_cache_key: str | None = None,
+        max_retries_override: int | None = None,
         retry_callback: RetryCallback | None = None,
     ) -> ProviderReply:
         if images and not self.profile.vision:
             raise ProviderError("The active model profile does not support images.")
         last_error: ProviderError | None = None
-        for attempt in range(0, self.max_retries + 1):
+        max_retries = (
+            self.max_retries
+            if max_retries_override is None
+            else max(0, max_retries_override)
+        )
+        for attempt in range(0, max_retries + 1):
             try:
                 return self._complete_once(
                     system_prompt,
@@ -223,19 +229,20 @@ class OpenAITransport:
                     schema,
                     tools or [],
                     images or [],
+                    prompt_cache_key,
                 )
             except Exception as exc:
                 last_error = _as_provider_error(exc)
                 retry_number = attempt + 1
-                _log_provider_error(last_error, retry_number, self.max_retries)
+                _log_provider_error(last_error, retry_number, max_retries)
             if (
                 last_error is None
                 or not last_error.retryable
-                or retry_number > self.max_retries
+                or retry_number > max_retries
             ):
                 break
             if retry_callback is not None:
-                self._notify_retry(retry_callback, retry_number, self.max_retries, last_error)
+                self._notify_retry(retry_callback, retry_number, max_retries, last_error)
             delay = self.retry_backoff_seconds * (2 ** attempt)
             if delay > 0:
                 time.sleep(delay)
@@ -440,10 +447,19 @@ class OpenAITransport:
         schema: dict[str, Any],
         tools: list[dict[str, Any]],
         images: list[dict[str, str]],
+        prompt_cache_key: str | None,
     ) -> ProviderReply:
         try:
             if self.profile.wire_api == "responses":
-                response = self._responses(system_prompt, user_prompt, schema_name, schema, tools, images)
+                response = self._responses(
+                    system_prompt,
+                    user_prompt,
+                    schema_name,
+                    schema,
+                    tools,
+                    images,
+                    prompt_cache_key,
+                )
                 return self._normalize_response(response)
             if self.profile.wire_api == "chat_completions":
                 response = self._chat(system_prompt, user_prompt, schema_name, schema, tools, images)
@@ -454,7 +470,16 @@ class OpenAITransport:
             raise _as_provider_error(exc) from exc
         raise ProviderError("The selected model wire API is unsupported.")
 
-    def _responses(self, system: str, prompt: str, name: str, schema: dict[str, Any], tools: list[dict[str, Any]], images: list[dict[str, str]]) -> Any:
+    def _responses(
+        self,
+        system: str,
+        prompt: str,
+        name: str,
+        schema: dict[str, Any],
+        tools: list[dict[str, Any]],
+        images: list[dict[str, str]],
+        prompt_cache_key: str | None,
+    ) -> Any:
         content: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
         for image in images:
             content.append({"type": "input_image", "image_url": f"data:{image['media_type']};base64,{image['data_base64']}"})
@@ -464,6 +489,12 @@ class OpenAITransport:
             "input": [{"role": "user", "content": content}],
         }
         kwargs["store"] = False
+        if (
+            prompt_cache_key
+            and self.profile.provider == "openai"
+            and self.profile.cache_mode == "openai_explicit"
+        ):
+            kwargs["prompt_cache_key"] = prompt_cache_key
         if self.profile.reasoning_effort is not None:
             kwargs["reasoning"] = {"effort": self.profile.reasoning_effort}
         if self.profile.structured_output:

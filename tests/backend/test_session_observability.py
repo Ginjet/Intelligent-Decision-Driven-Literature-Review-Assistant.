@@ -126,7 +126,7 @@ def test_llm_events_store_raw_prompt_and_response(monkeypatch, tmp_path) -> None
                 create=lambda **_kwargs: SimpleNamespace(
                     choices=[
                         SimpleNamespace(
-                            message=SimpleNamespace(content="answer"),
+                            message=SimpleNamespace(content='{"result":"answer"}'),
                             finish_reason="stop",
                         )
                     ]

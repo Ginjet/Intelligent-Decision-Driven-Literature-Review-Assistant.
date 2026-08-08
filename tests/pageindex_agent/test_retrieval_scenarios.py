@@ -21,9 +21,25 @@ def _request(*, document_type: str = "md", page_count: int | None = None) -> Tur
     )
 
 
+class TaskBoundTools(ResearchTools):
+    """Bind direct retrieval probes to the task created for that probe."""
+
+    _research_names = {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}
+
+    def __init__(self, view, context, **kwargs):
+        super().__init__(view, context, **kwargs)
+        super().execute("manage_research_ledger", {"objective": "track retrieval probe", "action": "create", "new_items": [{"kind": "evidence_task", "text": "retrieve the requested evidence"}], "updates": []})
+
+    def execute(self, name, arguments):
+        payload = dict(arguments)
+        if name in self._research_names:
+            payload.setdefault("evidence_task_ids", ["et_001"])
+        return super().execute(name, payload)
+
+
 def test_search_returns_uniform_navigation_envelope_and_no_long_term_candidate_pool():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
 
     result = tools.execute("search", {"objective": "find the deadline", "query": "deadline"})
     projected = context.model_context()
@@ -39,17 +55,125 @@ def test_search_returns_uniform_navigation_envelope_and_no_long_term_candidate_p
 
 def test_objective_is_required_and_query_is_only_search_input():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
-    with pytest.raises(ResearchContractError, match="objective"):
-        tools.execute("search", {"query": "deadline"})
+    tools = TaskBoundTools(FakeResearch(), context)
+    rejected = tools.execute("search", {"query": "deadline"})
+    assert rejected["error"]["code"] == "invalid_model_output"
+    assert rejected["error"]["retryable"] is True
+    assert rejected["error"]["details"]["required_fields"] == [
+        "objective",
+        "query",
+        "evidence_task_ids",
+    ]
     schemas = {item["name"]: item for item in tools.schemas()}
     assert "query" in schemas["search"]["parameters"]["properties"]
     assert all("query" not in item["parameters"]["properties"] for name, item in schemas.items() if name != "search")
 
 
+def test_single_document_still_requires_model_doc_selection_and_lists_legal_ids():
+    research = FakeResearch()
+    context = ResearchContext.create(_request())
+    tools = TaskBoundTools(research, context)
+
+    result = tools.execute(
+        "read_text",
+        {"objective": "read lines", "start_line": 1, "end_line": 2},
+    )
+
+    assert result["error"]["code"] == "document_ambiguous"
+    assert result["error"]["retryable"] is True
+    assert result["error"]["details"]["allowed_values"]["doc_id"] == ["doc_1"]
+    assert research.calls == []
+
+
+def test_natural_locator_injects_frozen_revision():
+    class CaptureLineResearch(FakeResearch):
+        def __init__(self):
+            super().__init__()
+            self.line_refs = []
+
+        def evidence_lines(self, refs):
+            self.line_refs.extend(dict(ref) for ref in refs)
+            return super().evidence_lines(refs)
+
+    research = CaptureLineResearch()
+    context = ResearchContext.create(_request())
+    tools = TaskBoundTools(research, context)
+    result = tools.execute(
+        "read_text",
+        {
+            "objective": "read lines",
+            "doc_id": "doc_1",
+            "start_line": 1,
+            "end_line": 2,
+        },
+    )
+
+    assert result["status"] == "progress"
+    assert research.line_refs == [
+        {
+            "doc_id": "doc_1",
+            "document_revision": REVISION,
+            "start_line": 1,
+            "end_line": 2,
+        }
+    ]
+    assert context.refs.pinned_revisions == {"doc_1": REVISION}
+
+
+def test_system_owned_fields_are_rejected_with_legal_field_list():
+    context = ResearchContext.create(_request())
+    tools = TaskBoundTools(FakeResearch(), context)
+
+    result = tools.execute(
+        "inspect",
+        {
+            "objective": "inspect node",
+            "doc_id": "doc_1",
+            "node_id": "0001",
+            "document_revision": REVISION,
+            "cursor": "2",
+            "limit": 10,
+            "token_budget": 100,
+        },
+    )
+
+    assert result["error"]["code"] == "invalid_model_output"
+    assert result["error"]["retryable"] is True
+    assert result["error"]["details"]["allowed_fields"] == [
+        "objective",
+        "handles",
+        "doc_id",
+        "node_id",
+        "evidence_task_ids",
+    ]
+    assert "document_revision" not in result["error"]["details"]["allowed_fields"]
+
+
+def test_search_rejects_backend_revision_that_differs_from_frozen_scope():
+    class StaleSearchResearch(FakeResearch):
+        def search(self, query, doc_ids, *, levels=None, top_k=20):
+            hit = self.list_hit()
+            hit["document_revision"] = "sha256:" + "b" * 64
+            return {
+                "node_hits": [hit],
+                "document_hits": [],
+                "warnings": [],
+                "visible_top_k": 1,
+            }
+
+    context = ResearchContext.create(_request())
+    tools = TaskBoundTools(StaleSearchResearch(), context)
+
+    with pytest.raises(ResearchContractError) as error:
+        tools.execute("search", {"objective": "find answer", "query": "answer"})
+
+    assert error.value.code == "stale_revision"
+    assert context.refs.pinned_revisions == {"doc_1": REVISION}
+
+
 def test_candidate_handle_is_consumed_after_read_and_unknown_handle_is_blocked():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
     tools.execute("search", {"objective": "find deadline", "query": "deadline"})
     result = tools.execute("read_text", {"objective": "confirm deadline", "handles": ["h_001"]})
     assert result["status"] == "progress"
@@ -62,7 +186,7 @@ def test_candidate_handle_is_consumed_after_read_and_unknown_handle_is_blocked()
 
 def test_duplicate_action_is_blocked_with_same_objective_and_identity():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
     first = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
     repeated = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
     assert first["status"] == "progress"
@@ -73,7 +197,7 @@ def test_duplicate_action_is_blocked_with_same_objective_and_identity():
 def test_direct_line_coordinate_reads_without_search():
     research = FakeResearch()
     context = ResearchContext.create(_request())
-    tools = ResearchTools(research, context)
+    tools = TaskBoundTools(research, context)
     result = tools.execute(
         "read_text",
         {"objective": "confirm the deadline", "doc_id": "doc_1", "start_line": 2, "end_line": 4},
@@ -84,7 +208,7 @@ def test_direct_line_coordinate_reads_without_search():
 
 def test_search_inspect_read_text_closes_handle_chain():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
 
     search = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
     candidate = search["handles"][0]["handle"]
@@ -100,7 +224,7 @@ def test_search_inspect_read_text_closes_handle_chain():
 
 def test_inspect_handle_ignores_echoed_document_locator_metadata():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
     search = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
     candidate = search["handles"][0]["handle"]
 
@@ -110,7 +234,6 @@ def test_inspect_handle_ignores_echoed_document_locator_metadata():
             "objective": "inspect candidate",
             "handles": [candidate],
             "doc_id": "doc_1",
-            "document_revision": REVISION,
             "node_id": None,
         },
     )
@@ -119,9 +242,117 @@ def test_inspect_handle_ignores_echoed_document_locator_metadata():
     assert any(item["kind"] == "node" for item in result["handles"])
 
 
+def test_inspect_uses_system_owned_guide_defaults():
+    context = ResearchContext.create(_request())
+    tools = TaskBoundTools(FakeResearch(), context)
+
+    result = tools.execute(
+        "inspect",
+        {
+            "objective": "inspect node",
+            "handles": None,
+            "doc_id": "doc_1",
+            "node_id": "0001",
+        },
+    )
+
+    assert result["status"] == "progress"
+
+
+def test_node_guide_cursor_is_hidden_behind_system_continuation():
+    class PaginatedGuideResearch(FakeResearch):
+        def __init__(self):
+            super().__init__()
+            self.guide_cursors = []
+
+        def node_guide(self, node_ref, *, cursor=None, limit=50):
+            self.guide_cursors.append(cursor)
+            child = "0002" if cursor is None else "0003"
+            return {
+                "node": {"node_id": node_ref["node_id"], "summary": "Current"},
+                "children": [{"node_id": child, "summary": f"Child {child}"}],
+                "next_cursor": "backend-cursor-2" if cursor is None else None,
+            }
+
+    research = PaginatedGuideResearch()
+    context = ResearchContext.create(_request())
+    tools = TaskBoundTools(research, context, formal=True)
+
+    first = tools.execute(
+        "inspect",
+        {"objective": "inspect node", "doc_id": "doc_1", "node_id": "0001"},
+    )
+    continuation_id = first["continuation"]["continuation_id"]
+    second = tools.execute(
+        "continue_result",
+        {"objective": "show more children", "continuation_id": continuation_id},
+    )
+
+    assert "cursor" not in json.dumps(first)
+    assert research.guide_cursors == [None, "backend-cursor-2"]
+    assert any(
+        item.get("ref", {}).get("node_id") == "0003"
+        for item in second["navigation"]
+    )
+
+
+def test_ledger_correction_lists_statuses_for_current_item_kind():
+    context = ResearchContext.create(_request())
+    tools = TaskBoundTools(FakeResearch(), context)
+
+    result = tools.execute(
+        "manage_research_ledger",
+        {
+            "objective": "close task",
+            "action": "update",
+            "new_items": [],
+            "updates": [
+                {
+                    "item_id": "et_001",
+                    "status": "satisfied",
+                    "resolution": "done",
+                    "reason": "",
+                    "evidence_ids": [],
+                    "history_citation_refs": [],
+                }
+            ],
+        },
+    )
+
+    assert result["error"]["code"] == "invalid_ledger_revision"
+    assert result["error"]["retryable"] is True
+    assert result["error"]["details"]["allowed_values"]["status_by_item"]["et_001"] == [
+        "supported",
+        "conflicted",
+        "insufficient",
+        "blocked",
+        "cancelled",
+    ]
+
+
+def test_locator_conflict_names_received_forms_and_repair():
+    context = ResearchContext.create(_request(document_type="pdf", page_count=2))
+    tools = TaskBoundTools(FakeResearch(), context)
+    candidate = tools.execute("search", {"objective": "find page", "query": "deadline"})["handles"][0]["handle"]
+
+    result = tools.execute(
+        "locate_page",
+        {
+            "objective": "locate page",
+            "handles": [candidate],
+            "doc_id": "doc_1",
+            "physical_page": 1,
+        },
+    )
+
+    assert result["error"]["code"] == "invalid_model_output"
+    assert "received handles, doc_id+physical_page" in result["error"]["message"]
+    assert "set unused fields to null" in result["error"]["message"]
+
+
 def test_direct_node_inspect_returns_readable_node_handle():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
 
     inspected = tools.execute("inspect", {"objective": "inspect node", "doc_id": "doc_1", "node_id": "0001"})
     node = next(item for item in inspected["handles"] if item["kind"] == "node")
@@ -161,7 +392,7 @@ def test_node_read_does_not_add_node_id_to_page_refs():
 
     research = PageEvidenceResearch()
     context = ResearchContext.create(_request(document_type="pdf", page_count=2))
-    tools = ResearchTools(research, context)
+    tools = TaskBoundTools(research, context)
 
     inspected = tools.execute(
         "inspect", {"objective": "inspect node", "doc_id": "doc_1", "node_id": "0001"}
@@ -178,7 +409,7 @@ def test_node_read_does_not_add_node_id_to_page_refs():
 def test_page_handle_can_read_parsed_pdf_text():
     request = _request(document_type="pdf", page_count=2)
     context = ResearchContext.create(request)
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
 
     located = tools.execute("locate_page", {"objective": "locate page", "doc_id": "doc_1", "physical_page": 2})
     page = next(item for item in located["handles"] if item["kind"] == "page")
@@ -209,8 +440,8 @@ def test_document_tree_root_child_grandchild_navigation_reaches_evidence():
             }
 
     context = ResearchContext.create(_request())
-    tools = ResearchTools(TreeResearch(), context)
-    tree = tools.execute("inspect", {"objective": "open document tree", "doc_id": "doc_1", "token_budget": 100})
+    tools = TaskBoundTools(TreeResearch(), context)
+    tree = tools.execute("inspect", {"objective": "open document tree", "doc_id": "doc_1"})
     root = next(item for item in tree["handles"] if item["kind"] == "node")
     first = tools.execute("inspect", {"objective": "open first child", "handles": [root["handle"]]})
     child_id = next(item["handle"] for item in first["navigation"] if item["kind"] == "child")
@@ -230,7 +461,7 @@ def test_second_search_keeps_page_handle_but_expires_old_candidate_generation():
 
     request = _request(document_type="pdf", page_count=2)
     context = ResearchContext.create(request)
-    tools = ResearchTools(VisualResearch(), context, vision=True)
+    tools = TaskBoundTools(VisualResearch(), context, vision=True)
     first = tools.execute("search", {"objective": "find figure", "query": "figure"})
     inspected = tools.execute("inspect", {"objective": "inspect figure", "handles": [first["handles"][0]["handle"]]})
     page = next(item for item in inspected["handles"] if item["kind"] == "page")["handle"]
@@ -253,7 +484,7 @@ def test_batch_partial_success_preserves_input_index_and_identity():
             ]
 
     context = ResearchContext.create(_request())
-    tools = ResearchTools(PartialResearch(), context)
+    tools = TaskBoundTools(PartialResearch(), context)
     search = tools.execute("search", {"objective": "find nodes", "query": "nodes"})
     result = tools.execute("inspect", {"objective": "inspect candidates", "handles": [item["handle"] for item in search["handles"]]})
 
@@ -281,7 +512,7 @@ def test_retryable_backend_failure_preserves_handle_and_allows_retry():
 
     research = RetryResearch()
     context = ResearchContext.create(_request())
-    tools = ResearchTools(research, context)
+    tools = TaskBoundTools(research, context)
     search = tools.execute("search", {"objective": "find", "query": "deadline"})
     handle = search["handles"][0]["handle"]
     first = tools.execute("read_text", {"objective": "read", "handles": [handle]})
@@ -296,7 +527,7 @@ def test_retryable_backend_failure_preserves_handle_and_allows_retry():
 def test_mixed_unknown_handle_does_not_consume_valid_handle_or_call_backend():
     research = FakeResearch()
     context = ResearchContext.create(_request())
-    tools = ResearchTools(research, context)
+    tools = TaskBoundTools(research, context)
     search = tools.execute("search", {"objective": "find", "query": "deadline"})
     valid = search["handles"][0]["handle"]
     result = tools.execute("inspect", {"objective": "inspect", "handles": [valid, "h_unknown"]})
@@ -308,7 +539,7 @@ def test_mixed_unknown_handle_does_not_consume_valid_handle_or_call_backend():
 
 def test_long_line_range_returns_bounded_continuation_and_exact_coverage():
     context = ResearchContext.create(_request())
-    tools = ResearchTools(FakeResearch(), context)
+    tools = TaskBoundTools(FakeResearch(), context)
     result = tools.execute("read_text", {"objective": "read long section", "doc_id": "doc_1", "start_line": 1, "end_line": 400})
 
     assert result["status"] == "progress"

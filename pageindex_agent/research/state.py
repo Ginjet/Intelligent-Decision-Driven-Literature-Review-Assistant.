@@ -9,11 +9,17 @@ import hashlib
 import json
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from ..domain import CitationSnapshot, DocumentSummary, TurnRequest
+from ..domain import CitationSnapshot, DocumentSummary, TurnRequest, utc_now
 from ..model_contracts import ModelContextBudget
-from .contracts import LedgerItemInput, LedgerRevisionEvent, ResearchLedger, ResearchItemDisposition
+from .contracts import (
+    LedgerAuditEvent,
+    LedgerItem,
+    LedgerItemInput,
+    LedgerUpdate,
+    ResearchLedger,
+)
 
 
 _REVISION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -37,10 +43,50 @@ class ResearchContractError(RuntimeError):
         self.retryable = retryable
 
 
+class TerminalSubmissionExhausted(ResearchContractError):
+    def __init__(self, attempts: Sequence[Mapping[str, Any]]):
+        super().__init__(
+            "terminal_submission_exhausted",
+            "The maximum number of terminal submissions was rejected.",
+            status="error",
+            retryable=False,
+        )
+        self.attempts = [dict(item) for item in attempts]
+
+
+class TerminalValidationError(ResearchContractError):
+    def __init__(self, issues: Sequence[Mapping[str, Any]]):
+        first = dict(issues[0]) if issues else {"code": "terminal_schema_invalid", "message": "Terminal submission is invalid."}
+        super().__init__(
+            str(first.get("code", "terminal_schema_invalid")),
+            str(first.get("message", "Terminal submission is invalid.")),
+            status="blocked",
+            retryable=False,
+        )
+        self.issues = [dict(item) for item in issues]
+
+
 class RefRegistry:
-    def __init__(self, scope_doc_ids: Sequence[str]):
+    def __init__(
+        self,
+        scope_doc_ids: Sequence[str],
+        *,
+        pinned_revisions: Mapping[str, str] | None = None,
+    ):
         self.scope_doc_ids = set(scope_doc_ids)
         self.pinned_revisions: dict[str, str] = {}
+        for doc_id, revision in (pinned_revisions or {}).items():
+            if (
+                doc_id not in self.scope_doc_ids
+                or not isinstance(revision, str)
+                or not _REVISION_RE.fullmatch(revision)
+            ):
+                raise ResearchContractError(
+                    "internal_error",
+                    "The frozen document scope contains an invalid revision.",
+                    status="error",
+                )
+            self.pinned_revisions[doc_id] = revision
 
     def accept(self, ref: Mapping[str, Any]) -> dict[str, Any]:
         doc_id = ref.get("doc_id")
@@ -379,13 +425,31 @@ class BudgetState:
         self.evidence_actions_used += 1
         return True
 
+    def release(self, logical_operation_key: str | None = None) -> None:
+        """Return a reservation that was rejected before external evidence ran."""
+
+        if logical_operation_key is None or logical_operation_key not in self.billed_operation_keys:
+            return
+        self.billed_operation_keys.remove(logical_operation_key)
+        self.evidence_actions_used = max(self.evidence_actions_used - 1, 0)
+        if self.stop_reason == "budget_exhausted" and self.evidence_actions_used < self.max_evidence_actions:
+            self.stop_reason = None
+
     def can_attempt(self, name: str, logical_operation_key: str | None = None) -> bool:
         return self.try_consume(name, logical_operation_key)
 
     def consume(self, name: str, logical_operation_key: str | None = None) -> bool:
         return self.try_consume(name, logical_operation_key)
 
-    def record(self, status: str, effect: Mapping[str, Any] | None = None) -> None:
+    def record(
+        self,
+        status: str,
+        effect: Mapping[str, Any] | None = None,
+        *,
+        count_no_progress: bool = True,
+    ) -> None:
+        if not count_no_progress:
+            return
         delta = effect or {}
         has_delta = any(
             isinstance(delta.get(key), int) and delta.get(key, 0) > 0
@@ -422,6 +486,24 @@ class Observation:
     document_name: str
     metadata: dict[str, Any] = field(default_factory=dict)
     attachment_refs: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchActionLink:
+    """The declared purpose of one research call."""
+
+    call_id: str
+    tool_name: str
+    evidence_task_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceLink:
+    """A citable Observation associated with an open evidence task."""
+
+    observation_id: str
+    evidence_task_id: str
+    source_call_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -543,8 +625,9 @@ def _model_ref(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class CitationRegistry:
-    def __init__(self, observations: ObservationRegistry):
+    def __init__(self, observations: ObservationRegistry, *, citation_offset: int = 0):
         self.observations = observations
+        self.citation_offset = citation_offset
         self._by_observation: dict[str, CitationSnapshot] = {}
         self._by_identity: dict[tuple[object, ...], CitationSnapshot] = {}
 
@@ -597,7 +680,7 @@ class CitationRegistry:
             citation = self._by_observation.get(evidence_id) or self._by_identity.get(identity)
             if citation is None:
                 citation = CitationSnapshot(
-                    citation_id=f"cite_{len(self._by_identity) + 1:03d}",
+                    citation_id=f"cite_{self.citation_offset + len(self._by_identity) + 1:03d}",
                     doc_id=str(ref["doc_id"]),
                     document_revision=str(ref["document_revision"]),
                     document_name=source.document_name,
@@ -636,8 +719,15 @@ def _history_context(request: TurnRequest) -> tuple[dict[str, Any], set[str]]:
                 "assistant_message_id": assistant_id,
                 "user": turn.user_content,
                 "assistant": turn.assistant_content,
+                "resolved_context": (
+                    turn.resolved_context.model_dump(mode="json")
+                    if turn.resolved_context is not None
+                    else None
+                ),
                 "citation_locators": [
-                    citation.model_dump(mode="json") for citation in turn.citations
+                    citation.model_dump(mode="json")
+                    for citation in turn.citations
+                    if citation.doc_id in request.scope_doc_ids
                 ],
             }
         )
@@ -683,16 +773,22 @@ class ResearchContext:
     shown_visual_sources: set[str] = field(default_factory=set)
     visual_finding_sources: set[str] = field(default_factory=set)
     ledger_trigger_count: int = 0
+    research_action_links: list[dict[str, str]] = field(default_factory=list)
     evidence_links: list[dict[str, str]] = field(default_factory=list)
     _next_result_set_id: int = 1
 
     @classmethod
     def create(cls, request: TurnRequest) -> ResearchContext:
         recent_context, history_ids = _history_context(request)
-        refs = RefRegistry(request.scope_doc_ids)
+        frozen_revisions = {
+            item.doc_id: item.document_revision
+            for item in request.documents
+            if item.doc_id in request.scope_doc_ids
+        }
+        refs = RefRegistry(request.scope_doc_ids, pinned_revisions=frozen_revisions)
         revision_fingerprint = hashlib.sha256(
             json.dumps(
-                sorted((item.doc_id, item.document_revision) for item in request.documents if item.doc_id in refs.scope_doc_ids),
+                sorted(refs.pinned_revisions.items()),
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
@@ -730,6 +826,20 @@ class ResearchContext:
         if self.continuations is None:
             return ""
         return self.continuations.revision_fingerprint
+
+    @property
+    def active_document_ids(self) -> list[str]:
+        resolved = self.request.resolved_context
+        selected = (
+            set(resolved.active_document_ids)
+            if resolved is not None
+            else set(self.request.scope_doc_ids)
+        )
+        return [
+            doc_id
+            for doc_id in self.request.scope_doc_ids
+            if doc_id in selected and doc_id in self.refs.scope_doc_ids
+        ]
 
     def create_result_set(
         self,
@@ -813,20 +923,58 @@ class ResearchContext:
         document = self.documents_by_id.get(doc_id)
         return document.doc_name if document else doc_id
 
-    def document_revision(self, doc_id: str, requested: object = None) -> str:
+    def document_revision(self, doc_id: str) -> str:
         document = self.documents_by_id.get(doc_id)
         if document is None:
             raise ResearchContractError("scope_violation", "The document is outside the frozen scope.")
-        if requested is not None and requested != document.document_revision:
-            raise ResearchContractError("stale_revision", "The requested revision is not active.", status="error")
         return document.document_revision
+
+    def history_citation(self, source_turn_id: str, citation_id: str) -> CitationSnapshot:
+        history = self.request.public_history or self.request.recent_turns
+        for turn in history:
+            if turn.turn_id != source_turn_id:
+                continue
+            for citation in turn.citations:
+                if citation.citation_id != citation_id:
+                    continue
+                if citation.doc_id not in self.refs.scope_doc_ids:
+                    raise ResearchContractError(
+                        "scope_violation",
+                        "Historical evidence must belong to the current frozen document scope.",
+                        status="error",
+                    )
+                return citation
+        raise ResearchContractError(
+            "invalid_evidence_reference",
+            "The historical citation is unavailable in this conversation.",
+            status="error",
+        )
+
+    def history_citation_context(self) -> list[dict[str, Any]]:
+        values: list[dict[str, Any]] = []
+        history = self.request.public_history or self.request.recent_turns
+        for turn in history:
+            for citation in turn.citations:
+                if citation.doc_id not in self.refs.scope_doc_ids:
+                    continue
+                values.append(
+                    {
+                        "source_turn_id": turn.turn_id,
+                        "citation_id": citation.citation_id,
+                        "doc_id": citation.doc_id,
+                        "document_revision": citation.document_revision,
+                        "document_name": citation.document_name,
+                        "source_kind": citation.source_kind,
+                    }
+                )
+        return values
 
     def record_tool_result(
         self,
         result: Mapping[str, Any],
         *,
         source_call_id: str | None = None,
-        research_item_ids: Sequence[str] = (),
+        evidence_task_ids: Sequence[str] = (),
     ) -> None:
         objective = result.get("objective")
         if isinstance(objective, str) and objective not in self.objectives:
@@ -843,9 +991,9 @@ class ResearchContext:
             call_id = source_call_id or result.get("call_id")
             if isinstance(call_id, str) and call_id:
                 safe_error["call_id"] = call_id
-            item_ids = [item for item in research_item_ids if isinstance(item, str)][:256]
-            if item_ids:
-                safe_error["research_item_ids"] = item_ids
+            task_ids = [item for item in evidence_task_ids if isinstance(item, str)][:16]
+            if task_ids:
+                safe_error["evidence_task_ids"] = task_ids
             self.tool_errors.append(safe_error)
             self.tool_errors = self.tool_errors[-3:]
         navigation = result.get("navigation")
@@ -873,22 +1021,41 @@ class ResearchContext:
         return created
 
     def model_context(self) -> dict[str, Any]:
+        documents = [
+            {
+                "doc_id": document.doc_id,
+                "doc_name": document.doc_name,
+                "document_type": document.document_type,
+                "page_count": document.page_count,
+                "line_count": document.line_count,
+            }
+            for doc_id in self.request.scope_doc_ids
+            if (document := self.documents_by_id.get(doc_id)) is not None
+            and document.doc_id in self.refs.scope_doc_ids
+        ]
+        allowed_scope = {
+            "scope_fingerprint": self.scope_fingerprint,
+            "documents": documents,
+        }
+        current_turn = {
+            "turn_id": self.request.turn_id,
+            "user_message_id": self.request.user_message_id,
+            "raw_question": self.request.question,
+            "resolved_context": (
+                self.request.resolved_context.model_dump(mode="json")
+                if self.request.resolved_context is not None
+                else None
+            ),
+        }
         return {
+            # Keep legacy keys for in-process test and compatibility sessions.
+            # Provider requests use the append-only sections below.
             "question": self.request.question,
             "recent_context": self.recent_context,
-            "scope": {
-                "documents": [
-                    {
-                        "doc_id": document.doc_id,
-                        "doc_name": document.doc_name,
-                        "document_type": document.document_type,
-                        "page_count": document.page_count,
-                        "line_count": document.line_count,
-                    }
-                    for document in self.documents_by_id.values()
-                    if document.doc_id in self.refs.scope_doc_ids
-                ]
-            },
+            "scope": allowed_scope,
+            "conversation_history": self.recent_context,
+            "allowed_scope": allowed_scope,
+            "current_turn": current_turn,
             "research_state": {
                 "objectives": self.objectives[-5:],
                 "observations": self.observations.context(),
@@ -904,13 +1071,15 @@ class ResearchContext:
                     item.model_dump(mode="json")
                     for item in self.control.open_items()
                 ],
-                "ledger_revision_events": [
+                "ledger_audit_events": [
                     event.model_dump(mode="json")
-                    for event in self.control.revision_events[-8:]
+                    for event in self.control.audit_events[-8:]
                 ],
                 "ledger_item_states": self.control.item_states(),
                 "replay_events": self.replay.since(max(0, len(self.replay.events) - 8)),
-                "evidence_links": list(self.evidence_links),
+                "research_action_links": list(self.research_action_links[-32:]),
+                "evidence_links": list(self.evidence_links[-64:]),
+                "history_citations": self.history_citation_context(),
             },
             "capabilities": {
                 "vision_enabled": self.vision_enabled,
@@ -944,15 +1113,8 @@ class TurnEnvelope(FrozenStateModel):
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
     protocol_version: str = "research-function-loop.v2"
-    prompt_version: str = "research-prompt.v3"
-    tool_schema_version: str = "research-tools.v3"
-
-
-# Compatibility names are retained for imports from older integrations.  They
-# no longer describe a separate checklist contract or impose a 2-8 item rule.
-LedgerItem = LedgerItemInput
-ResearchItem = LedgerItemInput
-ResearchChecklist = ResearchLedger
+    prompt_version: str = "research-prompt.v6"
+    tool_schema_version: str = "research-tools.v5"
 
 
 class SearchResultSet(FrozenStateModel):
@@ -1049,142 +1211,6 @@ class ContinuationRegistry:
         return tuple(record for token, record in self._items.items() if token not in self._consumed)
 
 
-class ObservationRecord(FrozenStateModel):
-    observation_id: str = Field(min_length=1, max_length=120)
-    source_kind: str = Field(min_length=1, max_length=80)
-    source_ref: Mapping[str, Any]
-    content: str
-    content_hash: str = Field(min_length=64, max_length=64)
-    created_call_id: str = Field(min_length=1, max_length=160)
-    parent_observation_id: str | None = None
-    metadata: Mapping[str, Any] = Field(default_factory=dict)
-    attachment_refs: tuple[str, ...] = ()
-
-    @model_validator(mode="before")
-    @classmethod
-    def fill_hash(cls, value: Any) -> Any:
-        if isinstance(value, Mapping) and not value.get("content_hash"):
-            value = dict(value)
-            value["content_hash"] = hashlib.sha256(str(value.get("content", "")).encode("utf-8")).hexdigest()
-        return value
-
-
-class EvidenceLinked(FrozenStateModel):
-    observation_id: str = Field(min_length=1)
-    research_item_id: str = Field(min_length=1)
-    source_call_id: str = Field(min_length=1)
-
-
-class EvidenceLedger:
-    """Mutable turn-local index containing immutable observation values."""
-
-    def __init__(self, *, max_chunk_chars: int = 12_000):
-        if max_chunk_chars <= 0:
-            raise ValueError("max_chunk_chars must be positive")
-        self.max_chunk_chars = max_chunk_chars
-        self.observations: dict[str, ObservationRecord] = {}
-        self.links: list[EvidenceLinked] = []
-        self._text_identity: dict[str, tuple[str, ...]] = {}
-        self._visual_identity: dict[tuple[str, str, str], str] = {}
-        self._next_id = 1
-
-    @staticmethod
-    def _key(source_kind: str, source_ref: Mapping[str, Any]) -> str:
-        return json.dumps([source_kind, dict(source_ref)], ensure_ascii=False, sort_keys=True, default=str)
-
-    def add(
-        self,
-        *,
-        source_kind: str,
-        source_ref: Mapping[str, Any],
-        content: str,
-        created_call_id: str,
-        metadata: Mapping[str, Any] | None = None,
-        attachment_refs: Sequence[str] = (),
-        parent_observation_id: str | None = None,
-        finding_type: str | None = None,
-    ) -> tuple[ObservationRecord, ...]:
-        if not content:
-            raise ValueError("observation content cannot be empty")
-        if parent_observation_id is not None:
-            content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            identity = (parent_observation_id, content_hash, finding_type or "")
-            existing = self._visual_identity.get(identity)
-            if existing:
-                return (self.observations[existing],)
-        elif source_kind not in {"rendered_page", "asset"}:
-            identity = self._key(source_kind, source_ref)
-            existing = self._text_identity.get(identity)
-            if existing:
-                return tuple(self.observations[item] for item in existing)
-
-        chunks = [content[index : index + self.max_chunk_chars] for index in range(0, len(content), self.max_chunk_chars)]
-        result: list[ObservationRecord] = []
-        for index, chunk in enumerate(chunks, start=1):
-            observation_id = f"obs_{self._next_id:06d}"
-            self._next_id += 1
-            chunk_metadata = {
-                **dict(metadata or {}),
-                "part_index": index,
-                "part_count": len(chunks),
-            }
-            record = ObservationRecord(
-                observation_id=observation_id,
-                source_kind=source_kind,
-                source_ref=dict(source_ref),
-                content=chunk,
-                created_call_id=created_call_id,
-                parent_observation_id=parent_observation_id,
-                metadata=chunk_metadata,
-                attachment_refs=tuple(attachment_refs),
-            )
-            self.observations[observation_id] = record
-            result.append(record)
-            if parent_observation_id is not None:
-                self._visual_identity[(parent_observation_id, record.content_hash, finding_type or "")] = observation_id
-        if parent_observation_id is None and source_kind not in {"rendered_page", "asset"}:
-            self._text_identity[self._key(source_kind, source_ref)] = tuple(item.observation_id for item in result)
-        return tuple(result)
-
-    def link(self, observation_id: str, research_item_id: str, source_call_id: str) -> EvidenceLinked:
-        if observation_id not in self.observations:
-            raise ResearchContractError("invalid_evidence_reference", "The observation does not exist.")
-        link = EvidenceLinked(observation_id=observation_id, research_item_id=research_item_id, source_call_id=source_call_id)
-        if link not in self.links:
-            self.links.append(link)
-        return link
-
-    def get(self, observation_id: str) -> ObservationRecord:
-        try:
-            return self.observations[observation_id]
-        except KeyError as exc:
-            raise ResearchContractError("invalid_evidence_reference", "The observation does not exist.") from exc
-
-    def evidence_ids(self) -> set[str]:
-        return set(self.observations)
-
-    def projection(self, *, include_content: bool = False) -> list[dict[str, Any]]:
-        values = []
-        for observation in self.observations.values():
-            value = observation.model_dump(mode="json")
-            if not include_content:
-                value.pop("content", None)
-            values.append(value)
-        return values
-
-
-@dataclass(frozen=True, slots=True)
-class ResearchProgressDelta:
-    kind: str
-    call_id: str | None = None
-    objective: str | None = None
-    new_candidate_count: int = 0
-    new_handle_count: int = 0
-    new_observation_count: int = 0
-    new_evidence_link_count: int = 0
-    status_changed: bool = False
-
-
 class ReplayLog:
     def __init__(self) -> None:
         self.events: list[dict[str, Any]] = []
@@ -1200,17 +1226,22 @@ class ReplayLog:
 
 @dataclass(slots=True)
 class ControlState:
-    """Turn-local control state for the append-only flat Research Ledger."""
+    """System-owned turn-local Ledger and bounded terminal-attempt state."""
 
     ledger: ResearchLedger | None = None
     ledger_history: list[ResearchLedger] = field(default_factory=list)
-    revision_events: list[LedgerRevisionEvent] = field(default_factory=list)
+    audit_events: list[LedgerAuditEvent] = field(default_factory=list)
     declared_item_ids: set[str] = field(default_factory=set)
+    ledger_sequence: int = 0
+    response_requirement_sequence: int = 0
+    evidence_task_sequence: int = 0
+    audit_sequence: int = 0
     must_finalize: bool = False
     stop_reason: str | None = None
     finalization_entered: bool = False
     terminal_submission_rejections: int = 0
     terminal_submission_failed: bool = False
+    terminal_attempts: list[dict[str, Any]] = field(default_factory=list)
 
     def enter_finalization(self, reason: str | None = None) -> None:
         self.finalization_entered = True
@@ -1223,126 +1254,149 @@ class ControlState:
         self.terminal_submission_failed = True
         return self.terminal_submission_rejections
 
-    @property
-    def checklist(self) -> None:
-        """Compatibility read; checklist is no longer a completion contract."""
+    def _new_item(self, item: LedgerItemInput) -> LedgerItem:
+        if item.kind == "response_requirement":
+            self.response_requirement_sequence += 1
+            item_id = f"rr_{self.response_requirement_sequence:03d}"
+            values = {"requirement": item.text, "question": None}
+        else:
+            self.evidence_task_sequence += 1
+            item_id = f"et_{self.evidence_task_sequence:03d}"
+            values = {"requirement": None, "question": item.text}
+        now = utc_now()
+        return LedgerItem(item_id=item_id, kind=item.kind, created_at=now, updated_at=now, **values)
 
-        return None
+    def _event(self, operation: Literal["create", "add", "update"], ids: Sequence[str], note: str) -> LedgerAuditEvent:
+        self.audit_sequence += 1
+        return LedgerAuditEvent(
+            event_id=f"ledger_event_{self.audit_sequence:03d}",
+            version=self.ledger_sequence,
+            operation=operation,
+            affected_item_ids=list(ids),
+            note=note,
+        )
 
-    @property
-    def checklist_history(self) -> list[ResearchLedger]:
-        return self.ledger_history
+    def _commit(self, items: Sequence[LedgerItem], event: LedgerAuditEvent) -> ResearchLedger:
+        next_ledger = ResearchLedger(
+            ledger_id="ledger_001",
+            version=self.ledger_sequence,
+            items=list(items),
+            audit_events=[*self.audit_events, event],
+        )
+        self.ledger = next_ledger
+        self.ledger_history.append(next_ledger)
+        self.audit_events.append(event)
+        self.declared_item_ids.update(item.item_id for item in items)
+        return next_ledger
 
-    def set_ledger(
-        self,
-        ledger: ResearchLedger,
-        *,
-        events: Sequence[LedgerRevisionEvent] = (),
-    ) -> None:
-        current = self.ledger
-        if current is None:
-            if ledger.version != 1:
-                raise ResearchContractError(
-                    "invalid_ledger_revision",
-                    "A new ledger must start at version 1.",
-                    status="error",
-                )
-        elif ledger.version <= current.version:
-            raise ResearchContractError(
-                "invalid_ledger_revision",
-                "Ledger versions must append monotonically.",
-                status="error",
-            )
-        if current is not None:
-            current_ids = {item.item_id for item in current.items}
-            next_ids = {item.item_id for item in ledger.items}
-            if not current_ids.issubset(next_ids):
-                raise ResearchContractError(
-                    "invalid_ledger_revision",
-                    "A ledger revision cannot silently remove an existing item.",
-                    status="error",
-                )
-        prior_event_ids = {event.event_id for event in self.revision_events}
-        appended_events = list(events) or [
-            event for event in ledger.revision_events if event.event_id not in prior_event_ids
-        ]
-        self.ledger = ledger
-        self.ledger_history.append(ledger)
-        self.declared_item_ids.update(item.item_id for item in ledger.items)
-        self.revision_events.extend(appended_events)
+    def create_ledger(self, new_items: Sequence[LedgerItemInput]) -> ResearchLedger:
+        if self.ledger is not None:
+            raise ResearchContractError("duplicate_without_progress", "A Research Ledger already exists.")
+        if not new_items:
+            raise ResearchContractError("invalid_ledger_revision", "create requires at least one item.", status="error")
+        items = [self._new_item(item) for item in new_items]
+        self.ledger_sequence = 1
+        return self._commit(items, self._event("create", [item.item_id for item in items], "Ledger created"))
 
-    def set_item_state(
-        self,
-        item_id: str,
-        *,
-        lifecycle: Literal["pending", "in_progress", "terminal"] | None = None,
-        disposition: Literal["supported", "conflicted", "insufficient", "blocked"] | None = None,
-        evidence_ids: Sequence[str] | None = None,
-        missing: str | None = None,
-        completion_basis: str | None = None,
-    ) -> LedgerItemInput:
+    def add_items(self, new_items: Sequence[LedgerItemInput]) -> ResearchLedger:
         if self.ledger is None:
-            raise ResearchContractError("ledger_required", "A Research Ledger is required before closing items.", status="error")
-        items = list(self.ledger.items)
-        for index, item in enumerate(items):
-            if item.item_id != item_id:
-                continue
-            values: dict[str, Any] = {}
-            if lifecycle is not None:
-                values["lifecycle"] = lifecycle
-            if disposition is not None:
-                values["disposition"] = disposition
-            if evidence_ids is not None:
-                values["evidence_ids"] = list(evidence_ids)
-            if missing is not None:
-                values["missing"] = missing
-            if completion_basis is not None:
-                values["completion_basis"] = completion_basis
-            updated = item.model_copy(update=values)
-            # Re-validate the full item because model_copy(update=...) skips
-            # validators by design.
-            updated = LedgerItemInput.model_validate(updated.model_dump(mode="json"))
-            items[index] = updated
-            self.ledger.items = items
-            return updated
-        raise ResearchContractError("ledger_item_coverage_mismatch", "The ledger item is unknown.", status="error")
+            raise ResearchContractError("ledger_required", "A Ledger must be created before adding items.", status="error")
+        if not new_items:
+            raise ResearchContractError("invalid_ledger_revision", "add requires at least one item.", status="error")
+        items = [*self.ledger.items, *[self._new_item(item) for item in new_items]]
+        self.ledger_sequence += 1
+        return self._commit(items, self._event("add", [item.item_id for item in items[-len(new_items):]], "Ledger items added"))
 
-    def open_items(self) -> tuple[LedgerItemInput, ...]:
+    def update_items(self, updates: Sequence[LedgerUpdate]) -> ResearchLedger:
+        if self.ledger is None:
+            raise ResearchContractError("ledger_required", "A Ledger must be created before updating items.", status="error")
+        by_id = {item.item_id: item for item in self.ledger.items}
+        next_items = list(self.ledger.items)
+        changed = False
+        for update in updates:
+            item = by_id.get(update.item_id)
+            if item is None:
+                raise ResearchContractError("evidence_task_unknown", "The Ledger item is unknown.", status="error")
+            if item.status != "open":
+                if item.model_dump(mode="json") == item.model_copy(update={
+                    "status": update.status, "resolution": update.resolution, "reason": update.reason,
+                    "evidence_ids": update.evidence_ids, "history_citation_refs": update.history_citation_refs,
+                }).model_dump(mode="json"):
+                    continue
+                raise ResearchContractError(
+                    "invalid_ledger_revision",
+                    f"Ledger item {item.item_id} is terminal ({item.status}) and cannot be reopened or changed.",
+                    status="error",
+                )
+            if update.status == "open":
+                raise ResearchContractError(
+                    "invalid_ledger_revision",
+                    f"Ledger item {item.item_id} is open and must be closed with a non-open terminal status.",
+                    status="error",
+                )
+            values = update.model_dump(mode="json", exclude={"item_id"})
+            values["updated_at"] = utc_now()
+            next_item = item.model_copy(update=values)
+            try:
+                next_items[next_items.index(item)] = LedgerItem.model_validate(next_item.model_dump(mode="json"))
+            except ValueError as exc:
+                raise ResearchContractError("invalid_ledger_revision", "The Ledger update is invalid for this item kind.", status="error") from exc
+            changed = True
+        if not changed:
+            return self.ledger
+        self.ledger_sequence += 1
+        return self._commit(next_items, self._event("update", [item.item_id for item in updates], "Ledger items updated"))
+
+    def set_ledger(self, ledger: ResearchLedger) -> None:
+        """Restore a system-generated snapshot without accepting model IDs."""
+        self.ledger = ledger
+        self.ledger_history = [ResearchLedger.model_validate(ledger.model_dump(mode="json"))]
+        self.audit_events = list(ledger.audit_events)
+        self.declared_item_ids = {item.item_id for item in ledger.items}
+        self.ledger_sequence = ledger.version
+        self.audit_sequence = len(self.audit_events)
+        self.response_requirement_sequence = max((int(item.item_id[3:]) for item in ledger.items if item.item_id.startswith("rr_")), default=0)
+        self.evidence_task_sequence = max((int(item.item_id[3:]) for item in ledger.items if item.item_id.startswith("et_")), default=0)
+
+    def open_items(self) -> tuple[LedgerItem, ...]:
         if self.ledger is None:
             return ()
-        return tuple(item for item in self.ledger.items if item.lifecycle != "terminal")
+        return tuple(item for item in self.ledger.items if item.status == "open")
 
-    def all_items(self) -> tuple[LedgerItemInput, ...]:
+    def all_items(self) -> tuple[LedgerItem, ...]:
         return tuple(self.ledger.items) if self.ledger is not None else ()
+
+    def all_terminal(self) -> bool:
+        return self.ledger is None or not self.open_items()
 
     def item_states(self) -> list[dict[str, Any]]:
         return [
             {
                 "item_id": item.item_id,
-                "lifecycle": item.lifecycle,
-                "disposition": item.disposition,
+                "kind": item.kind,
+                "status": item.status,
+                "resolution": item.resolution,
+                "reason": item.reason,
                 "evidence_ids": list(item.evidence_ids),
-                "missing": item.missing,
-                "completion_basis": item.completion_basis,
             }
             for item in self.all_items()
         ]
 
 
 def derive_research_status(
-    items: Sequence[LedgerItemInput] | Sequence[ResearchItemDisposition],
+    items: Sequence[LedgerItem],
 ) -> Literal["complete", "partial", "insufficient"]:
     """Derive the public status from every project's terminal disposition."""
 
     dispositions = []
     for item in items:
-        value = item.get("disposition") if isinstance(item, Mapping) else getattr(item, "disposition", None)
+        value = item.get("status") if isinstance(item, Mapping) else getattr(item, "status", None)
         if value is not None:
             dispositions.append(value)
     if not dispositions:
         return "insufficient"
-    effective = any(value in {"supported", "conflicted"} for value in dispositions)
-    limited = any(value in {"insufficient", "blocked"} for value in dispositions)
+    effective = any(value in {"satisfied", "supported", "conflicted"} for value in dispositions)
+    limited = any(value in {"unsatisfied", "insufficient", "blocked"} for value in dispositions)
     if effective and limited:
         return "partial"
     if effective:
@@ -1360,25 +1414,22 @@ __all__ = [
     "Observation",
     "ObservationAdd",
     "ObservationRegistry",
+    "EvidenceLink",
+    "ResearchActionLink",
     "RefRegistry",
     "ResearchContext",
     "ResearchContractError",
+    "TerminalSubmissionExhausted",
+    "TerminalValidationError",
     "ContinuationRecord",
     "ContinuationRegistry",
     "ControlState",
     "derive_research_status",
     "LedgerItem",
     "LedgerItemInput",
-    "LedgerRevisionEvent",
-    "EvidenceLedger",
-    "EvidenceLinked",
     "FrozenStateModel",
-    "ObservationRecord",
     "ReplayLog",
-    "ResearchChecklist",
     "ResearchLedger",
-    "ResearchItem",
-    "ResearchProgressDelta",
     "SearchResultSet",
     "TurnEnvelope",
     "normalize_answer_evidence",

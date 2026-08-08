@@ -1,5 +1,5 @@
 {
-  "name": "pageindex-agent-history-component",
+  "name": "pageindex-agent-research-workspace",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -8,12 +8,15 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@tanstack/react-query": "5.90.5",
     "@tanstack/react-virtual": "3.13.12",
+    "lucide-react": "0.468.0",
     "react": "19.1.1",
     "react-dom": "19.1.1",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
-    "streamlit-component-lib": "2.0.0"
+    "react-router-dom": "7.9.4",
+    "zustand": "5.0.8"
   },
   "devDependencies": {
     "@types/react": "19.1.10",

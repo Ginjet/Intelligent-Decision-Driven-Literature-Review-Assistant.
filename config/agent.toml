@@ -55,3 +55,46 @@ vision = false
 reasoning_mode = "fast"
 context_window_tokens = 1000000
 cache_mode = "provider_default"
+
+[profiles.deepseek-v4-pro]
+provider = "deepseek"
+model = "deepseek-v4-pro"
+base_url = "https://api.deepseek.com"
+wire_api = "responses"
+credential_env = "DEEPSEEK_API_KEY"
+structured_output = true
+tool_calling = true
+vision = false
+reasoning_mode = "fast"
+context_window_tokens = 1000000
+cache_mode = "provider_default"
+
+[profiles."gpt-5.6-sol"]
+provider = "openai"
+model = "gpt-5.6-sol"
+base_url = "http://gpt1.yumeapi.cn/v1"
+wire_api = "responses"
+credential_env = "OPENAI_API_KEY"
+structured_output = true
+tool_calling = true
+vision = true
+reasoning_mode = "fast"
+context_window_tokens = 1000000
+send_max_output_tokens = false
+responses_replay_mode = "tool_compatibility"
+cache_mode = "openai_explicit"
+
+[profiles."gpt-5.6-terra"]
+provider = "openai"
+model = "gpt-5.6-terra"
+base_url = "http://gpt1.yumeapi.cn/v1"
+wire_api = "responses"
+credential_env = "OPENAI_API_KEY"
+structured_output = true
+tool_calling = true
+vision = true
+reasoning_mode = "fast"
+context_window_tokens = 1000000
+send_max_output_tokens = false
+responses_replay_mode = "tool_compatibility"
+cache_mode = "openai_explicit"

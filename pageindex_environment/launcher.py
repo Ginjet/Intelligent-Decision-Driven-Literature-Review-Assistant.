@@ -18,6 +18,7 @@ from . import ENV_FILE_VARIABLE, load_dotenv_file
 
 
 _SECRET_NAMES = {"OPENAI_API_KEY", "DEEPSEEK_API_KEY", "HF_TOKEN"}
+_LAUNCHER_PASSTHROUGH_NAMES = {"PAGEINDEX_AGENT_FRONTEND_DIR"}
 _DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 _OLLAMA_HEALTH_TIMEOUT_SECONDS = 2
 
@@ -56,6 +57,11 @@ def build_isolated_environment(
         key: value for key, value in source.items() if not _is_project_variable(key)
     }
     child.update(selected)
+    # The workspace launcher owns this local build path; it is not Agent model
+    # configuration and must survive the selected-environment isolation.
+    for name in _LAUNCHER_PASSTHROUGH_NAMES:
+        if value := source.get(name):
+            child[name] = value
     child[ENV_FILE_VARIABLE] = str(selected_path)
     return child
 
@@ -222,7 +228,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="target", required=True)
 
-    for target in ("backend", "agent"):
+    for target in ("backend", "agent", "workspace"):
         subparser = subparsers.add_parser(target)
         subparser.add_argument(
             "--env-file",
@@ -238,6 +244,9 @@ def _parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="Do not start local Ollama when it is unavailable.",
             )
+        elif target == "agent":
+            subparser.add_argument("--address", default="127.0.0.1")
+            subparser.add_argument("--port", type=int, default=8501)
         else:
             subparser.add_argument("--address", default="127.0.0.1")
             subparser.add_argument("--port", type=int, default=8501)
@@ -259,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             "--port",
             str(args.port),
         ]
-    else:
+    elif args.target == "agent":
         command = [
             sys.executable,
             "-m",
@@ -269,6 +278,18 @@ def main(argv: list[str] | None = None) -> int:
             "--server.address",
             args.address,
             "--server.port",
+            str(args.port),
+        ]
+    else:
+        command = [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "pageindex_agent.gateway.app:create_app",
+            "--factory",
+            "--host",
+            args.address,
+            "--port",
             str(args.port),
         ]
     return _run(

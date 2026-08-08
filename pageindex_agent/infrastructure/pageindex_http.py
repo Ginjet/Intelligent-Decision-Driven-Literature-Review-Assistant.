@@ -105,6 +105,35 @@ class PageIndexHTTPClient:
             raise PageIndexHTTPError("internal_error", "PageIndex returned an invalid response.", status_code=response.status_code, retryable=False)
         return payload
 
+    def _request_bytes(self, method: str, path: str, **kwargs: Any) -> bytes:
+        trace = current_backend_trace()
+        if trace is not None:
+            headers = dict(kwargs.pop("headers", {}) or {})
+            headers.setdefault("X-PageIndex-Session-ID", trace[0])
+            headers.setdefault("X-PageIndex-Turn-ID", trace[1])
+            kwargs["headers"] = headers
+        try:
+            response = self._client.request(method, path, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise PageIndexHTTPError("pageindex_unavailable", "PageIndex request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise PageIndexHTTPError("pageindex_unavailable", "PageIndex is unavailable.") from exc
+        if response.status_code >= 400:
+            try:
+                payload = response.json()
+            except (ValueError, TypeError):
+                payload = {}
+            error = payload.get("error") if isinstance(payload, Mapping) else None
+            code = error.get("code") if isinstance(error, Mapping) else "pageindex_unavailable"
+            message = error.get("message") if isinstance(error, Mapping) else "PageIndex request failed."
+            raise PageIndexHTTPError(
+                str(code),
+                str(message),
+                status_code=response.status_code,
+                retryable=str(code) != "stale_revision",
+            )
+        return response.content
+
     def _batch(self, path: str, body: Mapping[str, Any], *, identity_key: str | None = None) -> list[Mapping[str, Any]]:
         payload = self._request("POST", path, json=dict(body))
         raw_results = payload.get("results")
@@ -201,6 +230,15 @@ class PageIndexHTTPClient:
     def delete_document(self, doc_id: str) -> Mapping[str, Any]:
         return self._request("DELETE", f"/documents/{doc_id}")
 
+    def document_source(self, ref: Mapping[str, str]) -> bytes:
+        doc_id = str(ref["doc_id"])
+        revision = str(ref["document_revision"])
+        return self._request_bytes(
+            "GET",
+            f"/agent/documents/{doc_id}/source",
+            params={"document_revision": revision},
+        )
+
     def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None) -> Mapping[str, Any]:
         if not doc_ids:
             raise ValueError("search requires a non-empty scope")
@@ -248,7 +286,6 @@ class PageIndexHTTPClient:
 
     def extracted_assets(self, refs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any] | PublicFailure]:
         return self._batch("/agent/evidence/assets", {"asset_refs": list(refs)}, identity_key="asset_ref")
-
 
 class PageIndexManagementHTTPView:
     def __init__(self, client: PageIndexHTTPClient):
@@ -312,6 +349,9 @@ class PageIndexResearchHTTPView:
 
     def extracted_assets(self, refs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any] | PublicFailure]:
         return self._client.extracted_assets(refs)
+
+    def document_source(self, ref: Mapping[str, str]) -> bytes:
+        return self._client.document_source(ref)
 
 
 __all__ = [

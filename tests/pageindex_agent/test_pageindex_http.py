@@ -61,6 +61,30 @@ def test_research_http_client_propagates_backend_trace():
     assert observed[0]["x-pageindex-turn-id"] == "turn_1"
 
 
+def test_document_source_reads_revision_bound_pdf_bytes():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, content=b"%PDF-1.7\nfixture")
+
+    client = PageIndexHTTPClient(
+        "http://test",
+        client=httpx.Client(
+            transport=httpx.MockTransport(handler),
+            base_url="http://test",
+        ),
+    )
+
+    source = client.research_view().document_source(
+        {"doc_id": "doc_1", "document_revision": REVISION}
+    )
+
+    assert source.startswith(b"%PDF-1.7")
+    assert requests[0].url.path == "/agent/documents/doc_1/source"
+    assert requests[0].url.params["document_revision"] == REVISION
+
+
 def test_batch_adapter_preserves_input_index_and_public_retryable_error():
     def handler(request):
         assert request.url.path == "/agent/nodes/descriptors"

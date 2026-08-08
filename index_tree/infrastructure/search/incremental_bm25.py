@@ -684,7 +684,12 @@ class IncrementalBM25:
             self._connection.backup(target_connection)
             target_connection.close()
             target_connection = None
-            os.replace(temporary, destination)
+            replacement_target = str(destination)
+            if os.name == "nt":
+                resolved_target = str(destination.resolve())
+                if not resolved_target.startswith("\\\\?\\"):
+                    replacement_target = "\\\\?\\" + resolved_target
+            os.replace(str(temporary), replacement_target)
         finally:
             if target_connection is not None:
                 target_connection.close()

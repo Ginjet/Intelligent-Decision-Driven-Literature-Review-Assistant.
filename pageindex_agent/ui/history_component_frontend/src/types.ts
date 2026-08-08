@@ -25,6 +25,32 @@ export type Failure = {
   failureCode: string;
   retryable: boolean;
   publicMessage: string;
+  terminalAttempts: TerminalSubmissionFailure[];
+};
+
+export type TerminalSubmissionIssue = {
+  code: string;
+  stage: string;
+  path: (string | number)[];
+  message: string;
+  itemIds: string[];
+  evidenceIds: string[];
+};
+
+export type TerminalSubmissionFailure = {
+  attempt: number;
+  issues: TerminalSubmissionIssue[];
+};
+
+export type Execution = {
+  attemptId: string | null;
+  attemptNumber: number | null;
+  publicStatus: "running" | "paused" | "recoverable_error" | "unrecoverable_error" | "completed";
+  primaryAction: "pause" | "continue" | "resume_from_checkpoint" | null;
+  checkpointAvailable: boolean;
+  status: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
 };
 
 export type Turn = {
@@ -37,6 +63,7 @@ export type Turn = {
   failure: Failure | null;
   progressEvents: ProgressEvent[];
   messages: Message[];
+  execution: Execution;
 };
 
 export type HistoryPayload = {

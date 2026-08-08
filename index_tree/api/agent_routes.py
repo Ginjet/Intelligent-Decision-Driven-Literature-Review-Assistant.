@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.responses import Response
 
 from index_tree.domain.candidates import SearchResult
 from index_tree.domain.errors import PageIndexError
@@ -153,6 +154,25 @@ def list_documents(
     return _service(request, "catalog", "list_document_refs").list_document_refs(
         cursor=cursor,
         limit=limit,
+    )
+
+
+@router.get("/documents/{doc_id}/source", response_class=Response)
+def document_source(
+    doc_id: str,
+    document_revision: str,
+    request: Request,
+) -> Response:
+    source = _service(request, "evidence", "get_document_source").get_document_source(
+        {"doc_id": doc_id, "document_revision": document_revision}
+    )
+    return Response(
+        content=source,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'inline; filename="document.pdf"',
+            "Cache-Control": "private, max-age=60",
+        },
     )
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -36,6 +36,9 @@ class CitationSnapshot(StrictModel):
     end_line: int | None = Field(default=None, ge=1)
     asset_id: str | None = None
     availability: Literal["current", "stale", "deleted", "unknown"] = "unknown"
+    provenance: Literal["current_turn", "history_turn"] = "current_turn"
+    source_turn_id: str | None = None
+    source_citation_id: str | None = None
 
     @model_validator(mode="after")
     def validate_locator(self) -> CitationSnapshot:
@@ -49,12 +52,28 @@ class CitationSnapshot(StrictModel):
             raise ValueError("asset citations require an asset id")
         if self.start_line is not None and self.end_line is not None and self.end_line < self.start_line:
             raise ValueError("end_line must be greater than or equal to start_line")
+        if self.provenance == "history_turn" and (
+            not self.source_turn_id or not self.source_citation_id
+        ):
+            raise ValueError("history citations require their source turn and citation")
+        if self.provenance == "current_turn" and (
+            self.source_turn_id is not None or self.source_citation_id is not None
+        ):
+            raise ValueError("current-turn citations cannot have a history source")
         return self
 
 
 class ProgressRecord(StrictModel):
     kind: Literal["phase", "action", "evidence", "checkpoint", "output", "complete", "error"]
     message: str = Field(min_length=1)
+    tool_name: str | None = None
+    objective: str | None = None
+    locator: dict[str, Any] = Field(default_factory=dict)
+    effect: dict[str, Any] = Field(default_factory=dict)
+    observation_count: int = Field(default=0, ge=0)
+    budget: dict[str, Any] = Field(default_factory=dict)
+    error_code: str | None = None
+    retryable: bool | None = None
 
 
 class TurnRecord(StrictModel):
@@ -62,14 +81,17 @@ class TurnRecord(StrictModel):
     conversation_id: str = Field(min_length=1)
     turn_number: int = Field(ge=1)
     retry_of_turn_id: str | None = None
-    status: Literal["running", "completed", "failed", "interrupted"]
+    status: Literal["running", "paused", "completed", "failed", "interrupted"]
     scope_doc_ids: list[str]
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
     research_status: Literal["complete", "partial", "insufficient"] | None = None
     stop_reason: str | None = None
     observed_revisions: dict[str, str] = Field(default_factory=dict)
+    resolved_context: ResolvedTurnContext | None = None
     progress_events: list[ProgressRecord] = Field(default_factory=list)
     failure: PublicFailure | None = None
+    public_visibility: bool = True
+    replacement_turn_id: str | None = None
     started_at: str
     finished_at: str | None = None
 
@@ -80,7 +102,24 @@ class Message(StrictModel):
     role: Literal["user", "assistant"]
     content: str
     citations: list[CitationSnapshot] = Field(default_factory=list)
+    answer_blocks: list["AnswerBlockRecord"] = Field(default_factory=list)
     created_at: str
+
+
+class AnswerBlockRecord(StrictModel):
+    """Persisted provenance for one visible assistant-answer block."""
+
+    text: str = Field(min_length=1, max_length=12000)
+    source: Literal["current_evidence", "history_evidence", "history_recall", "model_judgment"]
+    citation_ids: list[str] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "AnswerBlockRecord":
+        if self.source in {"current_evidence", "history_evidence"} and not self.citation_ids:
+            raise ValueError("evidence answer blocks require citations")
+        if self.source in {"history_recall", "model_judgment"} and self.citation_ids:
+            raise ValueError("non-evidence answer blocks cannot have citations")
+        return self
 
 
 class DocumentSummary(StrictModel):
@@ -93,6 +132,33 @@ class DocumentSummary(StrictModel):
     line_count: int | None = Field(default=None, ge=0)
 
 
+class ContextAmbiguity(StrictModel):
+    reason: str = Field(min_length=1)
+    candidate_document_ids: list[str] = Field(min_length=2)
+    clarification_question: str = Field(min_length=1)
+
+
+class ResolvedTurnContext(StrictModel):
+    dialogue_act: Literal["new_topic", "follow_up", "correction"]
+    resolved_question: str = Field(min_length=1)
+    active_document_ids: list[str] = Field(min_length=1)
+    active_topic: str = Field(min_length=1)
+    antecedent_turn_id: str | None = None
+    replaced_topic: str | None = None
+    confidence: float = Field(ge=0, le=1)
+    ambiguity: ContextAmbiguity | None = None
+
+    @model_validator(mode="after")
+    def validate_document_ids(self) -> "ResolvedTurnContext":
+        if len(self.active_document_ids) != len(set(self.active_document_ids)):
+            raise ValueError("active_document_ids must be unique")
+        if self.ambiguity is not None:
+            candidates = self.ambiguity.candidate_document_ids
+            if len(candidates) != len(set(candidates)):
+                raise ValueError("candidate_document_ids must be unique")
+        return self
+
+
 class RecentTurn(StrictModel):
     turn_id: str
     user_message_id: str = ""
@@ -100,6 +166,7 @@ class RecentTurn(StrictModel):
     user_content: str
     assistant_content: str
     citations: list[CitationSnapshot] = Field(default_factory=list)
+    resolved_context: ResolvedTurnContext | None = None
 
 
 class ResearchLimits(StrictModel):
@@ -135,11 +202,13 @@ class ResearchLimits(StrictModel):
 class TurnRequest(StrictModel):
     turn_id: str
     conversation_id: str
+    user_message_id: str = ""
     question: str = Field(min_length=1)
     scope_doc_ids: list[str] = Field(min_length=1)
     recent_turns: list[RecentTurn] = Field(default_factory=list)
     public_history: list[RecentTurn] = Field(default_factory=list)
     documents: list[DocumentSummary] = Field(default_factory=list)
+    resolved_context: ResolvedTurnContext | None = None
     limits: ResearchLimits = Field(default_factory=ResearchLimits)
 
 
@@ -148,6 +217,7 @@ class TurnResult(StrictModel):
     research_status: Literal["complete", "partial", "insufficient"] | None = None
     assistant_content: str = Field(min_length=1)
     citations: list[CitationSnapshot] = Field(default_factory=list)
+    answer_blocks: list[AnswerBlockRecord] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     stop_reason: str = "completed"
     observed_revisions: dict[str, str] = Field(default_factory=dict)
@@ -163,6 +233,26 @@ class TurnResult(StrictModel):
         return self
 
 
+class TerminalValidationIssue(StrictModel):
+    code: str = Field(min_length=1, max_length=120)
+    stage: Literal[
+        "ledger_closure",
+        "terminal_schema",
+        "answer_source",
+        "reference_validation",
+        "citation_generation",
+    ]
+    path: list[str | int] = Field(default_factory=list, max_length=16)
+    message: str = Field(min_length=1, max_length=500)
+    item_ids: list[str] = Field(default_factory=list, max_length=64)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=64)
+
+
+class TerminalSubmissionFailure(StrictModel):
+    attempt: int = Field(ge=1, le=3)
+    issues: list[TerminalValidationIssue] = Field(min_length=1, max_length=33)
+
+
 class PublicFailure(StrictModel):
     failure_code: Literal[
         "pageindex_unavailable",
@@ -170,6 +260,7 @@ class PublicFailure(StrictModel):
         "stale_revision",
         "invalid_model_output",
         "invalid_terminal_submission",
+        "terminal_submission_exhausted",
         "model_unavailable",
         "context_capacity_exhausted",
         "context_limit",
@@ -188,6 +279,7 @@ class PublicFailure(StrictModel):
     ]
     retryable: bool
     public_message: str = Field(min_length=1)
+    terminal_attempts: list[TerminalSubmissionFailure] = Field(default_factory=list, max_length=3)
 
 
 class TurnSummary(StrictModel):
@@ -197,7 +289,7 @@ class TurnSummary(StrictModel):
     conversation_id: str = Field(min_length=1)
     turn_number: int = Field(ge=1)
     retry_of_turn_id: str | None = None
-    status: Literal["running", "completed", "failed", "interrupted"]
+    status: Literal["running", "paused", "completed", "failed", "interrupted"]
     outcome: Literal["answered", "insufficient_evidence", "clarification_required"] | None = None
     research_status: Literal["complete", "partial", "insufficient"] | None = None
     failure: PublicFailure | None = None
@@ -206,10 +298,51 @@ class TurnSummary(StrictModel):
     finished_at: str | None = None
 
 
+class Attempt(StrictModel):
+    attempt_id: str = Field(min_length=1)
+    turn_id: str = Field(min_length=1)
+    attempt_number: int = Field(default=1, ge=1)
+    source_attempt_id: str | None = None
+    resume_reason: Literal["initial", "manual_continue", "error_recovery", "startup_recovery"] = "initial"
+    protocol_fingerprint: str = "unconfigured"
+    status: Literal["running", "paused", "completed", "error", "interrupted"]
+    profile_snapshot: dict[str, Any] = Field(default_factory=dict)
+    checkpoint_ref: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: str
+    finished_at: str | None = None
+
+
+class Checkpoint(StrictModel):
+    checkpoint_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    sequence: int = Field(ge=1)
+    schema_version: int = Field(ge=1)
+    revision_fingerprint: str = Field(min_length=1)
+    state: dict[str, Any] = Field(default_factory=dict)
+    digest: str = Field(min_length=1)
+    created_at: str
+
+
+class TraceEvent(StrictModel):
+    event_id: str = Field(min_length=1)
+    seq: int = Field(ge=1)
+    turn_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    kind: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+Message.model_rebuild()
 TurnRecord.model_rebuild()
 
 
 __all__ = [
+    "AnswerBlockRecord",
+    "Attempt",
+    "Checkpoint",
     "CitationSnapshot",
     "Conversation",
     "DocumentSummary",
@@ -222,5 +355,6 @@ __all__ = [
     "TurnRequest",
     "TurnResult",
     "TurnSummary",
+    "TraceEvent",
     "utc_now",
 ]

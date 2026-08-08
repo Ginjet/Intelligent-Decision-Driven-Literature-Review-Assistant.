@@ -14,6 +14,7 @@ from .domain import (
     PublicFailure,
     ProgressRecord,
     RecentTurn,
+    ResolvedTurnContext,
     TurnRecord,
     TurnRequest,
     TurnResult,
@@ -27,6 +28,8 @@ class ProgressEvent:
     kind: Literal["phase", "action", "evidence", "checkpoint", "output", "complete", "error"]
     message: str
     tool_name: str | None = None
+    objective: str | None = None
+    locator: Mapping[str, Any] | None = None
     effect: Mapping[str, Any] | None = None
     handle_kinds: tuple[str, ...] = ()
     observation_count: int = 0
@@ -69,6 +72,12 @@ class ConversationRepository(Protocol):
         turn_id: str,
         result: TurnResult,
         progress_events: Sequence[ProgressRecord] = (),
+    ) -> TurnRecord: ...
+
+    def set_turn_context(
+        self,
+        turn_id: str,
+        resolved_context: ResolvedTurnContext,
     ) -> TurnRecord: ...
 
     def fail_turn(
@@ -136,6 +145,8 @@ class PageIndexResearchView(Protocol):
 
     def extracted_assets(self, refs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any] | PublicFailure]: ...
 
+    def document_source(self, ref: Mapping[str, str]) -> bytes: ...
+
 
 class ModelTurnSession(Protocol):
     vision: bool
@@ -144,20 +155,27 @@ class ModelTurnSession(Protocol):
 
     def next_step(self, step_input: ModelStepInput) -> ModelStep: ...
 
-    def decide(
-        self,
-        request: TurnRequest,
-        context: Mapping[str, Any],
-        *,
-        tools: Sequence[Mapping[str, Any]] = (),
-        must_finalize: bool = False,
-    ) -> Any: ...
-
-    def repair_structured_output(self, operation: str, raw_output: object) -> Any: ...
-
 
 class TurnRunner(Protocol):
-    def run(self, request: TurnRequest, progress: ProgressCallback | None = None) -> TurnResult: ...
+    def run(
+        self,
+        request: TurnRequest,
+        progress: ProgressCallback | None = None,
+        *,
+        restored_context: Any | None = None,
+        recovery_context: Mapping[str, Any] | None = None,
+        hooks: Any | None = None,
+    ) -> TurnResult: ...
+
+
+class RunnerHooks(Protocol):
+    """Application-owned hooks at stable state and ownership boundaries."""
+
+    def commit_checkpoint(self, boundary: str, context: Any) -> None: ...
+
+    def assert_attempt_active(self, stage: str) -> None: ...
+
+    def record_internal_event(self, kind: str, metadata: Mapping[str, Any]) -> None: ...
 
 
 __all__ = [
@@ -167,6 +185,7 @@ __all__ = [
     "PageIndexResearchView",
     "ProgressCallback",
     "ProgressEvent",
+    "RunnerHooks",
     "RetryCallback",
     "TurnRunner",
 ]
