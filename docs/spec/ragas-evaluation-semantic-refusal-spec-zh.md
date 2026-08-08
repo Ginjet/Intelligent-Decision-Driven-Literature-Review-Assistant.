@@ -148,7 +148,6 @@ fake/mock 判定只用于单元与契约测试，不得替代真实运行作为�
   context_precision / context_recall）的参数与调用。
 - 不修改 gold 的 answerability 标签、reference 或 evidence 结构。
 - 不修改 Agent 的研究循环、ledger 判定或提示词。
-- 不把 evidence quotes 拼进 FC 参考（已验证对 FC 无效，另行记录）。
 
 ## Testing Decisions
 
@@ -176,8 +175,9 @@ fake/mock 判定只用于单元与契约测试，不得替代真实运行作为�
 ## Out of Scope
 
 - Agent 拒答行为、提示词与研究循环的任何改动。
-- gold 的 answerability 重新裁定或 reference 扩写（含 evidence quotes 拼接方案，
-  已实验证对 FC 无效）。
+- gold 的 answerability 重新裁定不属于本 spec。
+- reference 扩写（含 evidence quotes 拼接）不作为本次验收范围；保留为可独立执行的诊断实验，既往
+  dry-run 结果仅作观察数据，是否可信由操作者自行判断，不因"实测无提升"而禁止执行。
 - Ragas 指标定义、参数与聚合方式的改动。
 - 全量 115 case 重跑与报告发布（属于执行阶段，另行批准与排期）。
 - 语义判定之外的其他拒答形态（如话题越界拒答）纳入本指标。
