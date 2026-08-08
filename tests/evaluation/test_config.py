@@ -36,7 +36,6 @@ judge_tier = "budget-smoke"
 [profiles.smoke.runtime]
 temperature = 0.0
 request_timeout_seconds = 120
-max_concurrency = 2
 provider_retries = 2
 """
 
@@ -53,7 +52,7 @@ def test_profile_selection_and_defaults(tmp_path: Path) -> None:
     assert profile.judge_tier == "budget-smoke"
     assert profile.runtime.temperature == 0.0
     assert profile.runtime.max_tokens is None  # no explicit output cap by default
-    assert profile.runtime.max_concurrency == 2
+    assert profile.runtime.max_concurrency is None  # scoring is unlimited by default
 
 
 def test_unknown_active_profile_rejected(tmp_path: Path) -> None:

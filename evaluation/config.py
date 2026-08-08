@@ -113,7 +113,10 @@ class ProfileRuntime(StrictModel):
     # parameter and the provider applies its own default output limit.
     max_tokens: int | None = Field(default=None, ge=1)
     request_timeout_seconds: float = Field(default=120, gt=0)
-    max_concurrency: int = Field(default=2, ge=1)
+    # None means unlimited: scoring fans out to all pending cases at once.
+    # Collection stays serial regardless (the workspace gateway rejects
+    # concurrent turns with a 409), so this only governs the judge phase.
+    max_concurrency: int | None = Field(default=None, ge=1)
     provider_retries: int = Field(default=2, ge=0)
 
 

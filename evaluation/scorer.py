@@ -79,7 +79,11 @@ def _existing_scores(scores_path: Path) -> dict[str, ScoredCase]:
 
 
 class RagasScorer:
-    """Applies the four Ragas 0.4.3 metrics per case with bounded concurrency."""
+    """Applies the four Ragas 0.4.3 metrics per case.
+
+    ``max_concurrency=None`` (the default) fans out to all pending cases at
+    once; a positive integer caps the in-flight judge calls per run.
+    """
 
     def __init__(
         self,
@@ -89,7 +93,7 @@ class RagasScorer:
         model: str | None = None,
         base_url: str | None = None,
         request_timeout_seconds: float | None = None,
-        max_concurrency: int = 2,
+        max_concurrency: int | None = None,
         provider_retries: int = 2,
     ):
         self.profile = profile
@@ -302,13 +306,20 @@ class RagasScorer:
                 )
             return await self.score_one(collected, gold)
 
-        semaphore = asyncio.Semaphore(self.max_concurrency)
+        semaphore = (
+            asyncio.Semaphore(self.max_concurrency)
+            if self.max_concurrency
+            else None
+        )
 
         async def guarded(collected: CollectedCase) -> ScoredCase:
-            async with semaphore:
-                return await run_one(collected)
+            if semaphore is not None:
+                async with semaphore:
+                    return await run_one(collected)
+            return await run_one(collected)
 
-        for batch in _batched(collected_cases, self.max_concurrency):
+        batch_size = self.max_concurrency or len(collected_cases) or 1
+        for batch in _batched(collected_cases, batch_size):
             results.extend(await asyncio.gather(*(guarded(item) for item in batch)))
         return results
 
@@ -340,7 +351,7 @@ def score_run(
     model: str | None = None,
     base_url: str | None = None,
     request_timeout_seconds: float | None = None,
-    max_concurrency: int = 2,
+    max_concurrency: int | None = None,
     provider_retries: int = 2,
     only_case: str | None = None,
 ) -> tuple[list[ScoredCase], dict[str, int], str]:

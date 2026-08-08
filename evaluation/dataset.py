@@ -149,7 +149,9 @@ class RunManifest(StrictModel):
     case_filter: dict[str, Any] = Field(default_factory=dict)
     timeout_seconds: float = Field(default=600, gt=0)
     poll_interval_seconds: float = Field(default=2.0, gt=0)
-    max_concurrency: int = Field(default=2, ge=1)
+    # Judge-phase concurrency; None means unlimited. Collection is serial
+    # regardless (workspace gateway rejects concurrent turns with a 409).
+    max_concurrency: int | None = Field(default=None, ge=1)
     provider_retries: int = Field(default=2, ge=0)
     started_at: str = ""
     finished_at: str | None = None

@@ -16,6 +16,11 @@
 #   其余已知 Go 模型（glm-5.2/5.1、kimi-*、deepseek-v4-*、mimo-*、hy3、grok-4.5）
 #                                           -> chat_completions
 # 遇到未收录的模型名且未显式指定 wire_api 时，preflight 会明确报错（不会静默选错协议）。
+#
+# 评分并发：runtime.max_concurrency 缺省为 None = 不限并发（所有待评 case 并行评审）。
+# 采集阶段不受此字段控制，始终串行（工作空间网关拒绝并发 turn，409）。
+# 如需临时限制评分并发，可在 profile.runtime 里显式写 max_concurrency = N，
+# 或在 score 子命令传 --max-concurrency N 覆盖。
 
 active_profile = "opencode_go_smoke"
 
@@ -27,7 +32,6 @@ judge_tier = "baseline"
 [profiles.opencode_go_baseline.runtime]
 temperature = 0.0
 request_timeout_seconds = 120
-max_concurrency = 2
 provider_retries = 2
 
 [profiles.opencode_go_smoke]
@@ -38,7 +42,6 @@ judge_tier = "budget-smoke"
 [profiles.opencode_go_smoke.runtime]
 temperature = 0.0
 request_timeout_seconds = 120
-max_concurrency = 2
 provider_retries = 2
 
 # 示例：同一 OpenCode Go 端点上的 Responses 协议模型（gpt-5.6-luna）。
@@ -50,7 +53,6 @@ judge_tier = "baseline"
 [profiles.opencode_go_responses.runtime]
 temperature = 0.0
 request_timeout_seconds = 120
-max_concurrency = 2
 provider_retries = 2
 
 # 示例：同一 OpenCode Go 端点上的 Anthropic Messages 协议模型（qwen3.7-max）。
@@ -62,7 +64,6 @@ judge_tier = "baseline"
 [profiles.opencode_go_messages.runtime]
 temperature = 0.0
 request_timeout_seconds = 120
-max_concurrency = 2
 provider_retries = 2
 
 # 正式候选评审模型（与被测 deepseek 系不同族，额度大）。
@@ -74,7 +75,6 @@ judge_tier = "baseline"
 [profiles.opencode_go_mimo.runtime]
 temperature = 0.0
 request_timeout_seconds = 120
-max_concurrency = 2
 provider_retries = 2
 
 # 参考：OpenAI 官方端点评审（需 OPENAI_EVAL_API_KEY）。
@@ -90,5 +90,4 @@ judge_tier = "reference"
 [profiles.openai_reference.runtime]
 temperature = 0.0
 request_timeout_seconds = 120
-max_concurrency = 2
 provider_retries = 2

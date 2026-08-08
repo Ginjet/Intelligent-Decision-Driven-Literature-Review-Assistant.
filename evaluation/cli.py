@@ -479,7 +479,11 @@ def _score_impl(args: argparse.Namespace) -> int:
         model=args.evaluator_model,
         base_url=args.base_url,
         request_timeout_seconds=args.request_timeout_seconds,
-        max_concurrency=args.max_concurrency or profile.runtime.max_concurrency,
+        max_concurrency=(
+            args.max_concurrency
+            if args.max_concurrency is not None
+            else profile.runtime.max_concurrency
+        ),
         provider_retries=(
             args.provider_retries
             if args.provider_retries is not None
