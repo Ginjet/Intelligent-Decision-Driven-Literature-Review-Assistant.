@@ -26,6 +26,19 @@ $runtimeRoot = Join-Path $repoRoot ".local\runtime"
 $env:PYTHONDONTWRITEBYTECODE = "1"
 $env:UV_CACHE_DIR = Join-Path $runtimeRoot "uv-cache"
 
+# The project venv may hold a broken/locked jiter extension (e.g. while the
+# backend/gateway processes still run with the old .pyd loaded).  Evaluation
+# needs instructor -> jiter, so prefer the pinned override copy when present.
+$jiterFix = Join-Path $runtimeRoot "ragas\jiter-fix"
+if (Test-Path $jiterFix) {
+    if ($env:PYTHONPATH) {
+        $env:PYTHONPATH = "$jiterFix;$env:PYTHONPATH"
+    }
+    else {
+        $env:PYTHONPATH = $jiterFix
+    }
+}
+
 Push-Location $repoRoot
 try {
     New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot ".local\artifacts\ragas") | Out-Null
