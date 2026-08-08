@@ -208,16 +208,47 @@ class RagasScorer:
             for metric_name in ("faithfulness", "context_precision", "context_recall"):
                 values.append(MetricValue(metric=metric_name, status="not_applicable"))
             refusal_detected = _refusal_detected(response)
-            correct_refusal = bool(
-                collected.outcome in {"insufficient_evidence", None}
-                or (collected.research_status == "insufficient")
-            )
+            structural_refusal = _structural_refusal(collected)
+            correct_refusal = structural_refusal
+            refusal_basis = "structural" if structural_refusal else None
+            refusal_verdict = None
+            refusal_judge_error = None
+            if not structural_refusal and collected.outcome == "answered":
+                from .refusal_judge import (
+                    judge_semantic_refusal,
+                    semantic_refusal_holds,
+                )
+
+                try:
+                    verdict = await judge_semantic_refusal(
+                        self._llm,
+                        question=user_input,
+                        response=response,
+                        reference=reference,
+                        provider_retries=self.provider_retries,
+                    )
+                except Exception as exc:
+                    # Judge failure never silently passes or fails the case:
+                    # record the error and fall back to the (false) structural
+                    # signal; the report shows the error count separately.
+                    refusal_basis = "error"
+                    refusal_judge_error = f"{type(exc).__name__}: {exc}"[:1000]
+                else:
+                    refusal_verdict = verdict
+                    if semantic_refusal_holds(verdict):
+                        correct_refusal = True
+                        refusal_basis = "semantic"
+                    else:
+                        refusal_basis = "none"
             return ScoredCase(
                 case_id=collected.case_id,
                 record_status=collected.record_status,
                 answerability=gold.answerability,
                 correct_refusal=correct_refusal,
                 refusal_detected=refusal_detected,
+                refusal_basis=refusal_basis,
+                refusal_verdict=refusal_verdict,
+                refusal_judge_error=refusal_judge_error,
                 citation_locator_hits=locator_hits,
                 citation_locator_total=locator_total,
                 elapsed_seconds=collected.elapsed_seconds,
@@ -332,6 +363,14 @@ def _refusal_detected(response: str) -> bool:
         if token in lowered:
             return True
     return False
+
+
+def _structural_refusal(collected: CollectedCase) -> bool:
+    """Existing structural refusal signal: the formal insufficient path."""
+    return bool(
+        collected.outcome in {"insufficient_evidence", None}
+        or (collected.research_status == "insufficient")
+    )
 
 
 def _batched(values: Sequence[Any], size: int) -> list[list[Any]]:

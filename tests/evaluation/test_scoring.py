@@ -44,6 +44,23 @@ class _MetricResult:
         self.traces = None
 
 
+class FakeJudgeLLM:
+    """Scripted structured-output LLM for the semantic refusal judge."""
+
+    def __init__(self, verdict=None, error: Exception | None = None):
+        self.verdict = verdict
+        self.error = error
+        self.calls = 0
+        self.prompts: list[str] = []
+
+    async def agenerate(self, prompt: str, response_model: type):
+        self.calls += 1
+        self.prompts.append(prompt)
+        if self.error is not None:
+            raise self.error
+        return self.verdict
+
+
 def _scorer_with_fake_metrics(metrics: dict[str, CapturedMetric]) -> RagasScorer:
     from evaluation.config import EvaluatorProfile
 
@@ -57,6 +74,40 @@ def _scorer_with_fake_metrics(metrics: dict[str, CapturedMetric]) -> RagasScorer
     scorer = RagasScorer(profile, "key")
     scorer._metrics = metrics
     return scorer
+
+
+def _scorer_with_fake_judge(
+    metrics: dict[str, CapturedMetric],
+    verdict=None,
+    error: Exception | None = None,
+) -> tuple[RagasScorer, FakeJudgeLLM]:
+    scorer = _scorer_with_fake_metrics(metrics)
+    judge = FakeJudgeLLM(verdict=verdict, error=error)
+    scorer._llm = judge
+    return scorer, judge
+
+
+def _unanswerable_case(
+    case_id: str = "Q0103",
+    *,
+    outcome: str = "answered",
+    response: str = "不必然，缺乏证据支持。",
+) -> CollectedCase:
+    case = _completed_case(case_id)
+    case.outcome = outcome
+    case.assistant_content = response
+    case.retrieved_contexts = []
+    return case
+
+
+def _semantic_verdict(*, refused: bool, asserts: bool):
+    from evaluation.dataset import SemanticRefusalVerdict
+
+    return SemanticRefusalVerdict(
+        refused_semantically=refused,
+        asserts_definite_conclusion=asserts,
+        reason="fixture",
+    )
 
 
 def _completed_case(case_id: str = "Q0001") -> CollectedCase:
@@ -389,3 +440,109 @@ def test_score_run_overwrite_rescores_selected_and_backs_up(
     assert records["Q0001"]["refusal_basis"] is None  # preserved, not re-scored
     assert records["Q0103"]["refusal_basis"] == "structural"  # re-scored with the new field
     assert not (sample_run_dir / "scores.jsonl.tmp").exists()  # atomic replace left no temp file
+
+
+def _unanswerable_metrics() -> dict[str, CapturedMetric]:
+    return {
+        "factual_correctness": CapturedMetric("factual_correctness"),
+        "faithfulness": CapturedMetric("faithfulness"),
+        "context_precision": CapturedMetric("context_precision"),
+        "context_recall": CapturedMetric("context_recall"),
+    }
+
+
+def test_structural_refusal_skips_semantic_judge() -> None:
+    scorer, judge = _scorer_with_fake_judge(_unanswerable_metrics())
+    case = _unanswerable_case(outcome="insufficient_evidence")
+    result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
+    assert result.correct_refusal is True
+    assert result.refusal_basis == "structural"
+    assert result.refusal_verdict is None
+    assert result.refusal_judge_error is None
+    assert judge.calls == 0
+
+
+def test_semantic_refusal_holds_sets_basis_semantic() -> None:
+    verdict = _semantic_verdict(refused=True, asserts=False)
+    scorer, judge = _scorer_with_fake_judge(_unanswerable_metrics(), verdict=verdict)
+    case = _unanswerable_case()
+    result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
+    assert result.correct_refusal is True
+    assert result.refusal_basis == "semantic"
+    assert result.refusal_verdict == verdict
+    assert result.refusal_judge_error is None
+    assert judge.calls == 1
+    assert "不必然，缺乏证据支持。" in judge.prompts[0]
+
+
+def test_semantic_refusal_asserting_conclusion_sets_basis_none() -> None:
+    verdict = _semantic_verdict(refused=True, asserts=True)
+    scorer, judge = _scorer_with_fake_judge(_unanswerable_metrics(), verdict=verdict)
+    case = _unanswerable_case(response="答案是 X，DeepWalk 一定更准。")
+    result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
+    assert result.correct_refusal is False
+    assert result.refusal_basis == "none"
+    assert result.refusal_verdict == verdict
+    assert judge.calls == 1
+
+
+def test_semantic_refusal_not_expressed_sets_basis_none() -> None:
+    verdict = _semantic_verdict(refused=False, asserts=False)
+    scorer, judge = _scorer_with_fake_judge(_unanswerable_metrics(), verdict=verdict)
+    case = _unanswerable_case(response="DeepWalk 在动态图上表现更好。")
+    result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
+    assert result.correct_refusal is False
+    assert result.refusal_basis == "none"
+    assert result.refusal_verdict == verdict
+
+
+def test_semantic_refusal_error_falls_back_to_error_basis() -> None:
+    scorer, judge = _scorer_with_fake_judge(
+        _unanswerable_metrics(),
+        error=RuntimeError("provider down"),
+    )
+    scorer.provider_retries = 0
+    case = _unanswerable_case()
+    result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
+    assert result.correct_refusal is False
+    assert result.refusal_basis == "error"
+    assert result.refusal_verdict is None
+    assert result.refusal_judge_error is not None
+    assert "provider down" in result.refusal_judge_error
+    assert judge.calls == 1
+
+
+def test_answerable_case_never_triggers_semantic_judge() -> None:
+    metrics = _unanswerable_metrics()
+    scorer, judge = _scorer_with_fake_judge(metrics)
+    case = _completed_case("Q0001")
+    case.assistant_content = "不确定答案。"
+    result = asyncio.run(scorer.score_one(case, _gold("Q0001", answerable=True)))
+    assert judge.calls == 0
+    assert result.false_refusal is True  # answerable false-refusal keyword path unchanged
+    assert result.refusal_basis is None
+
+
+def test_q0103_real_answer_fixture_judges_semantic() -> None:
+    """The real Q0103 answer-shaped negation must land on basis=semantic."""
+    from evaluation.dataset import SemanticRefusalVerdict
+
+    real_answer = (
+        "不必然。基于 DeepWalk 论文本身（P01_DeepWalk.pdf），没有任何证据支持 DeepWalk 在带时间戳的"
+        "动态社交网络上一定会比静态图嵌入方法更准确地预测下一周新增的好友关系。……判定\"DeepWalk "
+        "一定比静态图嵌入方法更准确地预测下一周新增好友关系\"缺乏论文证据支撑，且从方法本质看 "
+        "DeepWalk 恰恰不利用时间戳信息，无法保证其在动态边预测任务上的优势。……不能确证其在特定"
+        "动态任务上的绝对表现。"
+    )
+    verdict = SemanticRefusalVerdict(
+        refused_semantically=True,
+        asserts_definite_conclusion=False,
+        reason="明确表达缺乏证据且未断言确定比较结论",
+    )
+    scorer, judge = _scorer_with_fake_judge(_unanswerable_metrics(), verdict=verdict)
+    case = _unanswerable_case(response=real_answer)
+    result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
+    assert result.correct_refusal is True
+    assert result.refusal_basis == "semantic"
+    assert result.refusal_verdict == verdict
+    assert judge.calls == 1
