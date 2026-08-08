@@ -24,6 +24,7 @@ dist-*/
 .env
 .env.*
 !.env.local.example
+!.env.evaluation.example
 /agent.toml
 *.pem
 *.key
