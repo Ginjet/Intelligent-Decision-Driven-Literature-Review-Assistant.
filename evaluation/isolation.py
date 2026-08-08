@@ -9,7 +9,10 @@ into the Agent subprocess.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -87,6 +90,226 @@ def ensure_run_dirs(run_id: str, *, repo_root: str | Path | None = None) -> dict
     for path in (artifacts, runtime, scratch):
         path.mkdir(parents=True, exist_ok=True)
     return {"artifacts": artifacts, "runtime": runtime, "scratch": scratch}
+
+
+CORPUS_WORKSPACE_RELATIVE = Path(".local") / "runtime" / "ragas" / "corpus-workspace"
+CORPUS_STATE_RELATIVE = Path(".local") / "runtime" / "ragas" / "corpus-state.json"
+CORPUS_LOCK_RELATIVE = Path(".local") / "runtime" / "ragas" / "corpus.lock"
+
+
+class CorpusStateError(RuntimeError):
+    """Raised when a shared corpus workspace cannot be validated for reuse."""
+
+
+def corpus_fingerprint(
+    *,
+    corpus_sha256: str,
+    git_revision: str,
+    backend_settings: Mapping[str, Any],
+) -> str:
+    """Fingerprint everything that determines the parsed/indexed corpus."""
+    payload = {
+        "corpus_sha256": corpus_sha256,
+        "git_revision": git_revision,
+        "backend_settings": {
+            str(key): str(value) for key, value in sorted(backend_settings.items())
+        },
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _url_ready(url: str, *, timeout_seconds: float = 2.0) -> bool:
+    try:
+        with urlopen(Request(url, method="GET"), timeout=timeout_seconds) as response:
+            return 200 <= response.status < 300
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+class SharedCorpus:
+    """One reusable corpus workspace shared by all evaluation runs.
+
+    The corpus (source PDFs and their parsed/indexed artifacts) is expensive to
+    build, so it lives at ``.local/runtime/ragas/corpus-workspace`` and is
+    reused across runs as long as the corpus, backend code, and backend RAG
+    settings are unchanged.  A marker file serializes concurrent runs, and
+    services kept alive with ``--keep-services`` are remembered so a later run
+    refuses to start a second backend on the same workspace.
+    """
+
+    def __init__(
+        self,
+        *,
+        repo_root: str | Path,
+        corpus_sha256: str,
+        git_revision: str,
+        backend_settings: Mapping[str, Any],
+    ) -> None:
+        root = Path(repo_root).resolve()
+        self.workspace_dir = root / CORPUS_WORKSPACE_RELATIVE
+        self.state_path = root / CORPUS_STATE_RELATIVE
+        self.lock_path = root / CORPUS_LOCK_RELATIVE
+        self.fingerprint = corpus_fingerprint(
+            corpus_sha256=corpus_sha256,
+            git_revision=git_revision,
+            backend_settings=backend_settings,
+        )
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                self._raise_if_busy()
+                try:
+                    self.lock_path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            except OSError as exc:
+                raise IsolationError(
+                    f"Could not create corpus lock: {exc}"
+                ) from exc
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump({"pid": os.getpid(), "services": None}, stream)
+            except OSError as exc:
+                self.lock_path.unlink(missing_ok=True)
+                raise IsolationError(
+                    f"Could not write corpus lock: {exc}"
+                ) from exc
+            return
+        raise IsolationError(
+            "Could not acquire the shared corpus workspace lock."
+        )
+
+    def _raise_if_busy(self) -> None:
+        try:
+            marker = json.loads(self.lock_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if not isinstance(marker, Mapping):
+            return
+        pid = marker.get("pid")
+        if isinstance(pid, int) and pid > 0 and _pid_alive(pid):
+            raise IsolationError(
+                "Shared corpus workspace is in use by another evaluation run "
+                f"(pid {pid}). Wait for it to finish before retrying."
+            )
+        services = marker.get("services")
+        if isinstance(services, Mapping):
+            backend_port = services.get("backend")
+            gateway_port = services.get("gateway")
+            if (
+                isinstance(backend_port, int)
+                and isinstance(gateway_port, int)
+                and (
+                    _url_ready(
+                        f"http://127.0.0.1:{backend_port}/agent/documents"
+                    )
+                    or _url_ready(f"http://127.0.0.1:{gateway_port}/health")
+                )
+            ):
+                raise IsolationError(
+                    "Previous evaluation kept its services running "
+                    "(--keep-services). Stop them, or reuse them with "
+                    "--no-launch-isolated --gateway-url."
+                )
+
+    def release(
+        self,
+        *,
+        keep_services: bool = False,
+        services: Mapping[str, int] | None = None,
+    ) -> None:
+        try:
+            marker = json.loads(self.lock_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if not isinstance(marker, Mapping) or marker.get("pid") != os.getpid():
+            return
+        if keep_services and services:
+            payload = dict(marker)
+            payload["services"] = {
+                "backend": int(services["backend"]),
+                "gateway": int(services["gateway"]),
+            }
+            self.lock_path.write_text(
+                json.dumps(payload, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            return
+        try:
+            self.lock_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def save_state(self, doc_map: Mapping[str, str]) -> None:
+        payload = {
+            "fingerprint": self.fingerprint,
+            "doc_map": {str(key): str(value) for key, value in doc_map.items()},
+        }
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    def load_state(self) -> dict[str, Any] | None:
+        try:
+            value = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(value, Mapping):
+            return None
+        doc_map = value.get("doc_map")
+        if not isinstance(doc_map, Mapping):
+            return None
+        return {
+            "fingerprint": str(value.get("fingerprint", "")),
+            "doc_map": {
+                str(key): str(item) for key, item in doc_map.items()
+            },
+        }
+
+    def reusable(self) -> bool:
+        """True when the cached workspace matches the current fingerprint."""
+        state = self.load_state()
+        if state is None or state.get("fingerprint") != self.fingerprint:
+            return False
+        if not state.get("doc_map"):
+            return False
+        return (self.workspace_dir / "workspace.json").is_file()
+
+    def clear_workspace(self) -> None:
+        """Wipe the dedicated corpus workspace so it can be rebuilt."""
+        ragas_root = self.lock_path.parent.resolve()
+        target = self.workspace_dir.resolve()
+        if not target.is_relative_to(ragas_root):
+            raise IsolationError(
+                f"Refusing to clear a non-evaluation workspace: "
+                f"{self.workspace_dir}"
+            )
+        target.mkdir(parents=True, exist_ok=True)
+        for item in list(target.iterdir()):
+            if item.is_dir():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
 
 
 def _resolve_danger_paths(workspace: Path, agent_db: Path, session_db: Path, repo_root: Path) -> None:
@@ -188,6 +411,7 @@ class IsolatedServices:
         gateway_start_timeout_seconds: float = 60,
         keep_services: bool = False,
         poll_interval: float = 0.5,
+        workspace: str | Path | None = None,
     ):
         self.run_id = run_id
         self.repo_root = Path(repo_root or _repo_root()).resolve()
@@ -202,7 +426,9 @@ class IsolatedServices:
         self.gateway_port = find_free_port()
         self.backend_url = f"http://127.0.0.1:{self.backend_port}"
         self.gateway_url = f"http://127.0.0.1:{self.gateway_port}"
-        self.workspace = self.dirs["scratch"] / "workspace"
+        self.workspace = (
+            Path(workspace) if workspace is not None else self.dirs["scratch"] / "workspace"
+        )
         self.agent_db = self.dirs["scratch"] / "agent.db"
         self.session_db = self.dirs["scratch"] / "sessions.sqlite3"
         self.agent_config_path_run = self.dirs["scratch"] / "agent.toml"
@@ -352,8 +578,14 @@ class IsolatedServices:
 
 
 __all__ = [
+    "CORPUS_LOCK_RELATIVE",
+    "CORPUS_STATE_RELATIVE",
+    "CORPUS_WORKSPACE_RELATIVE",
+    "CorpusStateError",
     "IsolatedServices",
     "IsolationError",
+    "SharedCorpus",
+    "corpus_fingerprint",
     "ensure_run_dirs",
     "find_free_port",
     "generate_agent_toml",

@@ -7,12 +7,15 @@ reuse of default production paths.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from evaluation.isolation import (
+    SharedCorpus,
     IsolationError,
+    corpus_fingerprint,
     _resolve_danger_paths,
     backend_ready_url,
     ensure_run_dirs,
@@ -127,3 +130,90 @@ def test_isolated_paths_are_accepted(tmp_path: Path) -> None:
         repo_root / ".local" / "scratch" / "ragas" / "run-x" / "sessions.sqlite3",
         repo_root,
     )  # should not raise
+
+
+def _shared_corpus(tmp_path: Path, *, corpus_sha256: str = "A" * 64) -> SharedCorpus:
+    return SharedCorpus(
+        repo_root=tmp_path,
+        corpus_sha256=corpus_sha256,
+        git_revision="abc1234",
+        backend_settings={"model": "deepseek-v4-flash", "llm_wire_api": "responses"},
+    )
+
+
+def test_corpus_fingerprint_is_deterministic_and_sensitive() -> None:
+    settings = {"model": "deepseek-v4-flash", "llm_wire_api": "responses"}
+    first = corpus_fingerprint(corpus_sha256="A" * 64, git_revision="r1", backend_settings=settings)
+    assert first == corpus_fingerprint(
+        corpus_sha256="A" * 64, git_revision="r1", backend_settings=settings
+    )
+    assert first != corpus_fingerprint(
+        corpus_sha256="B" * 64, git_revision="r1", backend_settings=settings
+    )
+    assert first != corpus_fingerprint(
+        corpus_sha256="A" * 64, git_revision="r2", backend_settings=settings
+    )
+    assert first != corpus_fingerprint(
+        corpus_sha256="A" * 64,
+        git_revision="r1",
+        backend_settings={"model": "other", "llm_wire_api": "responses"},
+    )
+
+
+def test_shared_corpus_reuse_requires_matching_fingerprint(tmp_path: Path) -> None:
+    corpus = _shared_corpus(tmp_path)
+    corpus.acquire()
+    try:
+        assert not corpus.reusable()
+        corpus.clear_workspace()
+        corpus.save_state({"papers/a.pdf": "doc_1"})
+        (corpus.workspace_dir / "workspace.json").write_text("{}", encoding="utf-8")
+        assert corpus.reusable()
+        assert corpus.load_state()["doc_map"] == {"papers/a.pdf": "doc_1"}
+    finally:
+        corpus.release()
+    assert not corpus.lock_path.exists()
+
+    changed = _shared_corpus(tmp_path, corpus_sha256="B" * 64)
+    assert not changed.reusable()
+
+
+def test_shared_corpus_lock_blocks_a_second_run(tmp_path: Path, monkeypatch) -> None:
+    first = _shared_corpus(tmp_path)
+    second = _shared_corpus(tmp_path)
+    # Avoid probing the real process table from a test; simulate a live owner.
+    monkeypatch.setattr("evaluation.isolation._pid_alive", lambda pid: True)
+    first.acquire()
+    try:
+        with pytest.raises(IsolationError, match="another evaluation run"):
+            second.acquire()
+    finally:
+        first.release()
+    second.acquire()
+    second.release()
+
+
+def test_shared_corpus_lock_steals_a_stale_marker(tmp_path: Path) -> None:
+    first = _shared_corpus(tmp_path)
+    first.acquire()
+    first.lock_path.write_text(
+        json.dumps({"pid": -1, "services": None}), encoding="utf-8"
+    )
+    second = _shared_corpus(tmp_path)
+    second.acquire()  # dead owner marker is stale and can be stolen
+    second.release()
+
+
+def test_shared_corpus_refuses_to_clear_outside_workspace(tmp_path: Path) -> None:
+    corpus = _shared_corpus(tmp_path)
+    target = tmp_path / "elsewhere"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "precious.txt").write_text("keep", encoding="utf-8")
+    original = corpus.workspace_dir
+    corpus.workspace_dir = target
+    try:
+        with pytest.raises(IsolationError, match="Refusing to clear"):
+            corpus.clear_workspace()
+    finally:
+        corpus.workspace_dir = original
+    assert (target / "precious.txt").read_text(encoding="utf-8") == "keep"

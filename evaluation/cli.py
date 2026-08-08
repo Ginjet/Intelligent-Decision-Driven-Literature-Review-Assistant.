@@ -29,7 +29,12 @@ from .dataset import (
 )
 from .evaluator_provider import PreflightError, run_preflight, static_preflight
 from .gateway_client import GatewayClient
-from .isolation import IsolatedServices, ensure_run_dirs
+from .isolation import (
+    CorpusStateError,
+    IsolatedServices,
+    SharedCorpus,
+    ensure_run_dirs,
+)
 from .report import publish_report
 
 PROTOCOL_VERSION = "ragas-evaluation-protocol.v1"
@@ -56,6 +61,17 @@ def _new_run_id() -> str:
     suffix = uuid.uuid4().hex[:8]
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"ragas-{timestamp}-{suffix}"
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _backend_settings() -> dict[str, Any]:
+    """Effective backend RAG settings used to fingerprint the corpus."""
+    from index_tree.config import load_settings
+
+    return load_settings().to_dict()
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
@@ -159,8 +175,36 @@ def _prepare_collect_args(args: argparse.Namespace) -> tuple[Any, str, str, RunM
     )
     _corpus, corpus_sha256 = load_corpus(args.manifest, args.corpus_root)
     run_dir = _run_dir_for(args)
+    prior_manifest: RunManifest | None = None
     if run_dir.exists() and any(run_dir.iterdir()):
-        raise EvaluationError(f"Refusing to overwrite existing run directory: {run_dir}")
+        # A non-empty run directory is a resume: collector skips terminal
+        # cases, but only when dataset/corpus fingerprints still match.
+        manifest_path = run_dir / "run_manifest.json"
+        if manifest_path.is_file():
+            try:
+                prior_manifest = RunManifest.model_validate(
+                    json.loads(manifest_path.read_text(encoding="utf-8"))
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+                raise EvaluationError(
+                    f"Existing run directory has an unreadable manifest: "
+                    f"{run_dir}"
+                ) from exc
+            if prior_manifest.run_id != run_dir.name:
+                raise EvaluationError(
+                    f"Refusing to resume run directory with a mismatched "
+                    f"run_id: {run_dir}"
+                )
+            if prior_manifest.dataset_sha256 != dataset_sha256:
+                raise EvaluationError(
+                    "Refusing to resume: the dataset fingerprint changed for "
+                    f"{run_dir}."
+                )
+            if prior_manifest.corpus_sha256 != corpus_sha256:
+                raise EvaluationError(
+                    "Refusing to resume: the corpus fingerprint changed for "
+                    f"{run_dir}."
+                )
     ensure_run_dirs(args.run_id or run_dir.name)
     manifest = RunManifest(
         run_id=run_dir.name,
@@ -171,7 +215,9 @@ def _prepare_collect_args(args: argparse.Namespace) -> tuple[Any, str, str, RunM
         git_revision=_git_revision(),
         timeout_seconds=args.case_timeout_seconds,
         poll_interval_seconds=args.poll_interval_seconds,
-        started_at=utc_now(),
+        started_at=(
+            prior_manifest.started_at if prior_manifest is not None else utc_now()
+        ),
         case_filter={
             "case_ids": list(args.case_id),
             "case_id_file": args.case_id_file,
@@ -182,9 +228,13 @@ def _prepare_collect_args(args: argparse.Namespace) -> tuple[Any, str, str, RunM
     return cases, dataset_sha256, corpus_sha256, manifest, run_dir
 
 
-def _upload_corpus(isolation: IsolatedServices, args: argparse.Namespace) -> list[str]:
-    """Upload the manifest PDFs once; return doc_ids in manifest paper order."""
-    from index_tree.infrastructure.pageindex_http import PageIndexHTTPClient
+def _upload_corpus(
+    corpus: SharedCorpus,
+    isolation: IsolatedServices,
+    args: argparse.Namespace,
+) -> list[str]:
+    """Upload the manifest PDFs once and record the doc map for reuse."""
+    from pageindex_agent.infrastructure.pageindex_http import PageIndexHTTPClient
 
     from .dataset import _load_json
 
@@ -192,15 +242,103 @@ def _upload_corpus(isolation: IsolatedServices, args: argparse.Namespace) -> lis
     corpus_root = Path(args.corpus_root)
     client = PageIndexHTTPClient(isolation.backend_url, timeout_seconds=120)
     doc_ids: list[str] = []
+    doc_map: dict[str, str] = {}
     try:
         for entry in manifest.get("corpus", []):
             source_file = str(entry.get("source_file", ""))
             path = corpus_root / source_file
             descriptor = client.upload_document(path.name, path.read_bytes(), mode="auto")
             doc_ids.append(descriptor.doc_id)
+            doc_map[source_file.replace("\\", "/")] = descriptor.doc_id
     finally:
         client.close()
+    corpus.save_state(doc_map)
     return doc_ids
+
+
+def _reuse_corpus(
+    corpus: SharedCorpus,
+    isolation: IsolatedServices,
+    args: argparse.Namespace,
+) -> list[str]:
+    """Validate the cached corpus workspace against the live backend."""
+    from pageindex_agent.infrastructure.pageindex_http import PageIndexHTTPClient
+
+    from .dataset import _load_json
+
+    state = corpus.load_state()
+    if state is None:
+        raise CorpusStateError("Shared corpus state is missing.")
+    manifest = _load_json(args.manifest)
+    client = PageIndexHTTPClient(isolation.backend_url, timeout_seconds=60)
+    try:
+        live = {item.doc_id for item in client.list_documents()}
+    finally:
+        client.close()
+    doc_ids: list[str] = []
+    for entry in manifest.get("corpus", []):
+        source_file = str(entry.get("source_file", "")).replace("\\", "/")
+        doc_id = state["doc_map"].get(source_file)
+        if doc_id is None or doc_id not in live:
+            raise CorpusStateError(
+                f"Shared corpus workspace is missing document: {source_file}"
+            )
+        doc_ids.append(doc_id)
+    return doc_ids
+
+
+def _isolation_ports(
+    isolation: IsolatedServices | None,
+) -> dict[str, int] | None:
+    if isolation is None:
+        return None
+    return {
+        "backend": isolation.backend_port,
+        "gateway": isolation.gateway_port,
+    }
+
+
+def _ensure_corpus(
+    corpus: SharedCorpus,
+    args: argparse.Namespace,
+    manifest: RunManifest,
+) -> tuple[IsolatedServices, list[str]]:
+    """Start isolated services and make the shared corpus workspace ready."""
+    isolation: IsolatedServices | None = None
+    try:
+        for attempt in range(2):
+            if isolation is not None:
+                isolation.close()
+                isolation = None
+            reuse = corpus.reusable()
+            if not reuse:
+                corpus.clear_workspace()
+            isolation = IsolatedServices(
+                run_id=manifest.run_id,
+                agent_config_path=args.agent_config,
+                agent_active_profile=args.agent_profile,
+                backend_start_timeout_seconds=args.service_start_timeout,
+                keep_services=args.keep_services,
+                workspace=corpus.workspace_dir,
+            )
+            isolation.start()
+            if reuse:
+                try:
+                    scope_doc_ids = _reuse_corpus(corpus, isolation, args)
+                except CorpusStateError as exc:
+                    if attempt == 0:
+                        continue
+                    raise EvaluationError(
+                        "Shared corpus workspace validation failed even after "
+                        "rebuild."
+                    ) from exc
+                return isolation, scope_doc_ids
+            return isolation, _upload_corpus(corpus, isolation, args)
+    except Exception:
+        if isolation is not None:
+            isolation.close()
+        raise
+    raise EvaluationError("Unreachable: corpus preparation loop did not return.")
 
 
 def _collect_impl(args: argparse.Namespace) -> int:
@@ -230,23 +368,23 @@ def _collect_impl(args: argparse.Namespace) -> int:
         )
 
     isolation: IsolatedServices | None = None
+    corpus: SharedCorpus | None = None
+    scope_doc_ids: list[str] = []
     if args.no_launch_isolated:
         if not args.gateway_url:
             raise EvaluationError("--no-launch-isolated requires --gateway-url")
         gateway_url = args.gateway_url
-        scope_doc_ids: list[str] = []
         agent_db_path = None
     else:
-        isolation = IsolatedServices(
-            run_id=manifest.run_id,
-            agent_config_path=args.agent_config,
-            agent_active_profile=args.agent_profile,
-            backend_start_timeout_seconds=args.service_start_timeout,
-            keep_services=args.keep_services,
+        corpus = SharedCorpus(
+            repo_root=_repo_root(),
+            corpus_sha256=corpus_sha256,
+            git_revision=manifest.git_revision,
+            backend_settings=_backend_settings(),
         )
-        isolation.start()
+        corpus.acquire()
         try:
-            scope_doc_ids = _upload_corpus(isolation, args)
+            isolation, scope_doc_ids = _ensure_corpus(corpus, args, manifest)
             gateway_url = isolation.gateway_url
             agent_db_path = isolation.agent_db
             manifest.ports = {"backend": isolation.backend_port, "gateway": isolation.gateway_port}
@@ -256,7 +394,12 @@ def _collect_impl(args: argparse.Namespace) -> int:
                 "session_db": str(isolation.session_db),
             }
         except Exception:
-            isolation.close()
+            if isolation is not None:
+                isolation.close()
+            corpus.release(
+                keep_services=args.keep_services,
+                services=_isolation_ports(isolation),
+            )
             raise
 
     _write_manifest(run_dir, manifest)
@@ -293,6 +436,11 @@ def _collect_impl(args: argparse.Namespace) -> int:
         client.close()
         if isolation is not None:
             isolation.close()
+        if corpus is not None:
+            corpus.release(
+                keep_services=args.keep_services,
+                services=_isolation_ports(isolation),
+            )
 
 
 def _preflight_impl(args: argparse.Namespace) -> int:
