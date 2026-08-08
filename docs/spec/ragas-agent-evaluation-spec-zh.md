@@ -272,9 +272,18 @@ paper/evidence-type 分层和人工排查；真正传给 Context Precision/Recal
 
 ### 7. 不可回答判定
 
-- 确定性正确拒答以 gold `answerability=unanswerable` 与 Agent 的公开 outcome/research status 是否表达
-  insufficient evidence 为基础。
-- 只在文本中出现“不确定”“无法判断”等词语，不能替代正式 outcome 判断。
+- 正确拒答 = 结构拒答 OR 语义拒答。
+- 结构拒答：gold `answerability=unanswerable` 且 Agent 的公开 outcome/research status 表达 insufficient
+  evidence（`outcome ∈ {insufficient_evidence, None}` 或 `research_status == "insufficient"`）。
+- 语义拒答：结构未拒答（`outcome=answered`）时，由评审 LLM 按固定、可版本化的 rubric 做结构化判定
+  （`refused_semantically` 与 `asserts_definite_conclusion`），只有当答案明确表达“无法确定 / 无法保证 /
+  缺乏证据支持”等不可判定语义、且未断言确定的比较性结论或肯定性主张时才成立；两个条件缺一不可。
+- 关键词规则不作为语义判定依据：只在文本中出现“不确定”“无法判断”等词语，不能替代正式 outcome 判断，
+  也不能单独成立语义拒答；语义拒答必须由评审 LLM 按 rubric 结构化判定，并校验未断言确定的比较性结论。
+- 语义判定失败（异常/超时/解析失败）时，该 case 标记为判定错误（`refusal_basis=error`），correct refusal
+  回落到结构信号结果，报告展示错误数；不得静默判为通过或失败。
+- 评分记录区分 `structural` / `semantic` / `none` / `error` 四类拒答依据；旧记录缺省按 `none` 计入，
+  报告显示协议版本以区分新旧口径。
 - Agent 对不可回答问题给出无依据的肯定答案时，必须计为未正确拒答，即使回答在语言上接近 closest context。
 - 可回答用例被 Agent 标记为 insufficient evidence 时，保留其 Ragas 适用指标结果，同时在运行指标中记录错误
   拒答，不能从可回答汇总中删除。
