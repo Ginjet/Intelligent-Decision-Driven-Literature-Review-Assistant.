@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
+import pytest
 
 from evaluation.collector import Collector, collect_run
 from evaluation.dataset import CaseInput, CollectedCase
-from evaluation.gateway_client import GatewayClientError, derive_command_id
+from evaluation.gateway_client import GatewayClient, GatewayClientError, derive_command_id
 from conftest import CapturedGateway
 
 SCOPE = ["doc_1", "doc_2", "doc_3"]
@@ -29,6 +31,49 @@ def test_collect_case_body_and_scope(captured_gateway: CapturedGateway) -> None:
             assert set(body) == {"question", "commandId"}
             assert body["question"] == "DeepWalk 为什么能学习节点表示？"
     assert captured_gateway.command_ids[0] == derive_command_id("run-1", "Q0001")
+
+
+def test_submit_turn_accepts_response_without_scope_doc_ids() -> None:
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "conversationId": "conv_1",
+                "turnId": "turn_1",
+                "attemptId": "attempt_turn_1_001",
+                "status": "running",
+                "data": {
+                    "turnId": "turn_1",
+                    "attemptId": "attempt_turn_1_001",
+                    "attemptNumber": 1,
+                    "status": "running",
+                },
+            },
+        )
+    )
+    client = GatewayClient(
+        "http://127.0.0.1:1",
+        client=httpx.Client(transport=transport, base_url="http://eval.test"),
+    )
+    turn_id, attempt_id, scope = client.submit_turn("conv_1", "question", "cmd-1")
+    assert turn_id == "turn_1"
+    assert attempt_id == "attempt_turn_1_001"
+    assert scope == []
+
+
+def test_submit_turn_rejects_response_missing_turn_ids() -> None:
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={"data": {"attemptId": "attempt_turn_1_001", "status": "running"}},
+        )
+    )
+    client = GatewayClient(
+        "http://127.0.0.1:1",
+        client=httpx.Client(transport=transport, base_url="http://eval.test"),
+    )
+    with pytest.raises(GatewayClientError, match="missing turn/attempt ids"):
+        client.submit_turn("conv_1", "question", "cmd-1")
 
 
 def test_each_case_gets_new_conversation(captured_gateway: CapturedGateway) -> None:

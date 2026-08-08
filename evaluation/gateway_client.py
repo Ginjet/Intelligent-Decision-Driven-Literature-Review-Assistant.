@@ -122,7 +122,7 @@ class GatewayClient:
         if not isinstance(turn_id, str) or not isinstance(attempt_id, str):
             raise GatewayClientError("invalid_response", "Gateway submit response is missing turn/attempt ids")
         if not isinstance(scope_doc_ids, list):
-            raise GatewayClientError("invalid_response", "Gateway submit response is missing scopeDocIds")
+            scope_doc_ids = []
         return turn_id, attempt_id, [str(item) for item in scope_doc_ids]
 
     def get_turn(self, turn_id: str) -> Mapping[str, Any]:
