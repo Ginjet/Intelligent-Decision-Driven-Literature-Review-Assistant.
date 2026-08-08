@@ -480,16 +480,31 @@ function ResearchColumn({ conversationId, turns, isLoading, onError, onActive, o
   );
   return <div className="research-surface">
     <div className="research-toolbar"><div><span className="section-kicker"><History size={13} />研究记录</span><span className="turn-count mono">{turns.length.toString().padStart(2, "0")} TURNS</span></div><div className="toolbar-right">{turns.length > 1 && <TurnNavigator turns={turns} />}{latest && <span className={`state-label state-${latest.execution.publicStatus}`}><span className="state-dot" />{EXECUTION_STATUS_LABEL[latest.execution.publicStatus]}</span>}</div></div>
-    {isLoading ? <div className="loading-state"><LoaderCircle className="spin" size={22} /><span>正在读取研究记录</span></div> : turns.length === 0 ? <EmptyResearch /> : <ChapterStream turns={turns} liveEvents={isLiveTurn ? displayEvents : []} liveTurnId={isLiveTurn ? activeTurnId : null} onCitation={(citation) => useWorkspaceStore.getState().selectCitation(citation)} onError={onError} />}
+    {isLoading ? <div className="loading-state"><LoaderCircle className="spin" size={22} /><span>正在读取研究记录</span></div> : turns.length === 0 ? <EmptyResearch /> : <ChapterStream conversationId={conversationId} turns={turns} liveEvents={isLiveTurn ? displayEvents : []} liveTurnId={isLiveTurn ? activeTurnId : null} onCitation={(citation) => useWorkspaceStore.getState().selectCitation(citation)} onError={onError} />}
     {selectedCitation && <div className="mobile-citation-context">检查器已打开：{selectedCitation.citationId}</div>}
     <form className="composer" onSubmit={(event) => void submit(event)}><div className="composer-label"><span>ASK THE WORKSPACE</span><span className="mono">{canAsk ? "READY" : "ACTIVE TURN"}</span></div><textarea aria-label="研究问题" disabled={!canAsk || isSubmitting} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleKeyDown} placeholder={canAsk ? "写下一个需要来源支持的问题…" : "当前研究完成后才能提交下一轮"} value={question} /><div className="composer-actions"><span className="composer-hint">{canAsk ? "Ctrl + Enter 提交" : "研究范围与当前轮次已冻结"}</span><button className="send-button" aria-label="提交研究问题" disabled={!canAsk || !question.trim() || isSubmitting} title="提交研究问题" type="submit">{isSubmitting ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></div></form>
   </div>;
 }
 
-function ChapterStream({ turns, liveEvents, liveTurnId, onCitation, onError }: { turns: Turn[]; liveEvents: WorkspaceEvent[]; liveTurnId: string | null; onCitation: (citation: Citation) => void; onError: (error: ApiError) => void }) {
+function ChapterStream({ conversationId, turns, liveEvents, liveTurnId, onCitation, onError }: { conversationId: string; turns: Turn[]; liveEvents: WorkspaceEvent[]; liveTurnId: string | null; onCitation: (citation: Citation) => void; onError: (error: ApiError) => void }) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const positionedConversation = useRef<string | null>(null);
   const virtualizer = useVirtualizer({ count: turns.length, getScrollElement: () => scrollRef.current, estimateSize: () => 380, overscan: 4, getItemKey: (index) => turns[index]?.turnId ?? index });
   const items = virtualizer.getVirtualItems();
+  useEffect(() => {
+    const hasCurrentTurns = turns.length > 0 && turns.every((turn) => turn.conversationId === conversationId);
+    if (!hasCurrentTurns || positionedConversation.current === conversationId) return;
+    let secondFrame: number | null = null;
+    const firstFrame = requestAnimationFrame(() => {
+      positionedConversation.current = conversationId;
+      virtualizer.scrollToIndex(turns.length - 1, { align: "end" });
+      secondFrame = requestAnimationFrame(() => virtualizer.scrollToIndex(turns.length - 1, { align: "end" }));
+    });
+    return () => {
+      cancelAnimationFrame(firstFrame);
+      if (secondFrame !== null) cancelAnimationFrame(secondFrame);
+    };
+  }, [conversationId, turns, virtualizer]);
   return <div className="chapter-stream" ref={scrollRef}><div className="virtual-content" style={{ height: virtualizer.getTotalSize() }}>{items.map((item) => { const turn = turns[item.index]; return <div className="virtual-chapter" data-index={item.index} data-turn-id={turn.turnId} key={item.key} ref={virtualizer.measureElement} style={{ transform: `translateY(${item.start}px)` }}><TurnChapter turn={turn} liveEvents={turn.turnId === liveTurnId ? liveEvents : []} liveTurnId={liveTurnId} onCitation={onCitation} onError={onError} /></div>; })}</div></div>;
 }
 
