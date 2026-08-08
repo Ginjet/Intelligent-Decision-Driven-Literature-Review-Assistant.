@@ -359,6 +359,17 @@ def generate_agent_toml(
     return data
 
 
+def _toml_key(value: str) -> str:
+    """Return a safe TOML key: bare when possible, quoted otherwise.
+
+    TOML bare keys may only contain A-Za-z0-9_-; keys with dots (for example
+    ``gpt-5.6-sol``) must be quoted or they are parsed as nested tables.
+    """
+    if value and all(c.isalnum() or c in "_-" for c in value):
+        return value
+    return _toml_str(value)
+
+
 def _write_toml(path: Path, data: Mapping[str, Any]) -> None:
     lines = [
         f"active_profile = {_toml_str(data.get('active_profile', ''))}",
@@ -375,21 +386,21 @@ def _write_toml(path: Path, data: Mapping[str, Any]) -> None:
     runtime = dict(data.get("runtime", {}))
     for key, value in runtime.items():
         if isinstance(value, bool):
-            lines.append(f"{key} = {'true' if value else 'false'}")
+            lines.append(f"{_toml_key(key)} = {'true' if value else 'false'}")
         elif isinstance(value, (int, float)):
-            lines.append(f"{key} = {value}")
+            lines.append(f"{_toml_key(key)} = {value}")
         else:
-            lines.append(f"{key} = {_toml_str(str(value))}")
+            lines.append(f"{_toml_key(key)} = {_toml_str(str(value))}")
     for name, profile in dict(data.get("profiles", {})).items():
         lines.append("")
-        lines.append(f"[profiles.{name}]")
+        lines.append(f"[profiles.{_toml_key(name)}]")
         for key, value in profile.items():
             if isinstance(value, bool):
-                lines.append(f"{key} = {'true' if value else 'false'}")
+                lines.append(f"{_toml_key(key)} = {'true' if value else 'false'}")
             elif isinstance(value, (int, float)):
-                lines.append(f"{key} = {value}")
+                lines.append(f"{_toml_key(key)} = {value}")
             else:
-                lines.append(f"{key} = {_toml_str(str(value))}")
+                lines.append(f"{_toml_key(key)} = {_toml_str(str(value))}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

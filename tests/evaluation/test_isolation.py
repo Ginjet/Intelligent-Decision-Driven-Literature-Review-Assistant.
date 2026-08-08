@@ -8,6 +8,7 @@ reuse of default production paths.
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from evaluation.isolation import (
     SharedCorpus,
     IsolationError,
     corpus_fingerprint,
+    _write_toml,
     _resolve_danger_paths,
     backend_ready_url,
     ensure_run_dirs,
@@ -87,6 +89,31 @@ def test_generate_agent_toml_rejects_unknown_profile(tmp_path: Path) -> None:
             pageindex_base_url="http://x",
             active_profile="nope",
         )
+
+
+def test_generate_agent_toml_roundtrip_preserves_dotted_profile_names(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "agent.toml"
+    source.write_text(
+        "active_profile = \"gpt-5.6-sol\"\n"
+        "[pageindex]\nbase_url = \"http://127.0.0.1:8000\"\ntimeout_seconds = 300\n"
+        "[storage]\nsqlite_path = \".local/runtime/agent/agent.db\"\n"
+        "[runtime]\nmax_actions = 24\n"
+        "[profiles.\"gpt-5.6-sol\"]\nprovider = \"openai\"\nmodel = \"gpt-5.6-sol\"\n",
+        encoding="utf-8",
+    )
+    data = generate_agent_toml(
+        source,
+        sqlite_path=tmp_path / "isolated" / "agent.db",
+        pageindex_base_url="http://127.0.0.1:8123",
+    )
+    rendered = tmp_path / "rendered.toml"
+    _write_toml(rendered, data)
+    parsed = tomllib.loads(rendered.read_text(encoding="utf-8"))
+    assert "gpt-5.6-sol" in parsed["profiles"]
+    assert parsed["active_profile"] == "gpt-5.6-sol"
+    assert parsed["profiles"]["gpt-5.6-sol"]["model"] == "gpt-5.6-sol"
 
 
 def test_danger_path_rejects_default_workspace(tmp_path: Path) -> None:
