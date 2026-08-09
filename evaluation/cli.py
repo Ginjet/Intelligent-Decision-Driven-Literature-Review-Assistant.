@@ -34,6 +34,7 @@ from .isolation import (
     CorpusStateError,
     IsolatedServices,
     SharedCorpus,
+    backend_code_sha256,
     ensure_run_dirs,
 )
 from .report import publish_report
@@ -380,7 +381,7 @@ def _collect_impl(args: argparse.Namespace) -> int:
         corpus = SharedCorpus(
             repo_root=_repo_root(),
             corpus_sha256=corpus_sha256,
-            git_revision=manifest.git_revision,
+            backend_code_sha256=backend_code_sha256(_repo_root()),
             backend_settings=_backend_settings(),
         )
         corpus.acquire()

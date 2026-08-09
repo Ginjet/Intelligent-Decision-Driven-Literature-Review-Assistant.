@@ -16,6 +16,7 @@ import pytest
 from evaluation.isolation import (
     SharedCorpus,
     IsolationError,
+    backend_code_sha256,
     corpus_fingerprint,
     _write_toml,
     _resolve_danger_paths,
@@ -163,28 +164,51 @@ def _shared_corpus(tmp_path: Path, *, corpus_sha256: str = "A" * 64) -> SharedCo
     return SharedCorpus(
         repo_root=tmp_path,
         corpus_sha256=corpus_sha256,
-        git_revision="abc1234",
+        backend_code_sha256="B" * 64,
         backend_settings={"model": "deepseek-v4-flash", "llm_wire_api": "responses"},
     )
 
 
 def test_corpus_fingerprint_is_deterministic_and_sensitive() -> None:
     settings = {"model": "deepseek-v4-flash", "llm_wire_api": "responses"}
-    first = corpus_fingerprint(corpus_sha256="A" * 64, git_revision="r1", backend_settings=settings)
+    code = "C" * 64
+    first = corpus_fingerprint(
+        corpus_sha256="A" * 64, backend_code_sha256=code, backend_settings=settings
+    )
     assert first == corpus_fingerprint(
-        corpus_sha256="A" * 64, git_revision="r1", backend_settings=settings
+        corpus_sha256="A" * 64, backend_code_sha256=code, backend_settings=settings
     )
     assert first != corpus_fingerprint(
-        corpus_sha256="B" * 64, git_revision="r1", backend_settings=settings
+        corpus_sha256="B" * 64, backend_code_sha256=code, backend_settings=settings
     )
     assert first != corpus_fingerprint(
-        corpus_sha256="A" * 64, git_revision="r2", backend_settings=settings
+        corpus_sha256="A" * 64, backend_code_sha256="D" * 64, backend_settings=settings
     )
     assert first != corpus_fingerprint(
         corpus_sha256="A" * 64,
-        git_revision="r1",
+        backend_code_sha256=code,
         backend_settings={"model": "other", "llm_wire_api": "responses"},
     )
+
+
+def test_backend_code_sha256_is_deterministic_and_scoped(tmp_path: Path) -> None:
+    index_tree = tmp_path / "index_tree"
+    (index_tree / "api").mkdir(parents=True)
+    (index_tree / "api" / "__init__.py").write_text("def x():\n    return 1\n", encoding="utf-8")
+    data_dir = index_tree / "flash" / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "dictionaries.json").write_text('{"a": 1}\n', encoding="utf-8")
+    (data_dir / "__pycache__").mkdir()
+    (data_dir / "__pycache__" / "x.cpython-312.pyc").write_bytes(b"pyc")
+    first = backend_code_sha256(tmp_path)
+    assert first == backend_code_sha256(tmp_path)
+    # Bytecode caches are excluded: adding one must not change the hash.
+    (index_tree / "api" / "__pycache__").mkdir()
+    (index_tree / "api" / "__pycache__" / "y.cpython-312.pyc").write_bytes(b"pyc")
+    assert backend_code_sha256(tmp_path) == first
+    # A source edit changes the hash.
+    (index_tree / "api" / "__init__.py").write_text("def x():\n    return 2\n", encoding="utf-8")
+    assert backend_code_sha256(tmp_path) != first
 
 
 def test_shared_corpus_reuse_requires_matching_fingerprint(tmp_path: Path) -> None:

@@ -96,21 +96,60 @@ CORPUS_WORKSPACE_RELATIVE = Path(".local") / "runtime" / "ragas" / "corpus-works
 CORPUS_STATE_RELATIVE = Path(".local") / "runtime" / "ragas" / "corpus-state.json"
 CORPUS_LOCK_RELATIVE = Path(".local") / "runtime" / "ragas" / "corpus.lock"
 
+# Backend source/data files that determine the parsed/indexed corpus.  JSON is
+# included because the flash parser ships dictionaries/tables as data assets.
+BACKEND_CODE_SUFFIXES = frozenset({".py", ".json"})
+
 
 class CorpusStateError(RuntimeError):
     """Raised when a shared corpus workspace cannot be validated for reuse."""
 
 
+def backend_code_sha256(repo_root: str | Path) -> str:
+    """Hash the backend source that determines parsed/indexed corpus output.
+
+    Scoped to ``index_tree/`` (parser, search, page rendering, and the flash
+    data assets) so evaluation-only or Agent-only commits do not invalidate
+    the shared corpus workspace.  Bytecode caches are excluded.
+    """
+    root = Path(repo_root).resolve() / "index_tree"
+    hasher = hashlib.sha256()
+    try:
+        files = sorted(
+            path
+            for path in root.rglob("*")
+            if path.is_file()
+            and path.suffix.lower() in BACKEND_CODE_SUFFIXES
+            and "__pycache__" not in path.parts
+        )
+    except OSError as exc:
+        raise IsolationError(
+            f"Could not scan backend source for corpus fingerprint: {exc}"
+        ) from exc
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
 def corpus_fingerprint(
     *,
     corpus_sha256: str,
-    git_revision: str,
+    backend_code_sha256: str,
     backend_settings: Mapping[str, Any],
 ) -> str:
-    """Fingerprint everything that determines the parsed/indexed corpus."""
+    """Fingerprint everything that determines the parsed/indexed corpus.
+
+    Corpus content, backend parsing/indexing code, and backend RAG settings
+    all change what the workspace contains.  The Git revision is deliberately
+    not included so evaluation-only commits stop forcing a full rebuild.
+    """
     payload = {
         "corpus_sha256": corpus_sha256,
-        "git_revision": git_revision,
+        "backend_code_sha256": backend_code_sha256,
         "backend_settings": {
             str(key): str(value) for key, value in sorted(backend_settings.items())
         },
@@ -155,7 +194,7 @@ class SharedCorpus:
         *,
         repo_root: str | Path,
         corpus_sha256: str,
-        git_revision: str,
+        backend_code_sha256: str,
         backend_settings: Mapping[str, Any],
     ) -> None:
         root = Path(repo_root).resolve()
@@ -164,7 +203,7 @@ class SharedCorpus:
         self.lock_path = root / CORPUS_LOCK_RELATIVE
         self.fingerprint = corpus_fingerprint(
             corpus_sha256=corpus_sha256,
-            git_revision=git_revision,
+            backend_code_sha256=backend_code_sha256,
             backend_settings=backend_settings,
         )
 
@@ -596,6 +635,7 @@ __all__ = [
     "IsolatedServices",
     "IsolationError",
     "SharedCorpus",
+    "backend_code_sha256",
     "corpus_fingerprint",
     "ensure_run_dirs",
     "find_free_port",
