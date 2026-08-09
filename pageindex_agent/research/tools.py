@@ -233,7 +233,6 @@ class ResearchTools:
                             "items": {"type": "string", "enum": list(self.context.scope_document_ids)},
                             "minItems": 1,
                             "maxItems": max(1, len(self.context.scope_document_ids)),
-                            "uniqueItems": True,
                             "description": "Non-empty unique subset of the frozen scope; null or omitted searches the full scope.",
                         },
                         "evidence_task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},

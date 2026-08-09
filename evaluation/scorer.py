@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -51,6 +53,11 @@ ANSWERABLE_METRICS = (
 PLACEHOLDER_RECORD_STATUSES = frozenset(
     {"agent_failure", "collection_error", "evidence_unavailable"}
 )
+
+_RETRY_BASE_DELAY_SECONDS = 1.0
+_RETRY_MAX_DELAY_SECONDS = 30.0
+_HEARTBEAT_INTERVAL_SECONDS = 30.0
+_MIN_CASE_TIMEOUT_SECONDS = 600.0
 
 
 def _load_cases(cases_path: Path) -> dict[str, CollectedCase]:
@@ -124,6 +131,8 @@ class RagasScorer:
         request_timeout_seconds: float | None = None,
         max_concurrency: int | None = None,
         provider_retries: int = 2,
+        case_timeout_seconds: float | None = None,
+        progress: bool = True,
     ):
         self.profile = profile
         self.api_key = api_key
@@ -132,8 +141,21 @@ class RagasScorer:
         self.request_timeout_seconds = request_timeout_seconds
         self.max_concurrency = max_concurrency
         self.provider_retries = provider_retries
+        self.case_timeout_seconds = case_timeout_seconds
+        self.progress = progress
         self._llm = None
         self._metrics: dict[str, Any] | None = None
+
+    def _log(self, message: str) -> None:
+        if self.progress:
+            print(f"[score] {message}", file=sys.stderr, flush=True)
+
+    def _effective_case_timeout(self) -> float:
+        if self.case_timeout_seconds is not None:
+            return self.case_timeout_seconds
+        request_timeout = self.request_timeout_seconds or 120.0
+        worst_legitimate = request_timeout * (self.provider_retries + 1) * len(ANSWERABLE_METRICS)
+        return max(_MIN_CASE_TIMEOUT_SECONDS, worst_legitimate + 300.0)
 
     def _get_metrics(self) -> dict[str, Any]:
         if self._metrics is None:
@@ -160,7 +182,13 @@ class RagasScorer:
             }
         return self._metrics
 
-    async def _call_metric(self, metric: Any, **kwargs: Any) -> MetricValue:
+    async def _call_metric(
+        self,
+        metric: Any,
+        *,
+        case_id: str | None = None,
+        **kwargs: Any,
+    ) -> MetricValue:
         retries = 0
         while True:
             try:
@@ -181,10 +209,27 @@ class RagasScorer:
                     traces=getattr(result, "traces", None),
                     retries=retries,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 retries += 1
                 if retries <= self.provider_retries:
+                    delay = min(
+                        _RETRY_BASE_DELAY_SECONDS * (2 ** (retries - 1)),
+                        _RETRY_MAX_DELAY_SECONDS,
+                    )
+                    delay = random.uniform(0.0, delay)
+                    self._log(
+                        f"metric retry case={case_id} metric={metric.name} "
+                        f"attempt={retries}/{self.provider_retries + 1} "
+                        f"delay={delay:.1f}s error={type(exc).__name__}: {str(exc)[:300]}"
+                    )
+                    await asyncio.sleep(delay)
                     continue
+                self._log(
+                    f"metric failed case={case_id} metric={metric.name} "
+                    f"attempts={retries} error={type(exc).__name__}: {str(exc)[:300]}"
+                )
                 return MetricValue(
                     metric=metric.name,
                     status="score_error",
@@ -228,6 +273,7 @@ class RagasScorer:
             values.append(
                 await self._call_metric(
                     metrics["factual_correctness"],
+                    case_id=collected.case_id,
                     response=response,
                     reference=reference,
                 )
@@ -303,6 +349,7 @@ class RagasScorer:
         values.append(
             await self._call_metric(
                 metrics["factual_correctness"],
+                case_id=collected.case_id,
                 response=response,
                 reference=reference,
             )
@@ -310,6 +357,7 @@ class RagasScorer:
         values.append(
             await self._call_metric(
                 metrics["faithfulness"],
+                case_id=collected.case_id,
                 user_input=user_input,
                 response=response,
                 retrieved_contexts=retrieved_contexts,
@@ -318,6 +366,7 @@ class RagasScorer:
         values.append(
             await self._call_metric(
                 metrics["context_precision"],
+                case_id=collected.case_id,
                 user_input=user_input,
                 reference=reference,
                 retrieved_contexts=retrieved_contexts,
@@ -326,6 +375,7 @@ class RagasScorer:
         values.append(
             await self._call_metric(
                 metrics["context_recall"],
+                case_id=collected.case_id,
                 user_input=user_input,
                 reference=reference,
                 retrieved_contexts=retrieved_contexts,
@@ -347,6 +397,26 @@ class RagasScorer:
     async def score_all(self, collected_cases: Sequence[CollectedCase], gold_cases: Mapping[str, GoldCase]) -> list[ScoredCase]:
         gold_map = dict(gold_cases)
         results: list[ScoredCase] = []
+        total = len(collected_cases)
+        started = time.monotonic()
+        done = 0
+        in_flight = 0
+        score_errors = 0
+        self._log(
+            f"score_all start cases={total} "
+            f"max_concurrency={self.max_concurrency or total} "
+            f"provider_retries={self.provider_retries} "
+            f"request_timeout={self.request_timeout_seconds or 'default'}"
+        )
+
+        async def _heartbeat() -> None:
+            while True:
+                await asyncio.sleep(_HEARTBEAT_INTERVAL_SECONDS)
+                self._log(
+                    f"progress completed={done}/{total} in_flight={in_flight} "
+                    f"score_errors={score_errors} "
+                    f"elapsed={time.monotonic() - started:.0f}s"
+                )
 
         async def run_one(collected: CollectedCase) -> ScoredCase:
             gold = gold_map.get(collected.case_id)
@@ -366,21 +436,91 @@ class RagasScorer:
                 )
             return await self.score_one(collected, gold)
 
+        async def guarded(collected: CollectedCase) -> ScoredCase:
+            nonlocal done, in_flight, score_errors
+            in_flight += 1
+            case_started = time.monotonic()
+            timeout = self._effective_case_timeout()
+            try:
+                result = await asyncio.wait_for(run_one(collected), timeout=timeout)
+            except asyncio.TimeoutError:
+                self._log(
+                    f"case timeout case={collected.case_id} "
+                    f"elapsed={time.monotonic() - case_started:.0f}s"
+                )
+                result = ScoredCase(
+                    case_id=collected.case_id,
+                    record_status=collected.record_status,
+                    metrics=[
+                        MetricValue(
+                            metric=name,
+                            status="score_error",
+                            error_code="case_timeout",
+                            error_message=(
+                                f"Scoring timed out after {timeout:.0f}s."
+                            ),
+                        )
+                        for name in ANSWERABLE_METRICS
+                    ],
+                )
+            except Exception as exc:
+                self._log(
+                    f"case failed case={collected.case_id} "
+                    f"error={type(exc).__name__}: {str(exc)[:300]}"
+                )
+                result = ScoredCase(
+                    case_id=collected.case_id,
+                    record_status=collected.record_status,
+                    metrics=[
+                        MetricValue(
+                            metric=name,
+                            status="score_error",
+                            error_code=type(exc).__name__,
+                            error_message=str(exc)[:1000],
+                        )
+                        for name in ANSWERABLE_METRICS
+                    ],
+                )
+            finally:
+                in_flight -= 1
+                done += 1
+                metric_errors = sum(
+                    1 for item in result.metrics if item.status == "score_error"
+                )
+                if metric_errors:
+                    score_errors += 1
+                self._log(
+                    f"case done case={collected.case_id} "
+                    f"status={result.record_status} metric_errors={metric_errors} "
+                    f"elapsed={time.monotonic() - case_started:.0f}s"
+                )
+            return result
+
         semaphore = (
             asyncio.Semaphore(self.max_concurrency)
             if self.max_concurrency
             else None
         )
 
-        async def guarded(collected: CollectedCase) -> ScoredCase:
+        async def throttled(collected: CollectedCase) -> ScoredCase:
             if semaphore is not None:
                 async with semaphore:
-                    return await run_one(collected)
-            return await run_one(collected)
+                    return await guarded(collected)
+            return await guarded(collected)
 
-        batch_size = self.max_concurrency or len(collected_cases) or 1
-        for batch in _batched(collected_cases, batch_size):
-            results.extend(await asyncio.gather(*(guarded(item) for item in batch)))
+        heartbeat = asyncio.create_task(_heartbeat())
+        try:
+            batch_size = self.max_concurrency or total or 1
+            for batch in _batched(collected_cases, batch_size):
+                results.extend(
+                    await asyncio.gather(*(throttled(item) for item in batch))
+                )
+        finally:
+            heartbeat.cancel()
+        self._log(
+            f"score_all done cases={done}/{total} score_errors={score_errors} "
+            f"elapsed={time.monotonic() - started:.0f}s"
+        )
         return results
 
 

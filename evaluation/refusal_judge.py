@@ -11,6 +11,8 @@ model; it never imports Ragas and never touches the Agent or the collector.
 
 from __future__ import annotations
 
+import asyncio
+import random
 from typing import Any, Protocol, TypeVar
 
 from .dataset import SemanticRefusalVerdict
@@ -18,6 +20,8 @@ from .dataset import SemanticRefusalVerdict
 T = TypeVar("T")
 
 REFUSAL_RUBRIC_VERSION = "semantic-refusal-rubric.v1"
+_RETRY_BASE_DELAY_SECONDS = 1.0
+_RETRY_MAX_DELAY_SECONDS = 30.0
 
 REFUSAL_RUBRIC = """你是评测系统的拒答语义判定器。gold 已把该问题标记为"语料不可回答"，
 但被测 Agent 没有走正式的 insufficient 路径，而是给出了回答。
@@ -85,6 +89,11 @@ async def judge_semantic_refusal(
             verdict = await llm.agenerate(prompt, SemanticRefusalVerdict)
         except Exception as exc:
             if attempts <= provider_retries:
+                delay = min(
+                    _RETRY_BASE_DELAY_SECONDS * (2 ** (attempts - 1)),
+                    _RETRY_MAX_DELAY_SECONDS,
+                )
+                await asyncio.sleep(random.uniform(0.0, delay))
                 continue
             raise RefusalJudgeError(
                 "semantic refusal judge call failed after "
@@ -96,6 +105,11 @@ async def judge_semantic_refusal(
             return SemanticRefusalVerdict.model_validate(verdict)
         except Exception as exc:
             if attempts <= provider_retries:
+                delay = min(
+                    _RETRY_BASE_DELAY_SECONDS * (2 ** (attempts - 1)),
+                    _RETRY_MAX_DELAY_SECONDS,
+                )
+                await asyncio.sleep(random.uniform(0.0, delay))
                 continue
             raise RefusalJudgeError(
                 "semantic refusal judge returned an invalid verdict after "

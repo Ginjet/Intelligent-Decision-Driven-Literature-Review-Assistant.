@@ -114,3 +114,19 @@ context_window_tokens = 1000000
 send_max_output_tokens = false
 responses_replay_mode = "tool_compatibility"
 cache_mode = "provider_default"
+
+# OpenCode Go endpoint profile (gpt-5.6-luna, multimodal vision-capable Responses).
+[profiles."opencode-gpt-5.6-luna"]
+provider = "openai-compatible"
+model = "gpt-5.6-luna"
+base_url = "https://opencode.ai/zen/go/v1"
+wire_api = "responses"
+credential_env = "DEEPSEEK_API_KEY"
+structured_output = true
+tool_calling = true
+vision = true
+reasoning_mode = "fast"
+context_window_tokens = 1000000
+send_max_output_tokens = false
+responses_replay_mode = "tool_compatibility"
+cache_mode = "provider_default"

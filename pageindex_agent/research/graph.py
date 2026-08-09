@@ -699,7 +699,7 @@ class ResearchTurnRunner:
         }
         if details:
             error["details"] = dict(details)
-        result = ToolResult(call_id=call.call_id, tool_name=call.name, objective=str(call.arguments.get("objective", "research")), status="blocked", error=error).model_dump(mode="json")
+        result = ToolResult(call_id=call.call_id, tool_name=call.name, objective=_event_objective(call.arguments) or "research", status="blocked", error=error).model_dump(mode="json")
         return ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
 
     @staticmethod

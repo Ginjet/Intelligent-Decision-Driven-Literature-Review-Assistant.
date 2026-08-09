@@ -80,7 +80,7 @@ max_token_num_each_node = 20000
 # 用途：选择 PDF 的首选解析策略。
 # 可选值：native、mineru 或 auto（先 MinerU，失败后回退）。
 # 默认值：native。
-pdf_parser = "native"
+pdf_parser = "mineru"
 
 # 用途：选择 MinerU 首次解析 PDF 时使用的执行后端。
 # 可选值：pipeline 或 hybrid-engine。

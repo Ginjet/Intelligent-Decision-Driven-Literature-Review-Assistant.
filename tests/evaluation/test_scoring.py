@@ -716,3 +716,82 @@ def test_q0103_real_answer_fixture_judges_semantic() -> None:
     assert result.refusal_basis == "semantic"
     assert result.refusal_verdict == verdict
     assert judge.calls == 1
+
+
+class SleepingMetric:
+    def __init__(self, name: str):
+        self.name = name
+        self.calls = 0
+
+    async def ascore(self, **kwargs):
+        self.calls += 1
+        await asyncio.sleep(3600)
+        raise AssertionError("unreachable")
+
+
+def test_call_metric_retries_transient_error_then_records_score_error(monkeypatch) -> None:
+    import evaluation.scorer as scorer_module
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(scorer_module.asyncio, "sleep", no_sleep)
+    metric = CapturedMetric("faithfulness", error=TimeoutError("boom"))
+    metric.failures_left = 99
+    scorer = _scorer_with_fake_metrics({"faithfulness": metric})
+    scorer.provider_retries = 2
+
+    result = asyncio.run(scorer._call_metric(metric, case_id="Q0001"))
+
+    assert result.status == "score_error"
+    assert result.error_code == "TimeoutError"
+    assert result.retries == 3
+    assert len(metric.calls) == 3
+
+
+def test_call_metric_recovers_after_transient_failures(monkeypatch) -> None:
+    import evaluation.scorer as scorer_module
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(scorer_module.asyncio, "sleep", no_sleep)
+    metric = CapturedMetric("faithfulness", value=0.8, error=TimeoutError("boom"))
+    metric.failures_left = 2
+    scorer = _scorer_with_fake_metrics({"faithfulness": metric})
+    scorer.provider_retries = 2
+
+    result = asyncio.run(scorer._call_metric(metric, case_id="Q0001"))
+
+    assert result.status == "numeric"
+    assert result.value == 0.8
+    assert result.retries == 2
+    assert len(metric.calls) == 3
+
+
+def test_score_all_enforces_case_timeout_and_reports_error() -> None:
+    metrics = {name: SleepingMetric(name) for name in ANSWERABLE_METRICS}
+    scorer = _scorer_with_fake_metrics(metrics)
+    scorer.case_timeout_seconds = 0.1
+    scorer.provider_retries = 0
+
+    results = asyncio.run(
+        scorer.score_all([_completed_case("Q0001")], {"Q0001": _gold("Q0001")})
+    )
+
+    assert len(results) == 1
+    result = results[0]
+    assert all(item.status == "score_error" for item in result.metrics)
+    assert all(item.error_code == "case_timeout" for item in result.metrics)
+
+
+def test_score_all_emits_progress_logs(capsys) -> None:
+    metrics = {name: CapturedMetric(name) for name in ANSWERABLE_METRICS}
+    scorer = _scorer_with_fake_metrics(metrics)
+
+    asyncio.run(scorer.score_all([_completed_case("Q0001")], {"Q0001": _gold("Q0001")}))
+
+    stderr = capsys.readouterr().err
+    assert "[score] score_all start" in stderr
+    assert "case done case=Q0001" in stderr
+    assert "[score] score_all done" in stderr

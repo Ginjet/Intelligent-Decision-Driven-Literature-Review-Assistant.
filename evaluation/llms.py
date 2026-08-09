@@ -81,6 +81,7 @@ def build_protocol_llm(
                     api_key=self.api_key,
                     base_url=root,
                     timeout=self.request_timeout_seconds,
+                    max_retries=0,
                 )
                 # Go's Messages gateway rejects `tool_choice`, which the TOOLS
                 # mode sends; JSON mode asks for a JSON object in the text
@@ -97,6 +98,7 @@ def build_protocol_llm(
                     api_key=self.api_key,
                     base_url=self.base_url,
                     timeout=self.request_timeout_seconds,
+                    max_retries=0,
                 )
                 mode = (
                     Mode.RESPONSES_TOOLS

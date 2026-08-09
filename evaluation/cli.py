@@ -242,7 +242,7 @@ def _upload_corpus(
 
     manifest = _load_json(args.manifest)
     corpus_root = Path(args.corpus_root)
-    client = PageIndexHTTPClient(isolation.backend_url, timeout_seconds=120)
+    client = PageIndexHTTPClient(isolation.backend_url, timeout_seconds=3600)
     doc_ids: list[str] = []
     doc_map: dict[str, str] = {}
     try:
@@ -473,6 +473,24 @@ def _score_impl(args: argparse.Namespace) -> int:
         raise EvaluationError("score requires --dataset (the gold dataset path)")
     from .scorer import score_run
 
+    max_concurrency = (
+        args.max_concurrency
+        if args.max_concurrency is not None
+        else profile.runtime.max_concurrency
+    )
+    provider_retries = (
+        args.provider_retries
+        if args.provider_retries is not None
+        else profile.runtime.provider_retries
+    )
+    print(
+        f"[score] start run_id={args.run_id} "
+        f"max_concurrency={max_concurrency or 'all'} "
+        f"provider_retries={provider_retries} "
+        f"request_timeout={args.request_timeout_seconds or profile.runtime.request_timeout_seconds}",
+        file=sys.stderr,
+        flush=True,
+    )
     scored, counts, fingerprint = score_run(
         run_dir=run_dir,
         gold_path=args.dataset,
@@ -481,16 +499,8 @@ def _score_impl(args: argparse.Namespace) -> int:
         model=args.evaluator_model,
         base_url=args.base_url,
         request_timeout_seconds=args.request_timeout_seconds,
-        max_concurrency=(
-            args.max_concurrency
-            if args.max_concurrency is not None
-            else profile.runtime.max_concurrency
-        ),
-        provider_retries=(
-            args.provider_retries
-            if args.provider_retries is not None
-            else profile.runtime.provider_retries
-        ),
+        max_concurrency=max_concurrency,
+        provider_retries=provider_retries,
         only_case=args.only_case,
         overwrite=getattr(args, "overwrite_score", False),
     )
