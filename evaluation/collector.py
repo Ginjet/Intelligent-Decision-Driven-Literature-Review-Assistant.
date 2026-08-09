@@ -104,7 +104,6 @@ class Collector:
         scope_doc_ids: Sequence[str],
         title: str = "Ragas evaluation case",
     ) -> CollectedCase:
-        command_id = derive_command_id(run_id, case.case_id)
         conversation_id = ""
         turn_id = ""
         attempt_id = ""
@@ -112,6 +111,10 @@ class Collector:
         start_monotonic = time.monotonic()
         try:
             conversation_id = self.client.create_conversation(title)
+            # Command ids are scoped to the conversation so a fill re-run of
+            # the same case gets a brand-new attempt instead of replaying the
+            # original failed turn through the gateway idempotency layer.
+            command_id = derive_command_id(run_id, case.case_id, conversation_id=conversation_id)
             applied_scope = self.client.set_scope(conversation_id, scope_doc_ids)
             if len(applied_scope) != len(scope_doc_ids):
                 raise GatewayClientError(

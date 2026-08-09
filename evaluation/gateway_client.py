@@ -224,8 +224,16 @@ def extract_turn_record(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def derive_command_id(run_id: str, case_id: str) -> str:
-    """Stable, idempotent command id derived from run and case."""
+def derive_command_id(run_id: str, case_id: str, conversation_id: str | None = None) -> str:
+    """Stable command id derived from run, case, and the collection attempt.
+
+    Every (re-)collection creates a fresh conversation, so including the
+    conversation id keeps the id unique across re-collections of the same
+    case within one run.  Without it the gateway idempotency layer replays
+    the original failed turn during fill instead of starting a new attempt.
+    """
+    if conversation_id:
+        return f"eval-{run_id}-{case_id}-{conversation_id}"
     return f"eval-{run_id}-{case_id}"
 
 

@@ -147,6 +147,7 @@ class CapturedGateway:
         self.requests: list[tuple[str, str, dict | None]] = []
         self.terminal_status = terminal_status
         self.conversation_count = 0
+        self.last_conversation_id = ""
         self.scope_requests: list[list[str]] = []
         self.submitted_questions: list[str] = []
         self.command_ids: list[str] = []
@@ -155,6 +156,7 @@ class CapturedGateway:
     def create_conversation(self, title: str) -> str:
         self.conversation_count += 1
         conversation_id = f"conversation_{self.conversation_count:04d}"
+        self.last_conversation_id = conversation_id
         self.requests.append(("POST", "/api/v1/conversations", {"title": title}))
         return conversation_id
 

@@ -20,6 +20,12 @@ def _case(case_id: str = "Q0001") -> CaseInput:
     return CaseInput(case_id=case_id, question_zh="DeepWalk 为什么能学习节点表示？")
 
 
+def _command_ids_for(gateway: CapturedGateway, run_id: str, case_id: str) -> list[str]:
+    """Command ids for one case (per-collection unique via conversation)."""
+    prefix = f"eval-{run_id}-{case_id}-"
+    return [command_id for command_id in gateway.command_ids if command_id.startswith(prefix)]
+
+
 def test_collect_case_body_and_scope(captured_gateway: CapturedGateway) -> None:
     collector = Collector(captured_gateway, case_timeout_seconds=30)
     record = collector.collect_case(_case(), run_id="run-1", scope_doc_ids=SCOPE)
@@ -31,7 +37,9 @@ def test_collect_case_body_and_scope(captured_gateway: CapturedGateway) -> None:
         if path.endswith("/turns"):
             assert set(body) == {"question", "commandId"}
             assert body["question"] == "DeepWalk 为什么能学习节点表示？"
-    assert captured_gateway.command_ids[0] == derive_command_id("run-1", "Q0001")
+    assert captured_gateway.command_ids[0] == derive_command_id(
+        "run-1", "Q0001", captured_gateway.last_conversation_id
+    )
 
 
 def test_submit_turn_accepts_response_without_scope_doc_ids() -> None:
@@ -161,7 +169,7 @@ def test_collect_run_resume_skips_completed(tmp_path: Path) -> None:
         case_timeout_seconds=30,
     )
     # The already-terminal Q0001 must NOT be resubmitted; Q0085 is recollected.
-    assert gateway.command_ids.count(derive_command_id("run-1", "Q0001")) == 1
+    assert len(_command_ids_for(gateway, "run-1", "Q0001")) == 1
     assert len(results) == 2
     assert set(gateway.command_ids) >= first_command_ids
 
@@ -230,12 +238,44 @@ def test_collect_run_resume_recollects_failed_and_evidence_unavailable(
         case_timeout_seconds=30,
     )
     # Failed and evidence-unavailable cases are re-collected; completed is not.
-    assert gateway.command_ids.count(derive_command_id("run-1", "Q0001")) == 1
-    assert gateway.command_ids.count(derive_command_id("run-1", "Q0085")) == 0
-    assert gateway.command_ids.count(derive_command_id("run-1", "Q0103")) == 1
+    assert len(_command_ids_for(gateway, "run-1", "Q0001")) == 1
+    assert len(_command_ids_for(gateway, "run-1", "Q0085")) == 0
+    assert len(_command_ids_for(gateway, "run-1", "Q0103")) == 1
     assert len(results) == 3
     assert all(record.record_status == "completed" for record in results)
     assert counts["completed"] == 3
+
+
+def test_resume_recollects_failed_case_with_unique_command_id(tmp_path: Path) -> None:
+    gateway = CapturedGateway(terminal_status="error")
+    cases = [_case("Q0001")]
+    run_dir = tmp_path / "run"
+    _, counts = collect_run(
+        cases,
+        run_id="run-1",
+        run_dir=run_dir,
+        scope_doc_ids=SCOPE,
+        client=gateway,
+        case_timeout_seconds=30,
+    )
+    assert counts["agent_failure"] == 1
+    first_command_id = gateway.command_ids[0]
+    _, counts = collect_run(
+        cases,
+        run_id="run-1",
+        run_dir=run_dir,
+        scope_doc_ids=SCOPE,
+        client=gateway,
+        case_timeout_seconds=30,
+    )
+    assert counts["agent_failure"] == 1
+    # A fill re-collection must start a brand-new attempt: the command id is
+    # scoped to the fresh conversation, so the gateway idempotency layer
+    # cannot replay the original failed turn.
+    assert len(gateway.command_ids) == 2
+    assert gateway.command_ids[1] != first_command_id
+    assert len(set(gateway.command_ids)) == 2
+    assert _command_ids_for(gateway, "run-1", "Q0001") == gateway.command_ids
 
 
 def test_incomplete_tail_record_is_ignored_on_resume(tmp_path: Path) -> None:
