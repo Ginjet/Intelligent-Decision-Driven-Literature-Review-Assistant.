@@ -81,12 +81,17 @@ def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=5)
 
 
-def ensure_run_dirs(run_id: str, *, repo_root: str | Path | None = None) -> dict[str, Path]:
+def ensure_run_dirs(
+    run_id: str,
+    *,
+    repo_root: str | Path | None = None,
+    namespace: str = "ragas",
+) -> dict[str, Path]:
     """Create and return the artifact/runtime/scratch layout for one run."""
     root = Path(repo_root or _repo_root())
-    artifacts = root / ".local" / "artifacts" / "ragas" / run_id
-    runtime = root / ".local" / "runtime" / "ragas" / run_id
-    scratch = root / ".local" / "scratch" / "ragas" / run_id
+    artifacts = root / ".local" / "artifacts" / namespace / run_id
+    runtime = root / ".local" / "runtime" / namespace / run_id
+    scratch = root / ".local" / "scratch" / namespace / run_id
     for path in (artifacts, runtime, scratch):
         path.mkdir(parents=True, exist_ok=True)
     return {"artifacts": artifacts, "runtime": runtime, "scratch": scratch}
@@ -455,6 +460,7 @@ class IsolatedServices:
         *,
         run_id: str,
         repo_root: str | Path | None = None,
+        namespace: str = "ragas",
         agent_config_path: str | Path | None = None,
         agent_active_profile: str | None = None,
         backend_start_timeout_seconds: float = 180,
@@ -462,8 +468,11 @@ class IsolatedServices:
         keep_services: bool = False,
         poll_interval: float = 0.5,
         workspace: str | Path | None = None,
+        frontend_root: str | Path | None = None,
+        debug_sessions: bool = False,
     ):
         self.run_id = run_id
+        self.namespace = namespace
         self.repo_root = Path(repo_root or _repo_root()).resolve()
         self.agent_config_path = Path(agent_config_path or "config/agent.toml")
         self.agent_active_profile = agent_active_profile
@@ -471,7 +480,11 @@ class IsolatedServices:
         self.gateway_start_timeout_seconds = gateway_start_timeout_seconds
         self.keep_services = keep_services
         self.poll_interval = poll_interval
-        self.dirs = ensure_run_dirs(run_id, repo_root=self.repo_root)
+        self.dirs = ensure_run_dirs(
+            run_id,
+            repo_root=self.repo_root,
+            namespace=namespace,
+        )
         self.backend_port = find_free_port()
         self.gateway_port = find_free_port()
         self.backend_url = f"http://127.0.0.1:{self.backend_port}"
@@ -482,6 +495,10 @@ class IsolatedServices:
         self.agent_db = self.dirs["scratch"] / "agent.db"
         self.session_db = self.dirs["scratch"] / "sessions.sqlite3"
         self.agent_config_path_run = self.dirs["scratch"] / "agent.toml"
+        self.frontend_root = (
+            Path(frontend_root) if frontend_root is not None else None
+        )
+        self.debug_sessions = debug_sessions
         self._processes: dict[str, subprocess.Popen[bytes]] = {}
         self._pid_registry_path = self.dirs["runtime"] / "pid_registry.json"
 
@@ -504,7 +521,9 @@ class IsolatedServices:
         env = dict(base_environment)
         env["PAGEINDEX_WORKSPACE"] = str(self.workspace)
         env["PAGEINDEX_SESSION_DB"] = str(self.session_db)
-        env["PAGEINDEX_DEBUG_SESSIONS"] = "false"
+        env["PAGEINDEX_DEBUG_SESSIONS"] = (
+            "true" if self.debug_sessions else "false"
+        )
         return env
 
     def _agent_environment(self, base_environment: Mapping[str, str]) -> dict[str, str]:
@@ -513,6 +532,8 @@ class IsolatedServices:
         env["PAGEINDEX_SESSION_DB"] = str(self.session_db)
         env["PAGEINDEX_AGENT_CONFIG"] = str(self.agent_config_path_run)
         env["PAGEINDEX_API_BASE_URL"] = self.backend_url
+        if self.frontend_root is not None:
+            env["PAGEINDEX_AGENT_FRONTEND_DIR"] = str(self.frontend_root)
         # Evaluation provider keys are deliberately NOT injected.
         for key in ("OPENCODE_GO_API_KEY", "OPENAI_EVAL_API_KEY"):
             env.pop(key, None)
@@ -595,6 +616,7 @@ class IsolatedServices:
     def _write_pid_registry(self) -> None:
         registry = {
             "run_id": self.run_id,
+            "namespace": self.namespace,
             "ports": {
                 "backend": self.backend_port,
                 "gateway": self.gateway_port,

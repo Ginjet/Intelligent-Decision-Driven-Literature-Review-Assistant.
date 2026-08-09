@@ -18,7 +18,8 @@ class ResearchToolArguments(StrictModel):
 
 
 class SearchArguments(ResearchToolArguments):
-    query: str = Field(min_length=1, max_length=1000)
+    bm25_query: str = Field(min_length=1, max_length=1000)
+    semantic_query: str = Field(min_length=1, max_length=1000)
     doc_ids: list[str] | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")

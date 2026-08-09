@@ -70,7 +70,7 @@ class CaptureSearchView:
         self.scopes: list[list[str]] = []
         self.calls = 0
 
-    def search(self, query, doc_ids, **kwargs):
+    def search(self, bm25_query, semantic_query, doc_ids, **kwargs):
         self.calls += 1
         self.scopes.append(list(doc_ids))
         return {
@@ -90,7 +90,13 @@ def test_legacy_resolved_context_never_contracts_the_frozen_scope():
 
     view = CaptureSearchView()
     tools = ResearchTools(view, context)
-    tools.search({"objective": "定位主要实验结果表", "query": "主要实验结果表"})
+    tools.search(
+        {
+            "objective": "定位主要实验结果表",
+            "bm25_query": "主要实验结果表",
+            "semantic_query": "主要实验结果表",
+        }
+    )
 
     assert view.calls == 1
     assert view.scopes == [["doc_dec", "doc_sdcn", "doc_asil"]]

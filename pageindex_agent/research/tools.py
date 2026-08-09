@@ -222,22 +222,24 @@ class ResearchTools:
         schemas = [
             {
                 "name": "search",
-                "description": "Find bounded navigation handles, never evidence. doc_ids=null searches the full frozen scope; a non-empty unique list searches only that subset. Include one or more open et_* evidence_task_ids.",
+                "description": "Find bounded navigation handles, never evidence. Supply one bm25_query for exact terms, entities, abbreviations, identifiers, and quoted source phrases, and one semantic_query that preserves the full question goal, relationships, and constraints for vector retrieval and reranking. The two may be identical but should stay complementary when they differ. doc_ids=null searches the full frozen scope; a non-empty unique list searches only that subset. Include one or more open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
-                        "query": {"type": "string", "minLength": 1},
+                        "bm25_query": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Exact terms, entities, abbreviations, identifiers, and quoted source phrases for the lexical BM25 channel."},
+                        "semantic_query": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Full question goal, relationships, and constraints for dense retrieval and reranking."},
                         "doc_ids": {
                             "type": ["array", "null"],
                             "items": {"type": "string", "enum": list(self.context.scope_document_ids)},
                             "minItems": 1,
                             "maxItems": max(1, len(self.context.scope_document_ids)),
+                            "uniqueItems": True,
                             "description": "Non-empty unique subset of the frozen scope; null or omitted searches the full scope.",
                         },
                         "evidence_task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
                     },
-                    "required": ["objective", "query", "doc_ids", "evidence_task_ids"],
+                    "required": ["objective", "bm25_query", "semantic_query", "doc_ids", "evidence_task_ids"],
                     "additionalProperties": False,
                 },
             },
@@ -914,11 +916,18 @@ class ResearchTools:
     def _canonical_action(self, name: str, arguments: Mapping[str, Any]) -> tuple[object, ...] | None:
         try:
             if name == "search":
-                query = arguments.get("query")
-                if isinstance(query, str) and query.strip():
+                bm25_query = arguments.get("bm25_query")
+                semantic_query = arguments.get("semantic_query")
+                if (
+                    isinstance(bm25_query, str)
+                    and bm25_query.strip()
+                    and isinstance(semantic_query, str)
+                    and semantic_query.strip()
+                ):
                     return (
                         name,
-                        query.strip(),
+                        bm25_query.strip(),
+                        semantic_query.strip(),
                         tuple(self._effective_search_doc_ids(arguments)),
                     )
                 return None
@@ -958,26 +967,46 @@ class ResearchTools:
 
     def search(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         objective = self._objective(arguments)
-        query = arguments.get("query")
-        if not isinstance(query, str) or not query.strip():
-            raise ResearchContractError("invalid_model_output", "search requires a non-empty query.", status="error")
+        bm25_query = arguments.get("bm25_query")
+        semantic_query = arguments.get("semantic_query")
+        if not isinstance(bm25_query, str) or not bm25_query.strip():
+            raise ResearchContractError(
+                "invalid_model_output",
+                "search requires a non-empty bm25_query.",
+                status="error",
+            )
+        if not isinstance(semantic_query, str) or not semantic_query.strip():
+            raise ResearchContractError(
+                "invalid_model_output",
+                "search requires a non-empty semantic_query.",
+                status="error",
+            )
         effective_doc_ids = self._effective_search_doc_ids(arguments)
-        existing = self.context.find_result_set(query, effective_doc_ids)
+        existing = self.context.find_result_set(
+            bm25_query,
+            semantic_query,
+            effective_doc_ids,
+        )
         if existing is not None:
             return ToolResult(
                 objective=objective,
                 status="no_match",
                 result_set_id=existing.search_result_set_id,
-                warnings=[{"code": "duplicate_without_progress", "message": "This normalized query already has a local result set.", "retryable": False}],
+                warnings=[{"code": "duplicate_without_progress", "message": "This normalized query pair already has a local result set.", "retryable": False}],
             ).model_dump(mode="json")
-        payload = self.view.search(query.strip(), effective_doc_ids)
+        payload = self.view.search(
+            bm25_query.strip(),
+            semantic_query.strip(),
+            effective_doc_ids,
+        )
         raw_hits = payload.get("node_hits", [])
         document_hits = payload.get("document_hits", [])
         if not isinstance(raw_hits, list) or not isinstance(document_hits, list):
             raise ResearchContractError("internal_error", "PageIndex returned invalid search navigation.", status="error")
         result_set, created = self.context.create_result_set(
             source_call_id=str(arguments.get("call_id", "search")),
-            query=query.strip(),
+            bm25_query=bm25_query.strip(),
+            semantic_query=semantic_query.strip(),
             objective=objective,
             payload=payload,
             effective_document_ids=effective_doc_ids,

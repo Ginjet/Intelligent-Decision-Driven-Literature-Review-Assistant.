@@ -18,7 +18,6 @@ max_description_chars = 4000
 max_attachment_bytes = 8000000
 max_attachments = 4
 max_observation_chars = 12000
-allow_degraded_search = false
 model_timeout_seconds = 300
 model_retry_attempts = 5
 model_retry_backoff_seconds = 1.0

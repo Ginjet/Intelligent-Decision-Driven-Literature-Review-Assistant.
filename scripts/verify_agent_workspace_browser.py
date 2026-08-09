@@ -229,7 +229,7 @@ def main() -> int:
             composer = page.locator("textarea[aria-label='研究问题']")
             composer.fill("Pause fixture")
             composer.press("Control+Enter")
-            pause_button = page.get_by_role("button", name="暂停", exact=True)
+            pause_button = page.get_by_role("button", name="停止", exact=True)
             pause_button.wait_for(timeout=10_000)
             pause_button.click()
             page.get_by_role("button", name="继续", exact=True).wait_for(timeout=10_000)
@@ -237,6 +237,12 @@ def main() -> int:
             if page.get_by_text("Late fixture answer", exact=True).count():
                 raise AssertionError("a paused Attempt published a late answer")
             page.get_by_role("button", name="继续", exact=True).click()
+            page.wait_for_function(
+                "() => document.body.innerText.includes('ATTEMPT 002') && "
+                "document.body.innerText.includes('研究已完成')",
+                timeout=15_000,
+            )
+            page.reload(wait_until="domcontentloaded")
             page.get_by_text("Recovered fixture answer", exact=True).wait_for(timeout=10_000)
             if page.get_by_text("Late fixture answer", exact=True).count():
                 raise AssertionError("a paused Attempt leaked into the recovered trace")

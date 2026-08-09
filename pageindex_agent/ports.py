@@ -123,7 +123,14 @@ class PageIndexManagementView(Protocol):
 
 
 class PageIndexResearchView(Protocol):
-    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None) -> Mapping[str, Any]: ...
+    def search(
+        self,
+        bm25_query: str,
+        semantic_query: str,
+        doc_ids: Sequence[str],
+        *,
+        levels: Sequence[str] | None = None,
+    ) -> Mapping[str, Any]: ...
 
     def document_descriptors(self, refs: Sequence[Mapping[str, str]]) -> list[Mapping[str, Any] | PublicFailure]: ...
 

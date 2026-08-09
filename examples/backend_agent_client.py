@@ -237,12 +237,10 @@ def run(args: argparse.Namespace) -> None:
     search = client.post(
         "/agent/search",
         {
-            "query": args.query,
+            "bm25_query": args.bm25_query,
+            "semantic_query": args.semantic_query,
             "levels": ["document", "section", "node"],
             "doc_ids": [doc_ref["doc_id"]],
-            "mode": args.search_mode,
-            "bm25_union_top_k": args.bm25_union_top_k,
-            "allow_degraded": args.allow_degraded,
         },
     )
     _print("search candidates", search)
@@ -297,7 +295,8 @@ def _parser() -> argparse.ArgumentParser:
         )
     )
     parser.add_argument("document", type=Path, help="PDF, Markdown, or .markdown file")
-    parser.add_argument("query", help="search query")
+    parser.add_argument("bm25_query", help="lexical BM25 query with exact terms and identifiers")
+    parser.add_argument("semantic_query", help="full semantic question used for dense retrieval and reranking")
     parser.add_argument(
         "--base-url",
         default="http://127.0.0.1:8000",
@@ -308,23 +307,6 @@ def _parser() -> argparse.ArgumentParser:
         choices=("auto", "pdf", "md"),
         default="auto",
         help="upload parser mode (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--search-mode",
-        choices=("auto", "semantic", "bm25", "fusion"),
-        default="auto",
-        help="candidate search mode (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--bm25-union-top-k",
-        type=int,
-        default=0,
-        help="BM25-only candidates to union into Semantic search",
-    )
-    parser.add_argument(
-        "--allow-degraded",
-        action="store_true",
-        help="allow raw candidates when the configured reranker is unavailable",
     )
     parser.add_argument(
         "--tree-token-budget",
@@ -346,10 +328,8 @@ def main() -> None:
     if callable(reconfigure):
         reconfigure(encoding="utf-8", errors="backslashreplace")
     args = _parser().parse_args()
-    if args.bm25_union_top_k < 0:
-        raise SystemExit("--bm25-union-top-k must be non-negative")
-    if args.bm25_union_top_k and args.search_mode not in {"auto", "semantic"}:
-        raise SystemExit("--bm25-union-top-k requires --search-mode auto or semantic")
+    if not args.bm25_query.strip() or not args.semantic_query.strip():
+        raise SystemExit("both bm25_query and semantic_query must be non-empty")
     if args.tree_token_budget < 1:
         raise SystemExit("--tree-token-budget must be positive")
     if args.timeout <= 0:

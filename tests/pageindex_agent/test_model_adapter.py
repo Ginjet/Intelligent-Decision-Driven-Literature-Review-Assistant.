@@ -25,7 +25,7 @@ def test_native_session_parses_provider_tool_calls_and_replays_outputs():
         def responses_step(self, **kwargs):
             self.calls.append(kwargs)
             return ProviderReply(
-                tool_calls=[{"call_id": "call_1", "name": "functions.search", "arguments": {"objective": "find deadline", "query": "deadline"}}],
+                tool_calls=[{"call_id": "call_1", "name": "functions.search", "arguments": {"objective": "find deadline", "bm25_query": "deadline", "semantic_query": "reporting deadline"}}],
                 usage={},
                 output_items=[{"type": "function_call", "call_id": "call_1"}],
             )

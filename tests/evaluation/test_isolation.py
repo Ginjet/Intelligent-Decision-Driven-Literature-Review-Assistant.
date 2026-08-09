@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from evaluation.isolation import (
+    IsolatedServices,
     SharedCorpus,
     IsolationError,
     backend_code_sha256,
@@ -49,6 +50,44 @@ def test_ensure_run_dirs_layout(tmp_path: Path) -> None:
     assert dirs["scratch"] == tmp_path / ".local" / "scratch" / "ragas" / "run-test"
     for path in dirs.values():
         assert path.is_dir()
+
+
+def test_ensure_run_dirs_supports_custom_namespace(tmp_path: Path) -> None:
+    dirs = ensure_run_dirs(
+        "run-live",
+        repo_root=tmp_path,
+        namespace="agent-dual-query-fusion",
+    )
+    assert dirs["artifacts"] == (
+        tmp_path / ".local" / "artifacts" / "agent-dual-query-fusion" / "run-live"
+    )
+    assert dirs["runtime"] == (
+        tmp_path / ".local" / "runtime" / "agent-dual-query-fusion" / "run-live"
+    )
+    assert dirs["scratch"] == (
+        tmp_path / ".local" / "scratch" / "agent-dual-query-fusion" / "run-live"
+    )
+
+
+def test_isolated_services_exposes_namespace_frontend_and_debug_session(
+    tmp_path: Path,
+) -> None:
+    services = IsolatedServices(
+        run_id="run-live",
+        repo_root=tmp_path,
+        namespace="agent-dual-query-fusion",
+        frontend_root=tmp_path / "frontend",
+        debug_sessions=True,
+    )
+    backend_env = services._backend_environment({})
+    agent_env = services._agent_environment({})
+
+    assert services.namespace == "agent-dual-query-fusion"
+    assert services.frontend_root == tmp_path / "frontend"
+    assert backend_env["PAGEINDEX_DEBUG_SESSIONS"] == "true"
+    assert agent_env["PAGEINDEX_AGENT_FRONTEND_DIR"] == str(
+        tmp_path / "frontend"
+    )
 
 
 def test_generate_agent_toml_overrides_only_storage_and_base_url(tmp_path: Path) -> None:

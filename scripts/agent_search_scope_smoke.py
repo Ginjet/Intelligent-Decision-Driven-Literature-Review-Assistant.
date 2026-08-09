@@ -29,9 +29,21 @@ class CountingResearchView:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
 
-    def search(self, query: str, doc_ids: Any, **kwargs: Any) -> Mapping[str, Any]:
-        self.search_calls.append({"query": query, "doc_ids": list(doc_ids)})
-        return self.inner.search(query, doc_ids, **kwargs)
+    def search(
+        self,
+        bm25_query: str,
+        semantic_query: str,
+        doc_ids: Any,
+        **kwargs: Any,
+    ) -> Mapping[str, Any]:
+        self.search_calls.append(
+            {
+                "bm25_query": bm25_query,
+                "semantic_query": semantic_query,
+                "doc_ids": list(doc_ids),
+            }
+        )
+        return self.inner.search(bm25_query, semantic_query, doc_ids, **kwargs)
 
     def parsed_pages(self, refs: Any, include: Any = ("text", "blocks", "assets")) -> Any:
         for ref in refs:
@@ -135,7 +147,6 @@ def _build_request(application: Any, scope_ids: list[str], question: str) -> Tur
             max_attachment_bytes=int(getattr(runtime, "max_attachment_bytes", 8_000_000)),
             max_attachments=int(getattr(runtime, "max_attachments", 4)),
             max_observation_chars=int(getattr(runtime, "max_observation_chars", 12000)),
-            allow_degraded_search=bool(getattr(runtime, "allow_degraded_search", False)),
             model_timeout_seconds=float(getattr(runtime, "model_timeout_seconds", 120)),
             context_window_tokens=int(getattr(runtime, "context_window_tokens", 1_000_000)),
             max_output_tokens=int(getattr(runtime, "max_output_tokens", 8_192)),
@@ -202,7 +213,8 @@ def _controlled_out_of_scope(application: Any, view: CountingResearchView, scope
         "search",
         {
             "objective": "scope probe",
-            "query": "probe",
+            "bm25_query": "probe",
+            "semantic_query": "probe",
             "doc_ids": ["doc_outside_workspace"],
             "evidence_task_ids": ["et_001"],
         },

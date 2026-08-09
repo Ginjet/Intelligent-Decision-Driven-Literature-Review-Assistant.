@@ -844,14 +844,20 @@ class ResearchContext:
         self,
         *,
         source_call_id: str,
-        query: str,
+        bm25_query: str,
+        semantic_query: str,
         objective: str,
         payload: Mapping[str, Any],
         effective_document_ids: Sequence[str],
     ) -> tuple[SearchResultSet, bool]:
         normalized = self._normalize_effective_doc_ids(effective_document_ids)
         key = json.dumps(
-            [query.strip().casefold(), self.scope_fingerprint, normalized],
+            [
+                bm25_query.strip().casefold(),
+                semantic_query.strip().casefold(),
+                self.scope_fingerprint,
+                normalized,
+            ],
             ensure_ascii=True,
             separators=(",", ":"),
         )
@@ -861,7 +867,8 @@ class ResearchContext:
         result_set = SearchResultSet(
             search_result_set_id=f"srs_{self._next_result_set_id:04d}",
             source_call_id=source_call_id,
-            query=query.strip(),
+            bm25_query=bm25_query.strip(),
+            semantic_query=semantic_query.strip(),
             objective=objective,
             scope_fingerprint=self.scope_fingerprint,
             effective_document_ids=tuple(normalized),
@@ -879,6 +886,8 @@ class ResearchContext:
             "SearchResultSetCreated",
             search_result_set_id=result_set.search_result_set_id,
             source_call_id=source_call_id,
+            bm25_query=result_set.bm25_query,
+            semantic_query=result_set.semantic_query,
             candidate_count=result_set.total_hits,
         )
         return result_set, True
@@ -910,10 +919,20 @@ class ResearchContext:
                 )
         return tuple(projected)
 
-    def find_result_set(self, query: str, effective_document_ids: Sequence[str]) -> SearchResultSet | None:
+    def find_result_set(
+        self,
+        bm25_query: str,
+        semantic_query: str,
+        effective_document_ids: Sequence[str],
+    ) -> SearchResultSet | None:
         normalized = self._normalize_effective_doc_ids(effective_document_ids)
         key = json.dumps(
-            [query.strip().casefold(), self.scope_fingerprint, normalized],
+            [
+                bm25_query.strip().casefold(),
+                semantic_query.strip().casefold(),
+                self.scope_fingerprint,
+                normalized,
+            ],
             ensure_ascii=True,
             separators=(",", ":"),
         )
@@ -942,7 +961,8 @@ class ResearchContext:
             values.append(
                 {
                     "search_result_set_id": result_set.search_result_set_id,
-                    "query": result_set.query,
+                    "bm25_query": result_set.bm25_query,
+                    "semantic_query": result_set.semantic_query,
                     "effective_document_ids": list(result_set.effective_document_ids),
                     "document_matches": document_matches,
                     "document_match_count": result_set.document_match_count,
@@ -1165,8 +1185,8 @@ class TurnEnvelope(FrozenStateModel):
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
     protocol_version: str = "research-function-loop.v2"
-    prompt_version: str = "research-prompt.v6"
-    tool_schema_version: str = "research-tools.v5"
+    prompt_version: str = "research-prompt.v7"
+    tool_schema_version: str = "research-tools.v6"
 
 
 class SearchResultSet(FrozenStateModel):
@@ -1174,7 +1194,8 @@ class SearchResultSet(FrozenStateModel):
 
     search_result_set_id: str = Field(min_length=1, max_length=120)
     source_call_id: str = Field(min_length=1, max_length=160)
-    query: str = Field(min_length=1, max_length=1000)
+    bm25_query: str = Field(min_length=1, max_length=1000)
+    semantic_query: str = Field(min_length=1, max_length=1000)
     objective: str = Field(min_length=1, max_length=240)
     scope_fingerprint: str = Field(min_length=1, max_length=160)
     effective_document_ids: tuple[str, ...] = ()

@@ -1,6 +1,7 @@
 param(
     [switch]$Reset,
     [switch]$SkipBrowser,
+    [switch]$LiveResearchBrowser,
     [switch]$LiveRecovery,
     [string]$Document,
     [string]$Question = "What fact is established by this document?",
@@ -70,6 +71,12 @@ if (-not $SkipBrowser) {
     $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $runtimeRoot "playwright-browsers"
     Invoke-VerificationStage "browser" "uv run --frozen --no-sync python scripts/verify_agent_workspace_browser.py --frontend-root .local/artifacts/agent-workspace" {
         uv run --frozen --no-sync python scripts/verify_agent_workspace_browser.py --frontend-root .local/artifacts/agent-workspace
+    }
+}
+if ($LiveResearchBrowser) {
+    $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $runtimeRoot "playwright-browsers"
+    Invoke-VerificationStage "live-dual-query-fusion" "uv run --frozen --no-sync python scripts/verify_agent_dual_query_fusion_browser.py --frontend-root .local/artifacts/agent-workspace" {
+        uv run --frozen --no-sync python scripts/verify_agent_dual_query_fusion_browser.py --frontend-root .local/artifacts/agent-workspace
     }
 }
 if ($LiveRecovery) {
