@@ -222,15 +222,23 @@ class ResearchTools:
         schemas = [
             {
                 "name": "search",
-                "description": "Find bounded navigation handles, never evidence. Include one or more open et_* evidence_task_ids.",
+                "description": "Find bounded navigation handles, never evidence. doc_ids=null searches the full frozen scope; a non-empty unique list searches only that subset. Include one or more open et_* evidence_task_ids.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "objective": {"type": "string", "minLength": 1, "maxLength": _MAX_OBJECTIVE_LENGTH},
                         "query": {"type": "string", "minLength": 1},
+                        "doc_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string", "enum": list(self.context.scope_document_ids)},
+                            "minItems": 1,
+                            "maxItems": max(1, len(self.context.scope_document_ids)),
+                            "uniqueItems": True,
+                            "description": "Non-empty unique subset of the frozen scope; null or omitted searches the full scope.",
+                        },
                         "evidence_task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
                     },
-                    "required": ["objective", "query", "evidence_task_ids"],
+                    "required": ["objective", "query", "doc_ids", "evidence_task_ids"],
                     "additionalProperties": False,
                 },
             },
@@ -399,10 +407,13 @@ class ResearchTools:
             if isinstance(field_schema, Mapping) and isinstance(field_schema.get("enum"), list):
                 allowed_values[field_name] = list(field_schema["enum"])
 
+        if name == "search":
+            allowed_values["doc_ids"] = list(self.context.scope_document_ids)
+
         if "doc_id" in properties:
-            allowed_values["doc_id"] = list(self.context.active_document_ids)
+            allowed_values["doc_id"] = list(self.context.scope_document_ids)
             ranges: dict[str, dict[str, int]] = {}
-            for doc_id in self.context.active_document_ids:
+            for doc_id in self.context.scope_document_ids:
                 document = self.context.documents_by_id.get(doc_id)
                 if document is None:
                     continue
@@ -519,13 +530,18 @@ class ResearchTools:
         if name in locator_forms:
             allowed_values["locator_forms"] = locator_forms[name]
 
-        return {
-            "retry_instruction": (
+        retry_instruction = (
+            "Call search again with doc_ids=null or a unique non-empty scope subset."
+            if name == "search"
+            else (
                 f"Correct the invalid arguments and call {name} again. "
                 "Use only the fields and current values listed here."
                 if schema is not None
                 else "Choose one active tool_name and call it with only its declared fields."
-            ),
+            )
+        )
+        return {
+            "retry_instruction": retry_instruction,
             "allowed_fields": list(properties),
             "required_fields": [str(item) for item in required],
             "allowed_values": allowed_values,
@@ -645,7 +661,7 @@ class ResearchTools:
                 ),
             )
         canonical = self._canonical_action(name, arguments)
-        if canonical is not None and canonical in self.context.executed_tool_calls:
+        if canonical is not None and canonical in self.context.executed_tool_calls and name != "search":
             return self.correction_result(
                 name,
                 arguments,
@@ -734,13 +750,8 @@ class ResearchTools:
         value = arguments.get("doc_id")
         if isinstance(value, str) and value.strip():
             selected = value.strip()
-            if selected not in self.context.refs.scope_doc_ids:
+            if selected not in self.context.scope_document_ids:
                 raise ResearchContractError("scope_violation", "The document is outside the frozen document scope.")
-            if selected not in self.context.active_document_ids:
-                raise ResearchContractError(
-                    "scope_violation",
-                    "The document is outside the current resolved document focus.",
-                )
             return selected
         raise ResearchContractError(
             "document_ambiguous",
@@ -905,7 +916,13 @@ class ResearchTools:
         try:
             if name == "search":
                 query = arguments.get("query")
-                return (name, str(query).strip(), tuple(self.context.active_document_ids)) if isinstance(query, str) and query.strip() else None
+                if isinstance(query, str) and query.strip():
+                    return (
+                        name,
+                        query.strip(),
+                        tuple(self._effective_search_doc_ids(arguments)),
+                    )
+                return None
             handles = self._validate_selectors(arguments, name) if name != "search" else []
             if handles:
                 records = self.context.handles.resolve_many(handles)
@@ -945,7 +962,8 @@ class ResearchTools:
         query = arguments.get("query")
         if not isinstance(query, str) or not query.strip():
             raise ResearchContractError("invalid_model_output", "search requires a non-empty query.", status="error")
-        existing = self.context.find_result_set(query)
+        effective_doc_ids = self._effective_search_doc_ids(arguments)
+        existing = self.context.find_result_set(query, effective_doc_ids)
         if existing is not None:
             return ToolResult(
                 objective=objective,
@@ -953,7 +971,7 @@ class ResearchTools:
                 result_set_id=existing.search_result_set_id,
                 warnings=[{"code": "duplicate_without_progress", "message": "This normalized query already has a local result set.", "retryable": False}],
             ).model_dump(mode="json")
-        payload = self.view.search(query.strip(), self.context.active_document_ids)
+        payload = self.view.search(query.strip(), effective_doc_ids)
         raw_hits = payload.get("node_hits", [])
         document_hits = payload.get("document_hits", [])
         if not isinstance(raw_hits, list) or not isinstance(document_hits, list):
@@ -963,6 +981,7 @@ class ResearchTools:
             query=query.strip(),
             objective=objective,
             payload=payload,
+            effective_document_ids=effective_doc_ids,
         )
         return self._expose_result_page(result_set, objective=objective, start=0)
 
@@ -971,25 +990,38 @@ class ResearchTools:
         hits, next_position = result_set.hits_after(start, page_size)
         handles: list[HandleRecord] = []
         navigation: list[dict[str, Any]] = []
+        if start == 0:
+            navigation.extend(
+                {
+                    "kind": "document_match",
+                    **{
+                        key: value
+                        for key, value in dict(item).items()
+                        if key in {"doc_id", "document_name", "rank", "match_level"}
+                    },
+                }
+                for item in result_set.document_matches
+            )
         for hit in hits:
             doc_id = hit.get("doc_id")
             revision = hit.get("document_revision")
-            if not isinstance(doc_id, str) or not isinstance(revision, str):
+            node_id = hit.get("node_id")
+            if not isinstance(doc_id, str) or not isinstance(revision, str) or not isinstance(node_id, str):
                 continue
             backend_ref = self.context.refs.accept(
                 {"doc_id": doc_id, "document_revision": revision}
             )
-            if isinstance(hit.get("node_id"), str):
-                ref = {**backend_ref, "node_id": hit["node_id"]}
-                kind = "candidate"
-                nav_kind = "candidate"
-            else:
-                ref = backend_ref
-                kind = "document"
-                nav_kind = "document_hit"
+            ref = {**backend_ref, "node_id": node_id}
+            kind = "candidate"
+            nav_kind = "candidate"
             handle = self._new_handle(kind, ref, objective, uses=1)
             handles.append(handle)
-            navigation.append({"kind": nav_kind, "handle": handle.handle_id, "ref": _model_ref(ref), "match_level": str(hit.get("match_level", "node" if kind == "candidate" else "document")), "rank": hit.get("rank")})
+            navigation.append({"kind": nav_kind, "handle": handle.handle_id, "ref": _model_ref(ref), "match_level": str(hit.get("match_level", "node")), "rank": hit.get("rank")})
+        exposed_count = start + len(hits)
+        if result_set.exposed_node_count < exposed_count:
+            self.context.result_sets[result_set.search_result_set_id] = result_set.model_copy(
+                update={"exposed_node_count": exposed_count}
+            )
         continuation = None
         if next_position is not None and self.context.continuations is not None:
             record = self.context.continuations.issue(
@@ -1000,17 +1032,18 @@ class ResearchTools:
             )
             continuation = Continuation(
                 kind="search_result_set",
-                remaining=result_set.total_hits - next_position,
+                remaining=max(0, len(result_set.ordered_node_hits) - next_position),
                 handle=record.continuation_id,
                 continuation_id=record.continuation_id,
             )
         navigation.append({
             "kind": "search_summary",
             "search_result_set_id": result_set.search_result_set_id,
-            "document_hit_count": len(result_set.ordered_document_hits),
+            "document_match_count": result_set.document_match_count,
             "node_candidate_count": len(result_set.ordered_node_hits),
             "visible_top_k": result_set.visible_page_size,
-            "exposed_count": len(hits),
+            "exposed_count": exposed_count,
+            "effective_document_ids": list(result_set.effective_document_ids),
         })
         self.context.replay.append(
             "SearchResultPageExposed",
@@ -1027,6 +1060,45 @@ class ResearchTools:
             continuation=continuation,
             warnings=[dict(item) for item in result_set.warnings][-3:],
         ).model_dump(mode="json")
+
+    def _effective_search_doc_ids(self, arguments: Mapping[str, Any]) -> list[str]:
+        raw = arguments.get("doc_ids")
+        scope = self.context.scope_document_ids
+        if raw is None:
+            return list(scope)
+        if not isinstance(raw, list):
+            raise ResearchContractError(
+                "invalid_model_output",
+                "search doc_ids must be null or a list of frozen scope document IDs.",
+                status="error",
+            )
+        if not raw:
+            raise ResearchContractError(
+                "invalid_model_output",
+                "search doc_ids cannot be empty; use null or omit it for the full frozen scope.",
+                status="error",
+            )
+        if any(not isinstance(item, str) or not item.strip() for item in raw):
+            raise ResearchContractError(
+                "invalid_model_output",
+                "search doc_ids must contain non-empty strings.",
+                status="error",
+            )
+        ids = [item.strip() for item in raw]
+        if len(ids) != len(set(ids)):
+            raise ResearchContractError(
+                "invalid_model_output",
+                "search doc_ids must not contain duplicates.",
+                status="error",
+            )
+        allowed = set(scope)
+        if any(item not in allowed for item in ids):
+            raise ResearchContractError(
+                "invalid_model_output",
+                "search doc_ids must be a subset of the frozen document scope.",
+                status="error",
+            )
+        return [doc_id for doc_id in scope if doc_id in set(ids)]
 
     def continue_result(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         objective = self._objective(arguments)

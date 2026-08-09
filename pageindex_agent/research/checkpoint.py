@@ -24,7 +24,7 @@ from .state import (
 )
 
 
-CHECKPOINT_SCHEMA_VERSION = 2
+CHECKPOINT_SCHEMA_VERSION = 3
 DEFAULT_MAX_CHECKPOINT_BYTES = 1_000_000
 _SENSITIVE_KEYS = frozenset(
     {
@@ -334,6 +334,34 @@ def _restore_record_registry(context: ResearchContext, state: Mapping[str, Any])
     }
 
 
+def _legacy_document_match(value: Mapping[str, Any], context: ResearchContext) -> dict[str, Any]:
+    doc_id = value.get("doc_id")
+    return {
+        "doc_id": str(doc_id) if isinstance(doc_id, str) else "",
+        "document_name": context.document_name(doc_id) if isinstance(doc_id, str) else "",
+        "rank": value.get("rank"),
+        "match_level": str(value.get("match_level", "document")),
+    }
+
+
+def _migrate_result_set(
+    value: Mapping[str, Any],
+    context: ResearchContext,
+) -> dict[str, Any]:
+    item = dict(value)
+    if "ordered_document_hits" in item:
+        raw_documents = item.pop("ordered_document_hits", [])
+        item["document_matches"] = [
+            _legacy_document_match(doc, context)
+            for doc in raw_documents
+            if isinstance(doc, Mapping)
+        ]
+    if "effective_document_ids" not in item:
+        item["effective_document_ids"] = list(context.scope_document_ids)
+    item.setdefault("exposed_node_count", 0)
+    return item
+
+
 def restore_context(
     request: TurnRequest,
     snapshot: ResearchCheckpointState | Mapping[str, Any],
@@ -349,8 +377,9 @@ def restore_context(
         )
     except ValidationError as exc:
         raise ValueError("research checkpoint schema is invalid") from exc
-    if checkpoint.schema_version != CHECKPOINT_SCHEMA_VERSION:
+    if checkpoint.schema_version not in {2, CHECKPOINT_SCHEMA_VERSION}:
         raise ValueError("unsupported research checkpoint schema")
+    legacy_schema = checkpoint.schema_version == 2
     if checkpoint.turn_id != request.turn_id or checkpoint.conversation_id != request.conversation_id:
         raise ValueError("research checkpoint belongs to another turn")
     if checkpoint.scope_doc_ids != list(request.scope_doc_ids):
@@ -404,11 +433,17 @@ def restore_context(
     context.navigation_identities = {str(item) for item in state.get("navigation_identities", [])}
     context.objectives = [str(item) for item in state.get("objectives", [])]
     context.vision_enabled = bool(state.get("vision_enabled", False))
-    context.result_sets = {
-        item.search_result_set_id: item
-        for value in state.get("result_sets", [])
-        for item in [SearchResultSet.model_validate(value)]
-    }
+    migrated_result_sets: set[str] = set()
+    restored_result_sets: dict[str, SearchResultSet] = {}
+    for value in state.get("result_sets", []):
+        if not isinstance(value, Mapping):
+            continue
+        migrated = _migrate_result_set(value, context)
+        if legacy_schema or "ordered_document_hits" in value:
+            migrated_result_sets.add(str(migrated.get("search_result_set_id", "")))
+        item = SearchResultSet.model_validate(migrated)
+        restored_result_sets[item.search_result_set_id] = item
+    context.result_sets = restored_result_sets
     context.result_set_keys = {str(key): str(value) for key, value in dict(state.get("result_set_keys", {})).items()}
     continuation = dict(state.get("continuations", {}))
     context.continuations = ContinuationRegistry(
@@ -421,6 +456,18 @@ def restore_context(
         for item in [ContinuationRecord.model_validate(value)]
     }
     context.continuations._consumed = {str(item) for item in continuation.get("consumed", [])}
+    if legacy_schema:
+        for record in context.continuations._items.values():
+            if record.source_kind == "search_result_set":
+                context.continuations._consumed.add(record.continuation_id)
+        for result_set_id in migrated_result_sets:
+            if result_set_id:
+                for record in context.continuations._items.values():
+                    if (
+                        record.source_kind == "search_result_set"
+                        and record.source_id == result_set_id
+                    ):
+                        context.continuations._consumed.add(record.continuation_id)
     context.continuations._next_id = int(continuation.get("next_id", len(context.continuations._items) + 1))
     context.replay = ReplayLog()
     context.replay.events = [dict(item) for item in state.get("replay_events", [])]

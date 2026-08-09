@@ -12,6 +12,9 @@ or history references. An et_* item may close as supported, conflicted, insuffic
 or cancelled; supported/conflicted require linked evidence and negative dispositions require a reason.
 An evidence_task is the only reason to call PageIndex. Every PageIndex and visual-finding call
 must include one or more open et_* evidence_task_ids.
+search.doc_ids selects a non-empty unique subset of the frozen scope; null or omitted searches
+the full frozen scope. document_matches are planning metadata only and are not evidence: never
+read, inspect, or cite a document match.
 For every locator tool choose exactly one form: opaque handles, or one natural coordinate form;
 set unused nullable fields to null. Always select doc_id from the active document IDs, even when
 only one document is active. Document revisions, pagination positions, page sizes, and token budgets

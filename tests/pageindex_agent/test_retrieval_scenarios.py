@@ -62,6 +62,7 @@ def test_objective_is_required_and_query_is_only_search_input():
     assert rejected["error"]["details"]["required_fields"] == [
         "objective",
         "query",
+        "doc_ids",
         "evidence_task_ids",
     ]
     schemas = {item["name"]: item for item in tools.schemas()}
@@ -184,14 +185,14 @@ def test_candidate_handle_is_consumed_after_read_and_unknown_handle_is_blocked()
     assert repeated["error"]["code"] == "handle_expired"
 
 
-def test_duplicate_action_is_blocked_with_same_objective_and_identity():
+def test_duplicate_search_returns_duplicate_without_progress_for_same_identity():
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(FakeResearch(), context)
     first = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
     repeated = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
     assert first["status"] == "progress"
-    assert repeated["status"] == "blocked"
-    assert repeated["error"]["code"] == "duplicate_tool_call"
+    assert repeated["status"] == "no_match"
+    assert repeated["warnings"][0]["code"] == "duplicate_without_progress"
 
 
 def test_direct_line_coordinate_reads_without_search():
@@ -549,3 +550,116 @@ def test_long_line_range_returns_bounded_continuation_and_exact_coverage():
     assert continuation["remaining"] == 1
     next_result = tools.execute("read_text", {"objective": "continue section", "handles": [continuation["handle"]]})
     assert next_result["observations"][0]["source_ref"]["start_line"] == 361
+
+
+def _multi_scope_request() -> TurnRequest:
+    return TurnRequest(
+        turn_id="turn_multi",
+        conversation_id="conv_multi",
+        question="Which paper covers the method?",
+        scope_doc_ids=["doc_1", "doc_2", "doc_3"],
+        documents=[
+            DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="md", doc_name="one.md"),
+            DocumentSummary(doc_id="doc_2", document_revision=REVISION, document_type="md", doc_name="two.md"),
+            DocumentSummary(doc_id="doc_3", document_revision=REVISION, document_type="md", doc_name="three.md"),
+        ],
+    )
+
+
+def test_search_doc_ids_null_omitted_and_full_list_send_the_frozen_scope():
+    class ScopeResearch(FakeResearch):
+        def search(self, query, doc_ids, *, levels=None, top_k=20):
+            self.search_scopes.append(list(doc_ids))
+            return {"node_hits": [self.list_hit()], "document_hits": [], "warnings": [], "visible_top_k": 1}
+
+    research = ScopeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    tools.execute("search", {"objective": "full", "query": "method"})
+    tools.execute("search", {"objective": "full null", "query": "method two", "doc_ids": None})
+    tools.execute("search", {"objective": "full list", "query": "method three", "doc_ids": ["doc_3", "doc_1", "doc_2"]})
+
+    assert research.search_scopes == [
+        ["doc_1", "doc_2", "doc_3"],
+        ["doc_1", "doc_2", "doc_3"],
+        ["doc_1", "doc_2", "doc_3"],
+    ]
+
+
+def test_search_doc_ids_subset_is_normalized_to_scope_order():
+    class ScopeResearch(FakeResearch):
+        def search(self, query, doc_ids, *, levels=None, top_k=20):
+            self.search_scopes.append(list(doc_ids))
+            return {"node_hits": [self.list_hit()], "document_hits": [], "warnings": [], "visible_top_k": 1}
+
+    research = ScopeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    tools.execute("search", {"objective": "subset", "query": "method", "doc_ids": ["doc_3", "doc_1"]})
+
+    assert research.search_scopes == [["doc_1", "doc_3"]]
+
+
+@pytest.mark.parametrize(
+    "doc_ids",
+    [
+        [],
+        ["doc_1", "doc_1"],
+        ["doc_workspace_other"],
+        ["doc_1", "doc_workspace_other"],
+        ["doc_1", 42],
+        "doc_1",
+    ],
+)
+def test_search_invalid_doc_ids_never_calls_backend(doc_ids):
+    research = FakeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    result = tools.execute(
+        "search",
+        {"objective": "invalid", "query": "method", "doc_ids": doc_ids},
+    )
+
+    assert result["error"]["code"] == "invalid_model_output"
+    assert result["error"]["retryable"] is True
+    assert research.calls == []
+    assert result["error"]["details"]["allowed_values"]["doc_ids"] == [
+        "doc_1",
+        "doc_2",
+        "doc_3",
+    ]
+
+
+def test_search_dedup_key_includes_query_and_effective_subset():
+    research = FakeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context, formal=True)
+
+    first = tools.execute("search", {"objective": "subset", "query": "method", "doc_ids": ["doc_1"]})
+    repeated = tools.execute("search", {"objective": "same subset", "query": "method", "doc_ids": ["doc_1"]})
+    different = tools.execute("search", {"objective": "different subset", "query": "method", "doc_ids": ["doc_1", "doc_2"]})
+
+    assert first["status"] == "progress"
+    assert repeated["status"] == "no_match"
+    assert repeated["result_set_id"] == first["result_set_id"]
+    assert different["status"] == "progress"
+    assert different["result_set_id"] != first["result_set_id"]
+    assert len(research.search_scopes) == 2
+
+
+def test_search_repair_details_only_expose_frozen_scope_ids():
+    research = FakeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    result = tools.execute(
+        "search",
+        {"objective": "leak probe", "query": "method", "doc_ids": ["doc_workspace_other"]},
+    )
+
+    assert result["error"]["details"]["allowed_values"]["doc_ids"] == ["doc_1", "doc_2", "doc_3"]
+    assert "doc_workspace_other" not in str(result)
+    assert result["error"]["details"]["retry_instruction"].startswith("Call search again with doc_ids=null")

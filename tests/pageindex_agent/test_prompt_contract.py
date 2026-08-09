@@ -16,6 +16,8 @@ def test_function_prompt_describes_autonomous_ledger_and_source_contract():
         "Document revisions, pagination positions, page sizes, and token budgets",
         "continuation_id",
         "error.details.allowed_fields",
+        "search.doc_ids selects a non-empty unique subset",
+        "document_matches are planning metadata only",
     ):
         assert value in RESEARCH_FUNCTION_PROMPT
     assert "QueryPlan" not in RESEARCH_FUNCTION_PROMPT

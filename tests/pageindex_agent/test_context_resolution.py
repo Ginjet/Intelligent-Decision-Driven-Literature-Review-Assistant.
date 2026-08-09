@@ -1,17 +1,8 @@
 from __future__ import annotations
 
-import json
-from types import SimpleNamespace
-
 import pytest
 
 from pageindex_agent.application import AgentApplicationService
-from pageindex_agent.config import ModelProfile
-from pageindex_agent.context_resolution import (
-    CONTEXT_RESOLUTION_SCHEMA,
-    fallback_resolve_context,
-    validate_resolved_context,
-)
 from pageindex_agent.domain import (
     DocumentSummary,
     RecentTurn,
@@ -19,9 +10,8 @@ from pageindex_agent.domain import (
     TurnRequest,
     TurnResult,
 )
-from pageindex_agent.research.state import ResearchContext
+from pageindex_agent.research.state import ResearchContext, ResearchContractError
 from pageindex_agent.research.tools import ResearchTools
-from pageindex_agent.infrastructure.model_adapter import ModelAdapter
 
 from conftest import make_repository, make_runtime
 
@@ -52,84 +42,93 @@ def _documents() -> list[DocumentSummary]:
     ]
 
 
-def _sdcn_history() -> list[RecentTurn]:
-    return [
-        RecentTurn(
-            turn_id="turn_sdcn",
-            user_message_id="msg_user_sdcn",
-            assistant_message_id="msg_assistant_sdcn",
-            user_content="SDCN 中的主要实验图在第几页？",
-            assistant_content="主要实验图位于第 8 页。",
-            resolved_context=ResolvedTurnContext(
-                dialogue_act="new_topic",
-                resolved_question="SDCN 中的主要实验图在第几页？",
-                active_document_ids=["doc_sdcn"],
-                active_topic="主要实验图",
-                confidence=1.0,
-            ),
-        )
-    ]
-
-
-def test_correction_inherits_one_recent_document_without_broadening_scope():
-    resolved = fallback_resolve_context(
-        "我说的是主要实验结果表",
-        _documents(),
-        _sdcn_history(),
+def _legacy_single_focus() -> ResolvedTurnContext:
+    return ResolvedTurnContext(
+        dialogue_act="correction",
+        resolved_question="SDCN：主要实验结果表",
+        active_document_ids=["doc_sdcn"],
+        active_topic="主要实验结果表",
+        antecedent_turn_id="turn_previous",
+        replaced_topic="主要实验图",
+        confidence=0.98,
     )
 
-    assert resolved.dialogue_act == "correction"
-    assert resolved.active_document_ids == ["doc_sdcn"]
-    assert resolved.active_topic == "主要实验结果表"
-    assert resolved.antecedent_turn_id == "turn_sdcn"
-    assert resolved.replaced_topic == "主要实验图"
-    assert resolved.ambiguity is None
 
-
-def test_filename_acronym_is_an_explicit_document_reference():
-    resolved = fallback_resolve_context(
-        "SDCN 的核心创新是什么？",
-        _documents(),
-        [],
+def _request(*, with_legacy_context: bool = True) -> TurnRequest:
+    return TurnRequest(
+        turn_id="turn_search",
+        conversation_id="conv_search",
+        question="我说的是主要实验结果表",
+        scope_doc_ids=["doc_dec", "doc_sdcn", "doc_asil"],
+        documents=_documents(),
+        resolved_context=_legacy_single_focus() if with_legacy_context else None,
     )
 
-    assert resolved.active_document_ids == ["doc_sdcn"]
-    assert resolved.confidence == 1.0
+
+class CaptureSearchView:
+    def __init__(self):
+        self.scopes: list[list[str]] = []
+        self.calls = 0
+
+    def search(self, query, doc_ids, **kwargs):
+        self.calls += 1
+        self.scopes.append(list(doc_ids))
+        return {
+            "visible_top_k": 0,
+            "document_hits": [],
+            "node_hits": [],
+            "warnings": [],
+        }
 
 
-def test_model_resolution_cannot_broaden_a_singular_correction():
-    fallback = fallback_resolve_context(
-        "我说的是主要实验结果表",
-        _documents(),
-        _sdcn_history(),
+def test_legacy_resolved_context_never_contracts_the_frozen_scope():
+    context = ResearchContext.create(_request())
+
+    assert context.scope_document_ids == ["doc_dec", "doc_sdcn", "doc_asil"]
+    assert context.active_document_ids == context.scope_document_ids
+    assert context.refs.scope_doc_ids == set(context.scope_document_ids)
+
+    view = CaptureSearchView()
+    tools = ResearchTools(view, context)
+    tools.search({"objective": "定位主要实验结果表", "query": "主要实验结果表"})
+
+    assert view.calls == 1
+    assert view.scopes == [["doc_dec", "doc_sdcn", "doc_asil"]]
+
+
+def test_all_natural_locators_still_accept_the_full_frozen_scope():
+    context = ResearchContext.create(_request())
+    tools = ResearchTools(CaptureSearchView(), context)
+
+    for doc_id in context.scope_document_ids:
+        assert tools._doc_id({"doc_id": doc_id}) == doc_id
+
+    with pytest.raises(ResearchContractError, match="outside the frozen document scope"):
+        tools._doc_id({"doc_id": "doc_workspace_extra"})
+
+
+def test_legacy_resolved_context_round_trips_as_old_history_diagnostics():
+    legacy = _legacy_single_focus()
+    as_json = legacy.model_dump(mode="json")
+    restored = ResolvedTurnContext.model_validate(as_json)
+    assert restored == legacy
+
+    history = RecentTurn(
+        turn_id="turn_sdcn",
+        user_content="SDCN 实验图在第几页？",
+        assistant_content="第 8 页。",
+        resolved_context=legacy,
     )
-    candidate = fallback.model_copy(
-        update={"active_document_ids": ["doc_dec", "doc_sdcn", "doc_asil"]}
+    request = _request(with_legacy_context=False)
+    request = request.model_copy(
+        update={"recent_turns": [history], "public_history": [history]}
     )
-
-    with pytest.raises(ValueError, match="broadened"):
-        validate_resolved_context(
-            candidate,
-            question="我说的是主要实验结果表",
-            documents=_documents(),
-            history=_sdcn_history(),
-            fallback=fallback,
-        )
+    projected = ResearchContext.create(request).model_context()
+    assert projected["current_turn"]["resolved_context"] is None
+    assert projected["conversation_history"]["turns"][0]["resolved_context"] == as_json
 
 
-def test_context_resolution_schema_is_strict_for_every_object():
-    assert CONTEXT_RESOLUTION_SCHEMA["type"] == "object"
-    assert CONTEXT_RESOLUTION_SCHEMA["additionalProperties"] is False
-    assert set(CONTEXT_RESOLUTION_SCHEMA["required"]) == set(
-        CONTEXT_RESOLUTION_SCHEMA["properties"]
-    )
-    ambiguity = CONTEXT_RESOLUTION_SCHEMA["properties"]["ambiguity"]["anyOf"][0]
-    assert ambiguity["type"] == "object"
-    assert ambiguity["additionalProperties"] is False
-    assert set(ambiguity["required"]) == set(ambiguity["properties"])
-
-
-def test_application_carries_sdcn_focus_into_correction_turn(tmp_path):
+def test_application_stops_calling_a_pre_research_resolver_and_persists_nothing(tmp_path):
     documents = _documents()
 
     class Management:
@@ -159,18 +158,11 @@ def test_application_carries_sdcn_focus_into_correction_turn(tmp_path):
 
     repository = make_repository(tmp_path)
     runner = Runner()
-    resolver_calls = []
-
-    def context_resolver(**kwargs):
-        resolver_calls.append(kwargs)
-        raise AssertionError("high-confidence references should not call the model")
-
     application = AgentApplicationService(
         repository,
         Management(),
         runner,
         make_runtime(),
-        context_resolver=context_resolver,
     )
     try:
         conversation = application.create_conversation("SDCN")
@@ -187,98 +179,15 @@ def test_application_carries_sdcn_focus_into_correction_turn(tmp_path):
             "我说的是主要实验结果表",
         )
 
+        first = runner.requests[0]
         second = runner.requests[1]
-        assert second.resolved_context is not None
-        assert second.resolved_context.active_document_ids == ["doc_sdcn"]
-        assert second.public_history[0].resolved_context is not None
-        assert second.public_history[0].resolved_context.active_document_ids == [
-            "doc_sdcn"
-        ]
-        assert resolver_calls == []
+        assert first.resolved_context is None
+        assert second.resolved_context is None
+        assert second.scope_doc_ids == ["doc_dec", "doc_sdcn", "doc_asil"]
+        stored = repository.get_turn(second.turn_id)
+        assert stored.resolved_context is None
     finally:
         repository.close()
 
 
-def test_search_uses_active_documents_instead_of_full_permission_scope():
-    documents = _documents()
-    request = TurnRequest(
-        turn_id="turn_search",
-        conversation_id="conv_search",
-        question="我说的是主要实验结果表",
-        scope_doc_ids=["doc_dec", "doc_sdcn", "doc_asil"],
-        documents=documents,
-        resolved_context=ResolvedTurnContext(
-            dialogue_act="correction",
-            resolved_question="SDCN：主要实验结果表",
-            active_document_ids=["doc_sdcn"],
-            active_topic="主要实验结果表",
-            antecedent_turn_id="turn_previous",
-            replaced_topic="主要实验图",
-            confidence=0.98,
-        ),
-    )
-
-    class SearchView:
-        def __init__(self):
-            self.scopes = []
-
-        def search(self, query, doc_ids, **kwargs):
-            self.scopes.append(list(doc_ids))
-            return {
-                "visible_top_k": 0,
-                "document_hits": [],
-                "node_hits": [],
-                "warnings": [],
-            }
-
-    view = SearchView()
-    tools = ResearchTools(view, ResearchContext.create(request))
-    tools.search({"objective": "定位主要实验结果表", "query": "主要实验结果表"})
-
-    assert view.scopes == [["doc_sdcn"]]
-
-
-def test_model_context_resolver_uses_strict_object_and_stable_cache_key():
-    resolved = fallback_resolve_context(
-        "SDCN 的核心创新是什么？",
-        _documents(),
-        [],
-    )
-
-    class Responses:
-        def __init__(self):
-            self.requests = []
-
-        def create(self, **kwargs):
-            self.requests.append(kwargs)
-            return SimpleNamespace(
-                id="resp_context",
-                status="completed",
-                output_text=json.dumps(resolved.model_dump(mode="json"), ensure_ascii=False),
-                output=[],
-                usage=SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15),
-            )
-
-    responses = Responses()
-    adapter = ModelAdapter(
-        ModelProfile(
-            provider="openai",
-            model="model",
-            cache_mode="openai_explicit",
-        ),
-        "key",
-        client=SimpleNamespace(responses=responses),
-        retry_attempts=0,
-    )
-    result = adapter.resolve_context(
-        conversation_id="conv_context",
-        question="SDCN 的核心创新是什么？",
-        documents=_documents(),
-        history=[],
-    )
-
-    request = responses.requests[0]
-    assert result == resolved
-    assert request["text"]["format"]["type"] == "json_schema"
-    assert request["text"]["format"]["strict"] is True
-    assert request["prompt_cache_key"].startswith("context-resolution.v1:")
+__all__ = ["_documents", "_request"]

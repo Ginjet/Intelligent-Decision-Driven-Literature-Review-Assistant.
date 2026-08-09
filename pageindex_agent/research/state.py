@@ -828,18 +828,17 @@ class ResearchContext:
         return self.continuations.revision_fingerprint
 
     @property
-    def active_document_ids(self) -> list[str]:
-        resolved = self.request.resolved_context
-        selected = (
-            set(resolved.active_document_ids)
-            if resolved is not None
-            else set(self.request.scope_doc_ids)
-        )
+    def scope_document_ids(self) -> list[str]:
         return [
             doc_id
             for doc_id in self.request.scope_doc_ids
-            if doc_id in selected and doc_id in self.refs.scope_doc_ids
+            if doc_id in self.refs.scope_doc_ids
         ]
+
+    @property
+    def active_document_ids(self) -> list[str]:
+        """Legacy alias kept for callers; the frozen scope is the only authority."""
+        return self.scope_document_ids
 
     def create_result_set(
         self,
@@ -848,8 +847,14 @@ class ResearchContext:
         query: str,
         objective: str,
         payload: Mapping[str, Any],
+        effective_document_ids: Sequence[str],
     ) -> tuple[SearchResultSet, bool]:
-        key = json.dumps([query.strip().casefold(), self.scope_fingerprint], ensure_ascii=True, separators=(",", ":"))
+        normalized = self._normalize_effective_doc_ids(effective_document_ids)
+        key = json.dumps(
+            [query.strip().casefold(), self.scope_fingerprint, normalized],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
         existing_id = self.result_set_keys.get(key)
         if existing_id is not None:
             return self.result_sets[existing_id], False
@@ -859,10 +864,11 @@ class ResearchContext:
             query=query.strip(),
             objective=objective,
             scope_fingerprint=self.scope_fingerprint,
+            effective_document_ids=tuple(normalized),
             mode_used=str(payload.get("mode_used", "auto")),
             warnings=tuple(dict(item) for item in payload.get("warnings", []) if isinstance(item, Mapping)),
             diagnostics=dict(payload.get("diagnostics", {})) if isinstance(payload.get("diagnostics"), Mapping) else {},
-            ordered_document_hits=tuple(dict(item) for item in payload.get("document_hits", []) if isinstance(item, Mapping)),
+            document_matches=self._project_document_matches(payload.get("document_hits", [])),
             ordered_node_hits=tuple(dict(item) for item in payload.get("node_hits", []) if isinstance(item, Mapping)),
             visible_page_size=max(0, int(payload.get("visible_top_k", 0) or 0)),
         )
@@ -877,25 +883,71 @@ class ResearchContext:
         )
         return result_set, True
 
-    def find_result_set(self, query: str) -> SearchResultSet | None:
-        key = json.dumps([query.strip().casefold(), self.scope_fingerprint], ensure_ascii=True, separators=(",", ":"))
+    def _normalize_effective_doc_ids(self, values: Sequence[str]) -> list[str]:
+        selected = {str(item) for item in values}
+        return [
+            doc_id
+            for doc_id in self.scope_document_ids
+            if doc_id in selected
+        ]
+
+    def _project_document_matches(self, raw_hits: object) -> tuple[dict[str, Any], ...]:
+        projected: list[dict[str, Any]] = []
+        if isinstance(raw_hits, list):
+            for item in raw_hits:
+                if not isinstance(item, Mapping):
+                    continue
+                doc_id = item.get("doc_id")
+                if not isinstance(doc_id, str) or doc_id not in self.refs.scope_doc_ids:
+                    continue
+                projected.append(
+                    {
+                        "doc_id": doc_id,
+                        "document_name": self.document_name(doc_id),
+                        "rank": item.get("rank"),
+                        "match_level": str(item.get("match_level", "document")),
+                    }
+                )
+        return tuple(projected)
+
+    def find_result_set(self, query: str, effective_document_ids: Sequence[str]) -> SearchResultSet | None:
+        normalized = self._normalize_effective_doc_ids(effective_document_ids)
+        key = json.dumps(
+            [query.strip().casefold(), self.scope_fingerprint, normalized],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
         result_set_id = self.result_set_keys.get(key)
         return self.result_sets.get(result_set_id) if result_set_id is not None else None
 
     def result_set_context(self) -> list[dict[str, Any]]:
         values = []
         for result_set in self.result_sets.values():
-            visible_hits = []
-            for item in result_set.visible_hits():
-                visible_hits.append({
+            visible_hits = [
+                {
                     key: value
                     for key, value in item.items()
                     if key in {"doc_id", "node_id", "match_level", "rank", "retrieval_rank"}
-                })
+                }
+                for item in result_set.ordered_node_hits[: result_set.exposed_node_count]
+            ]
+            document_matches = [
+                {
+                    key: value
+                    for key, value in item.items()
+                    if key in {"doc_id", "document_name", "rank", "match_level"}
+                }
+                for item in result_set.document_matches
+            ]
             values.append(
                 {
                     "search_result_set_id": result_set.search_result_set_id,
                     "query": result_set.query,
+                    "effective_document_ids": list(result_set.effective_document_ids),
+                    "document_matches": document_matches,
+                    "document_match_count": result_set.document_match_count,
+                    "node_candidate_count": len(result_set.ordered_node_hits),
+                    "exposed_node_count": result_set.exposed_node_count,
                     "visible_hits": visible_hits,
                     "total_hits": result_set.total_hits,
                 }
@@ -1125,25 +1177,30 @@ class SearchResultSet(FrozenStateModel):
     query: str = Field(min_length=1, max_length=1000)
     objective: str = Field(min_length=1, max_length=240)
     scope_fingerprint: str = Field(min_length=1, max_length=160)
+    effective_document_ids: tuple[str, ...] = ()
     mode_used: str = Field(min_length=1, max_length=80)
     warnings: tuple[Mapping[str, Any], ...] = ()
     diagnostics: Mapping[str, Any] = Field(default_factory=dict)
-    ordered_document_hits: tuple[Mapping[str, Any], ...] = ()
+    document_matches: tuple[Mapping[str, Any], ...] = ()
     ordered_node_hits: tuple[Mapping[str, Any], ...] = ()
     visible_page_size: int = Field(ge=0)
+    exposed_node_count: int = Field(default=0, ge=0)
 
     @property
     def total_hits(self) -> int:
-        return len(self.ordered_document_hits) + len(self.ordered_node_hits)
+        return len(self.ordered_node_hits)
+
+    @property
+    def document_match_count(self) -> int:
+        return len(self.document_matches)
 
     def visible_hits(self) -> list[dict[str, Any]]:
-        values = [*self.ordered_document_hits, *self.ordered_node_hits]
-        return [dict(item) for item in values[: self.visible_page_size]]
+        return [dict(item) for item in self.ordered_node_hits[: self.visible_page_size]]
 
     def hits_after(self, position: int, page_size: int) -> tuple[list[dict[str, Any]], int | None]:
         if position < 0 or page_size <= 0:
             raise ValueError("position and page_size must be positive")
-        values = [*self.ordered_document_hits, *self.ordered_node_hits]
+        values = self.ordered_node_hits
         page = [dict(item) for item in values[position : position + page_size]]
         next_position = position + len(page)
         return page, next_position if next_position < len(values) else None

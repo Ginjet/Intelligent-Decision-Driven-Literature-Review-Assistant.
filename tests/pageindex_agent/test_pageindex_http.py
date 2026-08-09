@@ -32,6 +32,21 @@ def test_search_injects_frozen_scope_and_parses_batch():
     assert refs == [{"doc_id": "doc_1", "document_revision": REVISION}]
 
 
+def test_search_body_contains_exact_effective_subset():
+    observed = []
+
+    def handler(request):
+        observed.append(json.loads(request.content))
+        return httpx.Response(200, json={"node_hits": [], "document_hits": [], "warnings": [], "visible_top_k": 0})
+
+    client = PageIndexHTTPClient("http://test", client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"))
+    client.research_view().search("q", ["doc_2", "doc_1"])
+
+    assert observed[0]["doc_ids"] == ["doc_2", "doc_1"]
+    assert observed[0]["query"] == "q"
+    assert observed[0]["levels"] == ["document", "section", "node"]
+
+
 def test_stale_top_level_error_is_not_retried():
     calls = 0
 
