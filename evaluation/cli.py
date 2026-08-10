@@ -231,49 +231,38 @@ def _prepare_collect_args(args: argparse.Namespace) -> tuple[Any, str, str, RunM
     return cases, dataset_sha256, corpus_sha256, manifest, run_dir
 
 
-def _upload_corpus(
+def _prepare_and_upload_corpus(
     corpus: SharedCorpus,
     isolation: IsolatedServices,
     args: argparse.Namespace,
 ) -> list[str]:
-    """Upload the manifest PDFs once and record the doc map for reuse."""
-    from pageindex_agent.infrastructure.pageindex_http import PageIndexHTTPClient
+    """Parse PDFs serially and upload each one for enhancement immediately."""
 
     from .dataset import _load_json
+    from .mineru_service import run_corpus_pipeline
 
+    batch_out = os.environ.get("PAGEINDEX_MINERU_BATCH_ROOT", "").strip()
+    if not batch_out:
+        raise EvaluationError("PAGEINDEX_MINERU_BATCH_ROOT is not configured.")
     manifest = _load_json(args.manifest)
     corpus_root = Path(args.corpus_root)
-    client = PageIndexHTTPClient(isolation.backend_url, timeout_seconds=3600)
-    entries = [
-        entry
-        for entry in manifest.get("corpus", [])
-        if isinstance(entry, dict) and entry.get("source_file")
-    ]
-
-    def upload_one(entry: dict[str, Any]) -> tuple[str, str]:
-        source_file = str(entry.get("source_file", ""))
-        path = corpus_root / source_file
-        descriptor = client.upload_document(
-            path.name,
-            path.read_bytes(),
-            mode="auto",
-        )
-        return source_file.replace("\\", "/"), descriptor.doc_id
-
-    try:
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=len(entries) or 1) as pool:
-            results = list(pool.map(upload_one, entries))
-    finally:
-        client.close()
-    doc_map = dict(results)
-    doc_ids = [
-        doc_map[str(entry.get("source_file", "")).replace("\\", "/")]
-        for entry in entries
-    ]
+    entries: list[tuple[str, Path]] = []
+    for entry in manifest.get("corpus", []):
+        if isinstance(entry, dict) and entry.get("source_file"):
+            source_file = str(entry["source_file"])
+            entries.append((source_file, corpus_root / source_file))
+    if not entries:
+        raise EvaluationError("Corpus manifest declares no PDF files.")
+    doc_map = run_corpus_pipeline(
+        entries,
+        Path(batch_out).parent,
+        isolation.backend_url,
+    )
     corpus.save_state(doc_map)
-    return doc_ids
+    return [
+        doc_map[source_file.replace("\\", "/")]
+        for source_file, _pdf in entries
+    ]
 
 
 def _reuse_corpus(
@@ -318,27 +307,6 @@ def _isolation_ports(
     }
 
 
-def _prepare_mineru_batch_cache(args: argparse.Namespace) -> None:
-    """Run one persistent MinerU service serially over the corpus."""
-
-    from .dataset import _load_json
-    from .mineru_service import run_mineru_serial
-
-    batch_out = os.environ.get("PAGEINDEX_MINERU_BATCH_ROOT", "").strip()
-    if not batch_out:
-        raise EvaluationError("PAGEINDEX_MINERU_BATCH_ROOT is not configured.")
-    manifest = _load_json(args.manifest)
-    corpus_root = Path(args.corpus_root)
-    pdf_paths = [
-        corpus_root / str(entry.get("source_file", ""))
-        for entry in manifest.get("corpus", [])
-        if isinstance(entry, dict) and entry.get("source_file")
-    ]
-    if not pdf_paths:
-        raise EvaluationError("Corpus manifest declares no PDF files.")
-    run_mineru_serial(pdf_paths, Path(batch_out).parent)
-
-
 def _ensure_corpus(
     corpus: SharedCorpus,
     args: argparse.Namespace,
@@ -354,7 +322,6 @@ def _ensure_corpus(
             reuse = corpus.reusable()
             if not reuse:
                 corpus.clear_workspace()
-                _prepare_mineru_batch_cache(args)
             isolation = IsolatedServices(
                 run_id=manifest.run_id,
                 agent_config_path=args.agent_config,
@@ -375,7 +342,11 @@ def _ensure_corpus(
                         "rebuild."
                     ) from exc
                 return isolation, scope_doc_ids
-            return isolation, _upload_corpus(corpus, isolation, args)
+            return isolation, _prepare_and_upload_corpus(
+                corpus,
+                isolation,
+                args,
+            )
     except Exception:
         if isolation is not None:
             isolation.close()

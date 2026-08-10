@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from urllib.error import URLError
@@ -74,6 +76,43 @@ def _wait_for_mineru_health(base_url: str, timeout_seconds: float = 60.0) -> Non
     )
 
 
+def _parse_one(
+    base_url: str,
+    staged: Path,
+    out_dir: Path,
+    digest: str,
+    short_stem: str,
+    backend: str,
+    env: dict[str, str],
+    retries: int,
+    retry_backoff_seconds: float,
+) -> tuple[bool, subprocess.CompletedProcess[str] | None]:
+    for attempt in range(retries + 1):
+        completed_run = _run_mineru(
+            [
+                "-p",
+                str(staged),
+                "-o",
+                str(out_dir),
+                "-b",
+                backend,
+                "--api-url",
+                base_url,
+            ],
+            env,
+        )
+        parsed_dir = out_dir / digest
+        short_dir = out_dir / short_stem
+        if not parsed_dir.exists() and short_dir.is_dir():
+            parsed_dir.parent.mkdir(parents=True, exist_ok=True)
+            short_dir.rename(parsed_dir)
+        if digest in _completed_outputs(out_dir, [digest]):
+            return True, completed_run
+        if attempt < retries:
+            time.sleep(retry_backoff_seconds * (attempt + 1))
+    return False, completed_run
+
+
 def run_mineru_serial(
     pdf_paths: Sequence[Path],
     batch_base: Path,
@@ -116,34 +155,22 @@ def run_mineru_serial(
         for digest, short_stem, _pdf, staged in entries:
             if digest in _completed_outputs(out_dir, [digest]):
                 continue
-            for attempt in range(retries + 1):
-                completed_run = _run_mineru(
-                    [
-                        "-p",
-                        str(staged),
-                        "-o",
-                        str(out_dir),
-                        "-b",
-                        backend,
-                        "--api-url",
-                        base_url,
-                    ],
-                    env,
+            ok, completed_run = _parse_one(
+                base_url,
+                staged,
+                out_dir,
+                digest,
+                short_stem,
+                backend,
+                env,
+                retries,
+                retry_backoff_seconds,
+            )
+            if not ok:
+                tail = "\n".join(completed_run.stderr.splitlines()[-40:])
+                raise MinerUServiceError(
+                    f"MinerU failed for {staged.name}; tail:\n{tail}"
                 )
-                parsed_dir = out_dir / digest
-                short_dir = out_dir / short_stem
-                if not parsed_dir.exists() and short_dir.is_dir():
-                    parsed_dir.parent.mkdir(parents=True, exist_ok=True)
-                    short_dir.rename(parsed_dir)
-                if digest in _completed_outputs(out_dir, [digest]):
-                    break
-                if attempt < retries:
-                    time.sleep(retry_backoff_seconds * (attempt + 1))
-                else:
-                    tail = "\n".join(completed_run.stderr.splitlines()[-40:])
-                    raise MinerUServiceError(
-                        f"MinerU failed for {staged.name}; tail:\n{tail}"
-                    )
     finally:
         server.stop()
 
@@ -157,4 +184,152 @@ def run_mineru_serial(
     return out_dir
 
 
-__all__ = ["MinerUServiceError", "run_mineru_serial"]
+def run_corpus_pipeline(
+    pdf_entries: Sequence[tuple[str, Path]],
+    batch_base: Path,
+    backend_url: str,
+    *,
+    backend: str = "pipeline",
+    retries: int = 2,
+    retry_backoff_seconds: float = 2.0,
+    enhance_workers: int = 4,
+) -> dict[str, str]:
+    """Parse PDFs serially and upload each as soon as its parse completes.
+
+    Returns ``{source_file: doc_id}``.  MinerU runs in one persistent service
+    while the backend enhances already-parsed documents concurrently.
+    """
+
+    batch_base = Path(batch_base)
+    input_dir = batch_base / "input"
+    out_dir = batch_base / "out"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    entries: list[tuple[str, Path, str, str, Path]] = []
+    for index, (source_file, pdf_path) in enumerate(pdf_entries, start=1):
+        pdf_path = Path(pdf_path)
+        digest = sha256_file(pdf_path).lower()
+        short_stem = f"p{index:02d}"
+        staged = input_dir / f"{short_stem}.pdf"
+        if not staged.exists() or staged.stat().st_size != pdf_path.stat().st_size:
+            shutil.copy2(pdf_path, staged)
+        entries.append((source_file, pdf_path, digest, short_stem, staged))
+
+    env = _mineru_environment()
+    task_queue: queue.Queue[tuple[str, Path] | None] = queue.Queue()
+    failures: list[tuple[str, str]] = []
+    failures_lock = threading.Lock()
+    doc_map: dict[str, str] = {}
+
+    from mineru.cli.api_client import LocalAPIServer
+
+    server = LocalAPIServer()
+    try:
+        base_url = server.start()
+        _wait_for_mineru_health(base_url)
+
+        def producer() -> None:
+            try:
+                for source_file, _pdf_path, digest, short_stem, staged in entries:
+                    if digest in _completed_outputs(out_dir, [digest]):
+                        task_queue.put((source_file, _pdf_path))
+                        continue
+                    try:
+                        ok, _completed_run = _parse_one(
+                            base_url,
+                            staged,
+                            out_dir,
+                            digest,
+                            short_stem,
+                            backend,
+                            env,
+                            retries,
+                            retry_backoff_seconds,
+                        )
+                    except Exception as exc:
+                        with failures_lock:
+                            failures.append((source_file, str(exc)[:1000]))
+                        continue
+                    if not ok:
+                        with failures_lock:
+                            failures.append((source_file, "MinerU parse failed"))
+                        continue
+                    task_queue.put((source_file, _pdf_path))
+            finally:
+                for _ in range(enhance_workers):
+                    task_queue.put(None)
+
+        def consumer(_worker_id: int) -> None:
+            from pageindex_agent.infrastructure.pageindex_http import (
+                PageIndexHTTPClient,
+            )
+
+            client = PageIndexHTTPClient(backend_url, timeout_seconds=3600)
+            try:
+                while True:
+                    item = task_queue.get()
+                    if item is None:
+                        break
+                    source_file, pdf_path = item
+                    last_error: Exception | None = None
+                    try:
+                        for attempt in range(retries + 1):
+                            try:
+                                descriptor = client.upload_document(
+                                    pdf_path.name,
+                                    pdf_path.read_bytes(),
+                                    mode="auto",
+                                )
+                                normalized = source_file.replace("\\", "/")
+                                with failures_lock:
+                                    doc_map[normalized] = descriptor.doc_id
+                                break
+                            except Exception as exc:
+                                last_error = exc
+                                if attempt < retries:
+                                    time.sleep(
+                                        retry_backoff_seconds * (attempt + 1)
+                                    )
+                        else:
+                            with failures_lock:
+                                failures.append(
+                                    (source_file, str(last_error)[:1000])
+                                )
+                    except Exception as exc:
+                        with failures_lock:
+                            failures.append((source_file, str(exc)[:1000]))
+            finally:
+                client.close()
+
+        producer_thread = threading.Thread(target=producer, daemon=True)
+        consumer_threads = [
+            threading.Thread(
+                target=consumer,
+                args=(worker_id,),
+                daemon=True,
+            )
+            for worker_id in range(enhance_workers)
+        ]
+        producer_thread.start()
+        for thread in consumer_threads:
+            thread.start()
+        producer_thread.join()
+        for thread in consumer_threads:
+            thread.join()
+    finally:
+        server.stop()
+
+    if failures:
+        summary = "; ".join(
+            f"{source_file}: {message}" for source_file, message in failures
+        )
+        raise MinerUServiceError(f"Corpus pipeline failures: {summary}")
+    return doc_map
+
+
+__all__ = [
+    "MinerUServiceError",
+    "run_corpus_pipeline",
+    "run_mineru_serial",
+]
