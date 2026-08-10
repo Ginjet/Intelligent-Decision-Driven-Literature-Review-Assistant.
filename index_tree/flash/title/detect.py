@@ -5,26 +5,10 @@ from __future__ import annotations
 from typing import Optional
 
 from ..model import (
-    _trim_unicode_ws,
-    left_aligned,
-    right_aligned,
-    center_aligned,
-    Rect,
-    last_span,
     heading_score,
-    Line,
-    last_line_of,
-    first_span_of,
-    block_text,
-    deaccented_text,
-    letter_count,
-    dominant_style_of,
-    info_weight,
-    is_upper_dominant,
     alignment_code,
-    Block,
 )
-from ..tokens import is_superscript_adjacent, clamp_value, enumerate_tokens, jenkins_hash, trie_prefix_match, set_case_fold, TrieConfig, build_trie, tokenize_block, _de_norm, BuiltTrie, is_word_token
+from ..tokens import tokenize_block, is_word_token
 
 from .scoring import (
     TitleCandidate,

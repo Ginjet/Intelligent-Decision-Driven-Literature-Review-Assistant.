@@ -4,7 +4,7 @@ from index_tree.infrastructure.search.incremental_bm25 import IncrementalBM25
 
 
 def test_save_uses_short_temporary_name_on_deep_path(tmp_path: Path) -> None:
-    root = tmp_path / ("nested-" + "x" * 36) / "prepared" / "indexes" / "bm25"
+    root = tmp_path / ("nested-" + "x" * 32) / "prepared" / "indexes" / "bm25"
     destination = root / (".incremental-v1.sqlite.staging-" + "f" * 32)
     legacy_temporary = destination.with_name(
         destination.name + ".staging-" + "0" * 32

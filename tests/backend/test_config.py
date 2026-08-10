@@ -73,14 +73,16 @@ pdf_parser = "native"
 def test_default_backend_config_uses_current_project_files(
     tmp_path: Path, monkeypatch
 ) -> None:
-    (tmp_path / "pageindex.toml").write_text(
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "backend.toml").write_text(
         """
 [pageindex.parser]
 pdf_parser = "native"
 """.strip(),
         encoding="utf-8",
     )
-    (tmp_path / ".env").write_text(
+    (tmp_path / ".env.local").write_text(
         "PAGEINDEX_PDF_PARSER=mineru\n",
         encoding="utf-8",
     )
@@ -129,6 +131,7 @@ def test_capability_environment_overrides_are_typed() -> None:
             "PAGEINDEX_EMBEDDING_DIMENSIONS": "768",
             "PAGEINDEX_EMBEDDING_TIMEOUT": "12.5",
             "PAGEINDEX_EMBEDDING_BATCH_SIZE": "8",
+            "PAGEINDEX_LLM_TIMEOUT": "240.5",
             "PAGEINDEX_FAISS_DEVICE": "cpu",
             "PAGEINDEX_RERANKER_PROVIDER": "none",
             "PAGEINDEX_RERANKER_REQUIRED": "false",
@@ -145,6 +148,7 @@ def test_capability_environment_overrides_are_typed() -> None:
     assert settings.embedding_dimensions == 768
     assert settings.embedding_timeout == 12.5
     assert settings.embedding_batch_size == 8
+    assert settings.llm_timeout == 240.5
     assert settings.reranker_provider == "none"
     assert settings.reranker_required is False
     assert settings.reranker_max_length == 512

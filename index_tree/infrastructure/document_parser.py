@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from pageindex_environment import environment_scope
+
 from ..config import BackendSettings, load_settings
 from ..domain.models import ParsedDocument, UploadedDocument
 from .assets import create_asset_staging
@@ -82,9 +84,15 @@ class BackendDocumentParser:
         self,
         settings: BackendSettings | Mapping[str, Any] | None = None,
         *,
+        environment: Mapping[str, str] | None = None,
         checkpoint_root: str | Path | None = None,
     ) -> None:
-        self.settings = load_settings(settings)
+        self.environment = None if environment is None else dict(environment)
+        self.settings = (
+            load_settings(settings)
+            if self.environment is None
+            else load_settings(settings, environ=self.environment)
+        )
         if isinstance(checkpoint_root, str) and not checkpoint_root.strip():
             raise ValueError("checkpoint_root must be a non-empty path")
         if checkpoint_root is not None and not isinstance(
@@ -104,12 +112,25 @@ class BackendDocumentParser:
         doc_id: str | None = None,
         assets_root: str | Path | None = None,
     ) -> ParsedDocument:
+        if self.environment is None:
+            return self._parse(upload, doc_id=doc_id, assets_root=assets_root)
+        with environment_scope(self.environment):
+            return self._parse(upload, doc_id=doc_id, assets_root=assets_root)
+
+    def _parse(
+        self,
+        upload: UploadedDocument,
+        *,
+        doc_id: str | None = None,
+        assets_root: str | Path | None = None,
+    ) -> ParsedDocument:
         if not isinstance(upload, UploadedDocument):
             raise TypeError("upload must be an UploadedDocument")
         document_type = _document_type(upload.filename)
         resolved_doc_id = doc_id or _UNBOUND_DOC_ID
         source_hash = _source_hash(upload.content)
         doc_name = _uploaded_name(upload.filename)
+        enrichment_enabled = bool(self.settings.model.strip())
 
         with tempfile.TemporaryDirectory(prefix="pageindex-parse-") as temp_dir:
             suffix = ".pdf" if document_type == "pdf" else ".md"
@@ -129,8 +150,8 @@ class BackendDocumentParser:
                         max_page_num_each_node=self.settings.max_page_num_each_node,
                         max_token_num_each_node=self.settings.max_token_num_each_node,
                         if_add_node_id="yes",
-                        if_add_node_summary="yes",
-                        if_add_doc_description="yes",
+                        if_add_node_summary="yes" if enrichment_enabled else "no",
+                        if_add_doc_description="yes" if enrichment_enabled else "no",
                         if_add_node_text="yes",
                         pdf_parser=self.settings.pdf_parser,
                         mineru_backend=self.settings.mineru_backend,
@@ -184,10 +205,10 @@ class BackendDocumentParser:
                     markdown_tree.md_to_tree(
                         md_path=str(source_path),
                         if_thinning=False,
-                        if_add_node_summary="yes",
+                        if_add_node_summary="yes" if enrichment_enabled else "no",
                         summary_token_threshold=200,
                         model=self.settings.model,
-                        if_add_doc_description="yes",
+                        if_add_doc_description="yes" if enrichment_enabled else "no",
                         if_add_node_text="yes",
                         if_add_node_id="yes",
                     )

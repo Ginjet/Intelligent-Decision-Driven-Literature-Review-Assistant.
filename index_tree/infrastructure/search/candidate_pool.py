@@ -298,10 +298,18 @@ class CandidateSearchRuntime:
         mode: str = "auto",
         rerank: bool = False,
         bm25_union_top_k: int = 0,
+        bm25_query: str | None = None,
     ) -> dict:
         if not isinstance(query, str) or not query.strip():
             raise CandidateSearchError(
                 "invalid_query", "query must be a non-empty string."
+            )
+        if bm25_query is not None and (
+            not isinstance(bm25_query, str) or not bm25_query.strip()
+        ):
+            raise CandidateSearchError(
+                "invalid_bm25_query",
+                "bm25_query must be a non-empty string when provided.",
             )
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
             raise CandidateSearchError(
@@ -366,6 +374,10 @@ class CandidateSearchRuntime:
 
         lexical_available = self._lexical_available()
         semantic_available = self._semantic_available()
+        semantic_query = query.strip()
+        lexical_query = (
+            bm25_query.strip() if bm25_query is not None else semantic_query
+        )
         warnings = []
         channel_results: dict[str, dict[str, list[dict]]] = {}
         union_diagnostics = (
@@ -385,7 +397,7 @@ class CandidateSearchRuntime:
 
         def search_lexical() -> dict[str, list[dict]]:
             return self.lexical.search_identity_hits(
-                query.strip(),
+                lexical_query,
                 levels=selected_levels,
                 doc_ids=doc_ids,
                 max_per_document=None,
@@ -397,7 +409,7 @@ class CandidateSearchRuntime:
                 or [1]
             )
             result = self.dense.search_text(
-                query.strip(),
+                semantic_query,
                 levels=selected_levels,
                 top_k=max(1, max_rows),
                 doc_ids=doc_ids,
@@ -598,7 +610,7 @@ class CandidateSearchRuntime:
                 original_hits = [dict(item) for item in node_hits]
                 try:
                     reranked_prefix = rerank_node_hits(
-                        query.strip(),
+                        semantic_query,
                         original_hits[:reranked_count],
                         self.rerank_registry,
                         self.reranker,
@@ -655,7 +667,7 @@ class CandidateSearchRuntime:
             diagnostics["reranker"] = reranker_diagnostics
 
         return {
-            "query": query.strip(),
+            "query": semantic_query,
             "mode_used": mode_used,
             "index_revision": _index_revision(
                 self.lexical if "bm25" in channel_results else None,

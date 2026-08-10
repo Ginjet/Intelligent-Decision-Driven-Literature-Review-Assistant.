@@ -4,18 +4,6 @@ body blocks. The resulting regions are used by classification and outline
 assembly to avoid treating captions or labeled content as ordinary headings.
 """
 
-import regex as regex_module  # Unicode \p{...} property classes.
-from typing import Optional
-
-from ..classification import FIGURE_KEYWORDS_TRIE, TABLE_KEYWORDS_TRIE, CHART_KEYWORDS_TRIE
-from ..model import (
-    Rect, rect_union, extend_top_to, extend_bottom_to, EMPTY_RECT, Bounded,
-    _trim_unicode_ws,
-    center_aligned, last_span, heading_score, reading_order_key, numbering_text, Line, last_line_of, first_span_of, dominant_style_of, info_weight, Block,
-)
-from ..stats import column_index_of
-from ..tokens import Token, TokenView, wrap_tokens, enumerate_tokens, last_token, trie_prefix_match, strip_leading_if_in, first_token, set_case_fold, TrieConfig, build_trie, tokenize_block, BuiltTrie, is_word_token
-
 from .caption_text import (
     PERIOD_CHARS,
     STRUCTURAL_NUMBER_RE,

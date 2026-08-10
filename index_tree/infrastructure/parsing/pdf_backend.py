@@ -220,8 +220,13 @@ def _run_mineru_backend(
 ):
     env = os.environ.copy()
     project_environment = load_project_environment()
+    for key in tuple(env):
+        if key.startswith("MINERU_") or key == "HF_TOKEN":
+            env.pop(key)
     for key, value in project_environment.items():
-        if key.startswith("MINERU_") and isinstance(value, str):
+        if (
+            key.startswith("MINERU_") or key == "HF_TOKEN"
+        ) and isinstance(value, str):
             env[key] = value
     # MinerU 3.4.2 treats an explicitly empty value as an invalid torch device.
     if not env.get("MINERU_DEVICE_MODE", "").strip():

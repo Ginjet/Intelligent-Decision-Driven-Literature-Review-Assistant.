@@ -1,43 +1,52 @@
-# Security Policy
+# 安全策略
 
-## Supported versions
+## 受支持版本
 
-Security fixes apply to the latest published release. Older snapshots and
-unmaintained forks may not receive fixes.
+安全修复只适用于最新发布版本。较旧快照和无人维护的派生版本可能不会获得修复。
 
-## Deployment boundary
+## 部署边界
 
-PageIndex Backend is a local FastAPI service and has no built-in authentication
-or authorization. Bind it to a loopback address such as `127.0.0.1` for local
-use. Do not expose it to an untrusted network without an authentication and TLS
-layer, appropriate network controls, and an independent review of the
-deployment.
+PageIndex 后端和 Agent 工作区网关都是本地 FastAPI 服务，两者都不内置身份验证或授权。
+本地使用时，应将两者绑定到 `127.0.0.1` 等回环地址。如果未部署身份验证和 TLS 层、合适的网络控制，
+且未对部署方案进行独立评审，就不得将任何一个服务暴露到不可信网络。
 
-The API can ingest documents and read evidence from its configured workspace.
-Treat source documents, workspace data, logs, model configuration, and
-credentials as sensitive according to your environment. Do not include real
-secrets or private documents in vulnerability reports.
+后端接口可以从已配置的工作区导入、替换、删除和读取文档。网关额外提供会话与范围管理、研究执行、
+研究轨迹导出、文档删除，以及按文档版本绑定的原始 PDF 访问。因此，即使后端本身仍处于私有网络，
+能够访问网关的进程也可以读取源材料并修改本地研究状态。
 
-The absence of built-in authentication on a loopback-only deployment is an
-explicit product boundary, not an authentication bypass. Reports about a
-remote deployment should describe the additional controls in front of the
-service and how the issue crosses those controls.
+应根据实际环境，将源文档、工作区数据、Agent 会话库、后端会话库、导出的研究轨迹、日志、模型配置和凭据
+全部视为敏感信息。后端会话库有意保存未脱敏的请求、响应、解析器提示词和 LLM 事件内容。
+漏洞报告中不得包含真实密钥或私有文档。
 
-## Reporting a vulnerability
+仅限回环部署不内置身份验证，是明确的产品边界，而不是身份验证绕过问题。针对远程部署的报告应说明服务前方
+部署了哪些额外控制，以及问题如何穿透这些控制。
 
-Contact the maintainers through a private channel provided by the repository
-host or distributor. Do not disclose a suspected vulnerability in a public
-issue, discussion, or merge request before a fix and disclosure plan are ready.
+## 模型提供方边界
 
-Include enough information to reproduce and assess the problem:
+已配置的模型和 embedding 端点属于独立信任边界。后端可能把文档派生文本发送给 embedding 服务或元数据增强模型。
+正式 Agent 会把用户问题、完整公开会话历史、解析后的指代语境，以及召回的文本或元数据发送到当前模型配置的
+Responses 端点。启用视觉的 GPT 配置还可能以图像附件方式发送渲染后的 PDF 页面或提取资产。
+当前配置中的 DeepSeek 仅支持文本。
 
-- affected version or commit;
-- operating system and relevant configuration;
-- affected endpoint or component;
-- minimal reproduction steps or a proof of concept using non-sensitive data;
-- expected and observed behavior;
-- potential impact and any known mitigations.
+只有当某项服务被允许接收源材料、用户问题和会话历史时，才能将提供方 `base_url` 指向它。
+公开工作区研究轨迹事件和导出的轨迹 JSON 只包含目的、工具、位置、证据数量和错误摘要，不包含模型内部推理。
+这种脱敏不会脱敏模型请求所需的证据，也不会脱敏后端会话数据库。
 
-Maintainers will use the private advisory to coordinate clarification,
-remediation, and disclosure. Avoid testing against systems or data you do not
-own or have explicit permission to assess.
+`store=false` 表示客户端不会主动发送 `store=true` 来选择存储；提供方一侧的提示词缓存、日志、滥用监控或保留策略
+仍受该提供方管理。应独立审查提供方策略和部署控制。
+
+## 报告漏洞
+
+请通过仓库托管方或发行方提供的私密渠道联系维护者。在修复和披露计划准备完成前，不得在公开 issue、讨论或合并请求中
+披露疑似漏洞。
+
+报告应包含足以复现和评估问题的信息：
+
+- 受影响的版本或提交；
+- 操作系统和相关配置；
+- 受影响的端点或组件；
+- 使用非敏感数据的最小复现步骤或概念验证；
+- 预期行为和观察到的行为；
+- 潜在影响和已知缓解措施。
+
+维护者会通过私密安全通知协调澄清、修复和披露。不要针对自己不拥有或未明确获准评估的系统或数据进行测试。

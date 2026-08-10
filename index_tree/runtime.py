@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
-from .config import BackendSettings, load_settings
+from .config import BackendSettings, load_project_environment, load_settings
 from .infrastructure.workspace_store import WorkspaceStore
 
 if TYPE_CHECKING:
@@ -53,6 +53,7 @@ class Runtime:
         workspace: str | Path,
         settings: BackendSettings | Mapping[str, Any] | None = None,
         *,
+        environment: Mapping[str, str] | None = None,
         workspace_store: "WorkspaceStore | None" = None,
         document_service: "DocumentService | None" = None,
         retrieval_service: "RetrievalService | None" = None,
@@ -64,7 +65,10 @@ class Runtime:
         if not isinstance(workspace, (str, Path)):
             raise TypeError("workspace must be a string or Path")
 
-        self.settings = load_settings(settings)
+        self.environment = (
+            load_project_environment() if environment is None else dict(environment)
+        )
+        self.settings = load_settings(settings, environ=self.environment)
         if workspace_store is not None and not isinstance(
             workspace_store, WorkspaceStore
         ):
@@ -117,6 +121,7 @@ class Runtime:
 
             parser = BackendDocumentParser(
                 self.settings,
+                environment=self.environment,
                 checkpoint_root=(
                     self.workspace / ".pageindex" / "parse-checkpoints"
                 ),

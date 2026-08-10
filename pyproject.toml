@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pageindex-backend"
-version = "0.1.0"
+version = "0.2.0"
 description = "Agent-facing PageIndex RAG backend"
 readme = "README.md"
 license = "MIT"
@@ -19,6 +19,8 @@ dependencies = [
     "mineru[pipeline]==3.4.2",
     "numpy>=2.0,<3",
     "openai==2.46.0",
+    "httpx>=0.28,<1",
+    "pydantic>=2.8,<3",
     "pymupdf==1.26.4",
     "PyPDF2==3.0.1",
     "pypdfium2==5.10.1",
@@ -32,6 +34,7 @@ dependencies = [
     "torch==2.11.0",
     "torchvision==0.26.0",
     "transformers==4.57.6",
+    "streamlit>=1.40,<2",
     "uvicorn[standard]>=0.34,<1",
 ]
 
@@ -40,35 +43,58 @@ pageindex-api = "index_tree.api.app:main"
 
 [tool.uv]
 package = true
+default-groups = ["dev", "evaluation"]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28,<1",
+    "playwright>=1.55,<2",
     "psutil>=7,<8",
     "pytest>=9.1.1,<10",
     "ruff>=0.11,<1",
 ]
 
+# Ragas evaluation, installed by default via `default-groups` below.
+# Never imported by production modules.
+# anthropic enables the Messages protocol (minimax-*, qwen3.*-max/plus);
+# openai+instructor cover Chat Completions and Responses protocols.
+# langchain-community must stay <0.4 because ragas 0.4.3 imports
+# langchain_community.chat_models.vertexai, removed in 0.4.x.
+evaluation = [
+    "ragas==0.4.3",
+    "anthropic>=0.39,<1",
+    "langchain-community>=0.3.20,<0.4",
+]
+
 [tool.hatch.build.targets.wheel]
-packages = ["index_tree"]
+packages = ["index_tree", "pageindex_agent", "pageindex_environment"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"pageindex.toml" = "pageindex.toml"
+"config/backend.toml" = "config/backend.toml"
+"config/agent.toml" = "config/agent.toml"
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "/.env.example",
+    "/.env.local.example",
     "/.python-version",
     "/LICENSE",
-    "/pageindex.toml",
+    "/config/backend.toml",
     "/README.md",
     "/SECURITY.md",
     "/THIRD_PARTY_NOTICES.md",
     "/docs/backend-api.md",
     "/docs/backend-environment.md",
     "/examples/backend_agent_client.py",
-    "/examples/react_agent",
     "/index_tree",
+    "/pageindex_agent",
+    "/pageindex_environment",
+    "/config/agent.toml",
+    "/scripts/start_pageindex_backend.ps1",
+    "/scripts/start_agent_workspace.ps1",
+    "/scripts/build_agent_workspace.ps1",
+    "/scripts/verify_agent_workspace.ps1",
+    "/scripts/build_agent_history_component.ps1",
+    "/scripts/capture_agent_ui.py",
+    "/scripts/prepare_agent_demo_data.py",
     "/uv.lock",
 ]
 

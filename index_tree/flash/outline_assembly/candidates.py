@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .style_context import StyleCluster
+
 from ..model import (
-    style_key, left_aligned, right_aligned, center_aligned, x_aligned, rect_union,
-    Rect, last_span, avg_char_width, raw_text_of_line, heading_score, numbering_text, numbering_value, numbering_kind,
-    reading_order_key, left_edge_key, _trim_unicode_ws, _round_half_up_to_int, Line, last_line_of, first_span_of, block_text, deaccented_text, letter_count, dominant_style_of, info_weight, dominant_font_size, is_upper_dominant, is_caps_heavy, alignment_code, Block,
+    heading_score, first_span_of, block_text, dominant_style_of, dominant_font_size, Block,
 )
-from ..stats import style_key as style_key_fn, column_index_of, tally_scripts, dominant_script_family, ScriptHistogram
+from ..stats import tally_scripts, dominant_script_family, ScriptHistogram
 from ..tokens import (
-    Token, TokenView, wrap_tokens, enumerate_tokens, last_token, trie_prefix_match, first_token, set_case_fold, TrieConfig, build_trie, tokenize_block, avg_char_width as avg_char_width_fn, trie_full_match, first_anchor_span, is_char_token, is_word_token,
+    is_char_token,
 )
 
 
@@ -243,7 +246,6 @@ def has_style_neighbor(style: "StyleCluster", other_heading_candidate: HeadingCa
     if style.secondary_slot is None:
         return False
     # SortedKeyList walk
-    target_key = (candidate_score, heading_order_key(other_heading_candidate))
     idx = style.secondary_slot.bisect_right(other_heading_candidate)
     for scan_index in range(idx, len(style.secondary_slot)):
         if fcheck(style.secondary_slot[scan_index]):

@@ -1,0 +1,338 @@
+# PageIndex Backend 配置文件。
+# 这里只保存可复现的行为配置；密钥、服务地址和机器差异放在 .env.local。
+# 配置区：文档增强、PDF 解析、BM25、向量检索、分层路由和重排。
+
+# 用途：声明统一配置文件的结构版本，供加载器选择并校验配置格式。
+# 可选值：仅 1；其他整数会被加载器拒绝。
+# 默认值：1。
+config_version = 1
+
+# ============================================================================
+# 文档增强
+# ============================================================================
+[pageindex.enrichment]
+
+# 用途：指定构建目录树、摘要和文档描述时调用的增强 LLM。
+# 可选值：空字符串（禁用 LLM 增强）或任意 OpenAI-compatible 模型标识。
+# 默认值：空字符串。
+model = "deepseek-v4-flash"
+
+# 用途：声明增强 LLM 的 provider 能力集合，用于选择 DeepSeek 原生兼容规则。
+# 可选值：auto（按模型名或地址识别）、deepseek 或 openai-compatible。
+# 默认值：auto。
+provider = "auto"
+
+# 用途：指定增强 LLM 的 API 根地址。
+# 可选值：空字符串（使用 provider 默认地址）或 HTTP(S) API 根地址。
+# 默认值：空字符串。
+base_url = "https://opencode.ai/zen/go/v1"
+
+# 用途：指定增强 LLM 使用的请求协议。
+# 可选值：responses（首选）或 chat_completions（兼容线路）。
+# 默认值：responses。
+wire_api = "responses"
+
+# 用途：为支持扩展思考参数的兼容服务设置 thinking 模式。
+# 可选值：空字符串、enabled 或 disabled。
+# 默认值：空字符串。
+thinking = ""
+
+# 用途：控制增强 LLM 在目录和摘要生成时投入的推理强度。
+# 可选值：空字符串或供应商支持的 low、medium、high、xhigh 等值。
+# 默认值：空字符串。
+reasoning_effort = "medium"
+
+# 用途：控制增强请求是否主动请求供应商启用可选的请求存储功能。
+# 可选值：true（主动启用）或 false（不主动启用）。
+# 默认值：false。
+store = false
+
+# 用途：限制每次增强模型请求的最长等待时间，避免上游异常导致无限等待。
+# 可选值：大于 0 的整数或小数秒数。
+# 默认值：300 秒。
+timeout = 300
+
+# 用途：指定从哪个环境变量读取增强 LLM 的 API Key。
+# 可选值：空字符串或任意环境变量名；当前使用 OPENAI_API_KEY。
+# 默认值：OPENAI_API_KEY。
+api_key_env = "OPENAI_API_KEY"
+
+# 用途：控制检测 PDF 是否含目录时读取的前置页数。
+# 可选值：大于 0 的整数页数。
+# 默认值：20 页。
+toc_check_page_num = 20
+
+# 用途：限制索引树单个节点覆盖的页数，避免节点范围过大。
+# 可选值：大于 0 的整数页数。
+# 默认值：10 页。
+max_page_num_each_node = 10
+
+# 用途：限制索引树单个节点容纳的文本 token 数。
+# 可选值：大于 0 的整数 token 数。
+# 默认值：20000 tokens。
+max_token_num_each_node = 20000
+
+# ============================================================================
+# PDF 解析
+# ============================================================================
+[pageindex.parser]
+
+# 用途：选择 PDF 的首选解析策略。
+# 可选值：native、mineru 或 auto（先 MinerU，失败后回退）。
+# 默认值：native。
+pdf_parser = "mineru"
+
+# 用途：选择 MinerU 首次解析 PDF 时使用的执行后端。
+# 可选值：pipeline 或 hybrid-engine。
+# 默认值：pipeline。
+mineru_backend = "pipeline"
+
+# 用途：指定首选 MinerU 后端失败后的内部重试方式。
+# 可选值：pipeline（重试流水线）或 none（不重试）。
+# 默认值：pipeline。
+mineru_fallback_backend = "pipeline"
+
+# 用途：指定 auto 模式下 MinerU 全部失败后的 PageIndex 备用解析器。
+# 可选值：仅 native。
+# 默认值：native。
+fallback_parser = "native"
+
+# 用途：控制 MinerU hybrid-engine 的混合批处理比例。
+# 可选值：大于 0 的整数；仅 hybrid-engine 使用。
+# 默认值：8。
+mineru_hybrid_batch_ratio = 8
+
+# 用途：选择将 MinerU 结果转换为 PageIndex 层次索引树的构建器。
+# 可选值：flash 或 legacy。
+# 默认值：flash。
+mineru_tree_builder = "flash"
+
+# ============================================================================
+# BM25 关键词检索
+# ============================================================================
+[pageindex.search.bm25]
+
+# 用途：选择 BM25 关键词索引和打分的实现方式。
+# 可选值：lucene 或 bm25s。
+# 默认值：lucene。
+method = "lucene"
+
+# 用途：控制词频增加对 BM25 得分的边际增益。
+# 可选值：大于等于 0 的数。
+# 默认值：1.5。
+k1 = 1.5
+
+# 用途：控制 BM25 对长短文档的归一化程度。
+# 可选值：0 至 1。
+# 默认值：0.75。
+b = 0.75
+
+# 用途：提高节点标题词在 BM25 文本中的重复权重。
+# 可选值：大于等于 0 的整数。
+# 默认值：3。
+title_weight = 3
+
+# 用途：提高完整标题路径词的重复权重。
+# 可选值：大于等于 0 的整数。
+# 默认值：2。
+title_path_weight = 2
+
+# 用途：设置正文和普通字段词的基础重复权重。
+# 可选值：大于等于 0 的整数。
+# 默认值：1。
+default_weight = 1
+
+# 用途：按用户请求的 top_k 扩大 BM25 内部候选池。
+# 可选值：大于 0 的整数倍数。
+# 默认值：5。
+candidate_multiplier = 5
+
+# 用途：设置 BM25 内部候选池的最小规模。
+# 可选值：大于 0 的整数。
+# 默认值：50。
+candidate_min = 50
+
+# 用途：控制不同 BM25 粒度结果做倒数排名融合时的平滑程度。
+# 可选值：大于 0 的整数。
+# 默认值：60。
+rrf_k = 60
+
+# 用途：限制单条 BM25 命中摘要的字符长度。
+# 可选值：大于 0 的整数字符数。
+# 默认值：1000 字符。
+snippet_max_chars = 1000
+
+# 用途：限制单条 BM25 摘要拼接的命中片段数。
+# 可选值：大于 0 的整数。
+# 默认值：2 个片段。
+snippet_max_fragments = 2
+
+# 用途：为 Semantic 候选池额外并入 BM25 结果。
+# 可选值：0（不并入）或正整数（追加 Top-N）。
+# 默认值：0。
+union_top_k = 0
+
+# 用途：控制 Semantic 通道不可用时是否回退到 BM25。
+# 可选值：true（允许回退）或 false（直接报告不可用）。
+# 默认值：true。
+fallback_enabled = true
+
+# ============================================================================
+# 向量检索
+# ============================================================================
+[pageindex.search.embedding]
+
+# 用途：选择查询和节点向量的生成后端。
+# 可选值：ollama、none、openai-compatible 或 huggingface。
+# 默认值：ollama。
+provider = "ollama"
+
+# 用途：指定 Embedding 提供方实际加载或调用的向量模型。
+# 可选值：提供方支持的非空模型名；provider=none 时可为空。
+# 默认值：qwen3-embedding:0.6b。
+model = "qwen3-embedding:0.6b"
+
+# 用途：指定 Embedding 服务地址。
+# 可选值：空字符串或 HTTP(S) 服务地址。
+# 默认值：空字符串。
+endpoint = ""
+
+# 用途：指定 Embedding 提供方读取服务鉴权凭据的环境变量。
+# 可选值：空字符串或保存凭据的环境变量名。
+# 默认值：空字符串。
+credential_env = ""
+
+# 用途：声明 Embedding 模型输出的向量维度，用于创建和校验 FAISS 索引。
+# 可选值：大于 0 的整数，且必须与模型实际维度一致。
+# 默认值：1024。
+dimensions = 1024
+
+# 用途：限制单次 Embedding 服务请求的最长等待时间。
+# 可选值：大于 0 的整数或小数秒数。
+# 默认值：30 秒。
+timeout = 30
+
+# 用途：控制一次发送给 Embedding 模型的文本条数。
+# 可选值：大于 0 的整数。
+# 默认值：16 条。
+batch_size = 16
+
+# 用途：为用户查询添加检索任务指令，使查询向量更适合证据召回。
+# 可选值：ollama 使用非空文本；其他 provider 可为空。
+# 默认值：Given a user question, retrieve relevant documents or sections that provide evidence for answering it.
+query_instruction = "Given a user question, retrieve relevant documents or sections that provide evidence for answering it."
+
+# 用途：选择 FAISS 向量检索运行设备。
+# 可选值：cpu、gpu 或 auto。
+# 默认值：cpu。
+faiss_device = "cpu"
+
+# ============================================================================
+# 分层检索与候选路由
+# ============================================================================
+[pageindex.search.routing]
+
+# 用途：限制文档层检索保留的候选数。
+# 可选值：0 或正整数。
+# 默认值：20。
+document_candidates = 20
+
+# 用途：限制章节分支层保留的候选数。
+# 可选值：0 或正整数。
+# 默认值：30。
+branch_candidates = 30
+
+# 用途：限制不经过分支展开而直接召回的叶节点数量。
+# 可选值：0 或正整数。
+# 默认值：40。
+direct_leaf_candidates = 40
+
+# 用途：限制向量检索直接召回的叶节点数量。
+# 可选值：0 或正整数。
+# 默认值：40。
+semantic_leaf_candidates = 40
+
+# 用途：限制从命中分支展开并路由后保留的叶节点数量。
+# 可选值：0 或正整数。
+# 默认值：40。
+routed_leaf_candidates = 40
+
+# 用途：限制每个命中分支可展开检查的后代节点总数。
+# 可选值：大于 0 的整数。
+# 默认值：50。
+branch_descendant_limit = 50
+
+# 用途：限制分支命中后沿索引树向下展开的层数。
+# 可选值：0 或正整数。
+# 默认值：4。
+branch_max_depth = 4
+
+# 用途：对更深层的路由候选施加分数衰减。
+# 可选值：0 至 1。
+# 默认值：0.85。
+depth_decay = 0.85
+
+# 用途：为文档层命中增加融合先验。
+# 可选值：大于等于 0 的数。
+# 默认值：0.0。
+document_prior = 0.0
+
+# 用途：控制多通道结果做 RRF 融合时的平滑程度。
+# 可选值：大于 0 的整数。
+# 默认值：60。
+fusion_rrf_k = 60
+
+# ============================================================================
+# 本地重排
+# ============================================================================
+[pageindex.search.reranker]
+
+# 用途：选择候选段落的重排后端。
+# 可选值：huggingface 或 none。
+# 默认值：huggingface。
+provider = "huggingface"
+
+# 用途：指定重排后端加载的 Hugging Face 模型或本地模型目录。
+# 可选值：非空模型 ID 或本地模型路径；provider=none 时可为空。
+# 默认值：Qwen/Qwen3-Reranker-0.6B。
+model = "Qwen/Qwen3-Reranker-0.6B"
+
+# 用途：固定重排模型版本，避免上游更新导致排序结果漂移。
+# 可选值：非空分支、标签或提交哈希；provider=none 时可为空。
+# 默认值：e61197ed45024b0ed8a2d74b80b4d909f1255473。
+revision = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+
+# 用途：告诉重排模型应按什么证据标准判断查询与候选段落的相关性。
+# 可选值：任意非空文本；required=true 时必填。
+# 默认值：Given a user question, rank passages that provide direct evidence for answering it or determining that it is unsupported or unanswerable. Prefer direct evidence over passages that are merely topically related.
+instruction = "Given a user question, rank passages that provide direct evidence for answering it or determining that it is unsupported or unanswerable. Prefer direct evidence over passages that are merely topically related."
+
+# 用途：限制重排模型对单个查询与段落组合处理的最大 token 长度。
+# 可选值：大于 0 的整数 token 数。
+# 默认值：1024 tokens。
+max_length = 1024
+
+# 用途：控制重排推理批次大小。
+# 可选值：大于 0 的整数。
+# 默认值：4。
+batch_size = 4
+
+# 用途：选择重排模型权重和计算使用的数值精度。
+# 可选值：auto、float16/fp16、float32/fp32 或 bfloat16/bf16。
+# 默认值：auto。
+dtype = "auto"
+
+# 用途：限制送入重排模型的最大候选数量。
+# 可选值：大于 0 的整数。
+# 默认值：40。
+candidates = 40
+
+# 用途：决定后端启动时是否把重排模型可用性作为硬性条件。
+# 可选值：true（必须成功预加载）或 false（允许不可用）。
+# 默认值：true。
+required = true
+
+# 用途：决定重排失败时能否返回未重排的降级结果。
+# 可选值：true（允许降级）或 false（要求完整质量路径）。
+# 默认值：false。
+allow_degraded = false

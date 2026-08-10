@@ -12,12 +12,7 @@ from ..model import (
     right_aligned,
     center_aligned,
     x_centers_close,
-    to_number,
     Rect,
-    append_span,
-    avg_char_width,
-    Line,
-    info_weight,
 )
 from ..stats import column_index_of, PageStats, compute_page_stats
 

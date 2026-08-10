@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from dotenv import dotenv_values
+from pageindex_environment import load_environment
 
 
 DEFAULT_RERANKER_MODEL = "Qwen/Qwen3-Reranker-0.6B"
@@ -19,19 +19,25 @@ DEFAULT_RERANKER_INSTRUCTION = (
     "Prefer direct evidence over passages that are merely topically related."
 )
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG_PATH = PROJECT_ROOT / "pageindex.toml"
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "backend.toml"
 
 
 def _environment_anchor() -> Path:
-    candidate = Path.cwd() / "pageindex.toml"
-    if candidate.is_file() or candidate.with_name(".env").is_file():
+    candidate = Path.cwd() / "config" / "backend.toml"
+    if candidate.is_file() or (Path.cwd() / ".env.local").is_file():
         return candidate
+    legacy = Path.cwd() / "pageindex.toml"
+    if legacy.is_file() or legacy.with_name(".env").is_file():
+        return legacy
     return DEFAULT_CONFIG_PATH
 
 
 def _default_config_path() -> Path:
-    candidate = Path.cwd() / "pageindex.toml"
-    return candidate if candidate.is_file() else DEFAULT_CONFIG_PATH
+    candidate = Path.cwd() / "config" / "backend.toml"
+    if candidate.is_file():
+        return candidate
+    legacy = Path.cwd() / "pageindex.toml"
+    return legacy if legacy.is_file() else DEFAULT_CONFIG_PATH
 
 
 def load_project_environment(
@@ -39,27 +45,16 @@ def load_project_environment(
     config_path: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Load the shared dotenv file, then overlay the process environment."""
+    """Load the selected project environment as one immutable-by-convention snapshot."""
 
-    if environ is not None:
-        return dict(environ)
     source = _environment_anchor() if config_path is None else Path(config_path)
-    environment: dict[str, str] = {}
-    env_path = source.resolve().with_name(".env")
-    if env_path.is_file():
-        try:
-            parsed = dotenv_values(env_path, interpolate=False)
-        except (OSError, UnicodeError) as exc:
-            raise ValueError(f"Could not load environment file: {env_path}") from exc
-        environment.update(
-            {
-                key: value
-                for key, value in parsed.items()
-                if isinstance(key, str) and isinstance(value, str)
-            }
-        )
-    environment.update(os.environ)
-    return environment
+    local_env = Path.cwd() / ".env.local"
+    if config_path is None and local_env.is_file():
+        source = local_env
+    try:
+        return load_environment(anchor=source, environ=environ)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _resolve_config_path(
@@ -111,11 +106,13 @@ def _flatten_pageindex_config(values: Mapping[str, Any]) -> dict[str, Any]:
     section_prefixes = {
         "enrichment": {
             "model": "model",
+            "provider": "llm_provider",
             "base_url": "llm_base_url",
             "wire_api": "llm_wire_api",
             "reasoning_effort": "llm_reasoning_effort",
             "thinking": "llm_thinking",
             "store": "llm_store",
+            "timeout": "llm_timeout",
             "api_key_env": "llm_api_key_env",
             "toc_check_page_num": "toc_check_page_num",
             "max_page_num_each_node": "max_page_num_each_node",
@@ -336,11 +333,13 @@ def _validate_search_values(values: dict[str, Any]) -> None:
 @dataclass(frozen=True, slots=True)
 class BackendSettings:
     model: str = ""
+    llm_provider: str = "auto"
     llm_base_url: str = ""
-    llm_wire_api: str = "chat_completions"
+    llm_wire_api: str = "responses"
     llm_reasoning_effort: str = ""
     llm_thinking: str = ""
     llm_store: bool = False
+    llm_timeout: float = 300
     llm_api_key_env: str = "OPENAI_API_KEY"
     toc_check_page_num: int = 20
     max_page_num_each_node: int = 10
@@ -407,18 +406,33 @@ class BackendSettings:
         values["model"] = _require_string(values, "model")
         for key in (
             "llm_base_url",
+            "llm_provider",
             "llm_wire_api",
             "llm_reasoning_effort",
             "llm_thinking",
             "llm_api_key_env",
         ):
             values[key] = _require_string(values, key)
-        if values["llm_wire_api"] != "chat_completions":
-            raise ValueError("llm_wire_api must be 'chat_completions'")
+        values["llm_provider"] = values["llm_provider"].casefold()
+        if values["llm_provider"] not in {
+            "auto",
+            "deepseek",
+            "openai-compatible",
+        }:
+            raise ValueError(
+                "llm_provider must be one of ['auto', 'deepseek', 'openai-compatible']"
+            )
+        if values["llm_wire_api"] not in {"chat_completions", "responses"}:
+            raise ValueError(
+                "llm_wire_api must be 'chat_completions' or 'responses'"
+            )
         values["llm_thinking"] = values["llm_thinking"].casefold()
         if values["llm_thinking"] not in {"", "enabled", "disabled"}:
             raise ValueError("llm_thinking must be empty, 'enabled', or 'disabled'")
         _require_bool(values, "llm_store")
+        _require_number(values, "llm_timeout", minimum=0)
+        if values["llm_timeout"] == 0:
+            raise ValueError("llm_timeout must be positive")
         values["mineru_tree_builder"] = _require_string(
             values, "mineru_tree_builder"
         ).casefold()
@@ -448,11 +462,13 @@ class BackendSettings:
 
 _BACKEND_ENV_KEYS = {
     "model": ("PAGEINDEX_LLM_MODEL", "str"),
+    "llm_provider": ("PAGEINDEX_LLM_PROVIDER", "str"),
     "llm_base_url": ("PAGEINDEX_LLM_BASE_URL", "str"),
     "llm_wire_api": ("PAGEINDEX_LLM_WIRE_API", "str"),
     "llm_reasoning_effort": ("PAGEINDEX_LLM_REASONING_EFFORT", "str"),
     "llm_thinking": ("PAGEINDEX_LLM_THINKING", "str"),
     "llm_store": ("PAGEINDEX_LLM_STORE", "bool"),
+    "llm_timeout": ("PAGEINDEX_LLM_TIMEOUT", "float"),
     "llm_api_key_env": ("PAGEINDEX_LLM_API_KEY_ENV", "str"),
     "pdf_parser": ("PAGEINDEX_PDF_PARSER", "str"),
     "mineru_backend": ("PAGEINDEX_MINERU_BACKEND", "str"),
@@ -504,12 +520,12 @@ def load_settings(
     environ: Mapping[str, str] | None = None,
 ) -> BackendSettings:
     defaults = BackendSettings().to_dict()
-    initial_environment = load_project_environment(environ=environ)
-    config_path = _resolve_config_path(default_path, initial_environment)
-    environment = load_project_environment(
-        config_path=config_path,
+    initial_environment = load_project_environment(
+        config_path=default_path,
         environ=environ,
     )
+    config_path = _resolve_config_path(default_path, initial_environment)
+    environment = initial_environment
     if config_path.suffix.casefold() in {".yaml", ".yml"}:
         configured = _load_yaml(config_path)
     else:

@@ -1,0 +1,1116 @@
+"""One synchronous LangGraph for a single autonomous evidence-bounded turn."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from pydantic import ValidationError
+
+from ..domain import AnswerBlockRecord, CitationSnapshot, TurnRequest, TurnResult
+from ..model_contracts import ModelStepInput, ModelToolOutput
+from ..ports import ModelTurnSession, PageIndexResearchView, ProgressCallback, ProgressEvent
+from ..trace import record_agent_event
+from ..diagnostics import log_exception, log_terminal_submission
+from .contracts import RequestClarificationArguments, SubmitAnswerArguments, ToolResult
+from .checkpoint import RecoveryContext
+from .state import (
+    CitationRegistry,
+    ResearchContext,
+    ResearchContractError,
+    TerminalSubmissionExhausted,
+    TerminalValidationError,
+    derive_research_status,
+    normalize_answer_evidence,
+)
+from .tools import ResearchTools
+
+
+_MAX_MODEL_CORRECTION_ATTEMPTS = 3
+
+
+def _safe_validation_details(error: ValidationError, *, stage: str) -> dict[str, Any]:
+    """Expose every schema violation without echoing model-supplied values."""
+
+    errors: list[dict[str, Any]] = []
+    for item in error.errors(include_input=False, include_context=False, include_url=False):
+        location = item.get("loc", ())
+        path = [part if isinstance(part, (str, int)) else str(part) for part in location] if isinstance(location, tuple) else []
+        errors.append(
+            {
+                "type": str(item.get("type", "validation_error")),
+                "path": path,
+                "message": str(item.get("msg", "Invalid value."))[:500],
+            }
+        )
+    return {
+        "code": "invalid_terminal_submission",
+        "stage": stage,
+        "errors": errors or [{"type": "validation_error", "path": [], "message": "Invalid terminal submission."}],
+    }
+
+
+def _safe_contract_details(code: str, message: str, *, stage: str) -> dict[str, Any]:
+    return {
+        "code": code,
+        "stage": stage,
+        "errors": [{"type": code, "path": [], "message": message[:500]}],
+    }
+
+
+def _emit(
+    progress: ProgressCallback,
+    kind: str,
+    message: str,
+    *,
+    tool_name: str | None = None,
+    objective: str | None = None,
+    locator: Mapping[str, Any] | None = None,
+    effect: Mapping[str, Any] | None = None,
+    handle_kinds: tuple[str, ...] = (),
+    observation_count: int = 0,
+    budget: Mapping[str, Any] | None = None,
+    error_code: str | None = None,
+    retryable: bool | None = None,
+) -> None:
+    progress(
+        ProgressEvent(
+            kind=kind,
+            message=message,
+            tool_name=tool_name,
+            objective=objective,
+            locator=locator,
+            effect=effect,
+            handle_kinds=handle_kinds,
+            observation_count=observation_count,
+            budget=budget,
+            error_code=error_code,
+            retryable=retryable,
+        )
+    )
+
+
+def _event_objective(arguments: Mapping[str, Any]) -> str | None:
+    value = arguments.get("objective")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return " ".join(value.split())[:240]
+
+
+def _public_locator(
+    context: ResearchContext,
+    *,
+    arguments: Mapping[str, Any] | None = None,
+    result: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Project document coordinates without exposing handles, node IDs, or text."""
+
+    refs: list[Mapping[str, Any]] = []
+    source_kinds: list[str] = []
+    if arguments is not None:
+        handles = arguments.get("handles")
+        if isinstance(handles, list):
+            try:
+                refs.extend(record.ref for record in context.handles.resolve_many(handles))
+            except Exception:
+                pass
+        direct = {
+            key: arguments[key]
+            for key in ("doc_id", "physical_page", "start_line", "end_line", "asset_id")
+            if arguments.get(key) is not None
+        }
+        if direct:
+            refs.append(direct)
+    if result is not None:
+        observations = result.get("observations")
+        if isinstance(observations, list):
+            for observation in observations[:16]:
+                if not isinstance(observation, Mapping):
+                    continue
+                source_ref = observation.get("source_ref")
+                if isinstance(source_ref, Mapping):
+                    refs.append(source_ref)
+                source_kind = observation.get("source_kind")
+                if isinstance(source_kind, str) and source_kind not in source_kinds:
+                    source_kinds.append(source_kind)
+        handles = result.get("handles")
+        if isinstance(handles, list):
+            for handle in handles[:16]:
+                if isinstance(handle, Mapping) and isinstance(handle.get("ref"), Mapping):
+                    refs.append(handle["ref"])
+
+    documents: list[str] = []
+    pages: list[int] = []
+    line_ranges: list[dict[str, int]] = []
+    for ref in refs:
+        doc_id = ref.get("doc_id")
+        if isinstance(doc_id, str):
+            name = context.document_name(doc_id)
+            if name not in documents:
+                documents.append(name)
+        page = ref.get("physical_page")
+        if isinstance(page, int) and page > 0 and page not in pages:
+            pages.append(page)
+        start_line = ref.get("start_line")
+        end_line = ref.get("end_line")
+        if isinstance(start_line, int) and isinstance(end_line, int) and start_line > 0 and end_line >= start_line:
+            line_range = {"start": start_line, "end": end_line}
+            if line_range not in line_ranges:
+                line_ranges.append(line_range)
+
+    locator: dict[str, Any] = {}
+    if documents:
+        locator["documents"] = documents[:3]
+    if pages:
+        locator["pages"] = sorted(pages)[:8]
+    if line_ranges:
+        locator["lineRanges"] = line_ranges[:8]
+    if source_kinds:
+        locator["sourceKinds"] = source_kinds[:4]
+    return locator or None
+
+
+def _locator_suffix(locator: Mapping[str, Any] | None) -> str:
+    if not locator:
+        return ""
+    parts: list[str] = []
+    documents = locator.get("documents")
+    if isinstance(documents, list) and documents:
+        parts.append(str(documents[0]))
+    pages = locator.get("pages")
+    if isinstance(pages, list) and pages:
+        parts.append("第 " + ", ".join(str(item) for item in pages[:3]) + " 页")
+    ranges = locator.get("lineRanges")
+    if isinstance(ranges, list) and ranges:
+        first = ranges[0]
+        if isinstance(first, Mapping):
+            parts.append(f"第 {first.get('start')}-{first.get('end')} 行")
+    return f"（{' · '.join(parts)}）" if parts else ""
+
+
+def _tool_start_message(name: str, objective: str | None = None, locator: Mapping[str, Any] | None = None) -> str:
+    labels = {
+        "search": "正在查找",
+        "continue_result": "正在展开检索结果",
+        "inspect": "正在梳理文档结构",
+        "read_text": "正在读取原文",
+        "locate_page": "正在定位页面",
+        "view_page": "正在查看页面视觉信息",
+        "view_asset": "正在查看图像或表格",
+        "manage_research_ledger": "正在整理研究问题清单",
+        "record_visual_findings": "正在整理视觉发现",
+    }
+    label = labels.get(name, "正在执行研究步骤")
+    if objective:
+        return f"{label}：{objective}{_locator_suffix(locator)}"
+    return {
+        "search": "正在发现相关文档位置",
+        "inspect": "正在检查文档导航信息",
+        "read_text": "正在读取原文证据",
+        "locate_page": "正在定位物理页面",
+        "view_page": "正在读取页面视觉证据",
+        "view_asset": "正在读取图像或表格视觉证据",
+    }.get(name, "正在执行研究步骤")
+
+
+def _tool_result_message(observation_count: int, effect: Mapping[str, Any], error_code: str | None) -> str:
+    if observation_count:
+        return f"已获得 {observation_count} 条可引用证据"
+    if any(isinstance(effect.get(key), int) and effect.get(key, 0) > 0 for key in ("new_navigation", "new_actionable_handles")):
+        return "已定位到新的文档位置，准备继续读取"
+    if error_code:
+        return "这一步没有成功，研究路径将根据错误调整"
+    if effect:
+        return "研究动作已处理，正在评估下一步"
+    return "这一步没有获得新进展，正在重新判断"
+
+
+def _budget_result(objective: str, code: str, message: str) -> dict[str, Any]:
+    return ToolResult(
+        objective=objective,
+        status="blocked",
+        error={"code": code, "message": message, "retryable": False},
+    ).model_dump(mode="json")
+
+
+class ResearchTurnRunner:
+    def __init__(
+        self,
+        view: PageIndexResearchView,
+        session_factory: Callable[[], ModelTurnSession],
+        *,
+        max_actions: int | None = None,
+        max_no_progress_actions: int | None = None,
+        max_visual_actions: int | None = None,
+        max_tool_calls: int | None = None,
+        max_vision_calls: int | None = None,
+    ) -> None:
+        self.view = view
+        self.session_factory = session_factory
+        self.max_actions = max_tool_calls if max_tool_calls is not None else max_actions
+        self.max_no_progress_actions = max_no_progress_actions
+        self.max_visual_actions = max_vision_calls if max_vision_calls is not None else max_visual_actions
+
+    def run(
+        self,
+        request: TurnRequest,
+        progress: ProgressCallback | None = None,
+        *,
+        restored_context: ResearchContext | None = None,
+        recovery_context: RecoveryContext | Mapping[str, Any] | None = None,
+        hooks: Any | None = None,
+    ) -> TurnResult:
+        try:
+            session = self.session_factory()
+            if callable(getattr(session, "next_step", None)):
+                return self._run_function_loop(
+                    request,
+                    progress,
+                    session,
+                    restored_context=restored_context,
+                    recovery_context=recovery_context,
+                    hooks=hooks,
+                )
+            raise ResearchContractError(
+                "invalid_model_output",
+                "The active model session must implement the native function-call protocol.",
+                status="error",
+            )
+        except Exception as exc:
+            log_exception("pageindex_agent.research", "research runner failed", exc, turn_id=request.turn_id)
+            raise
+
+    @staticmethod
+    def _assert_attempt_active(hooks: Any | None, stage: str) -> None:
+        callback = getattr(hooks, "assert_attempt_active", None)
+        if callable(callback):
+            callback(stage)
+
+    @staticmethod
+    def _commit_checkpoint(hooks: Any | None, boundary: str, context: ResearchContext) -> None:
+        callback = getattr(hooks, "commit_checkpoint", None)
+        if callable(callback):
+            callback(boundary, context)
+
+    @staticmethod
+    def _record_internal_event(hooks: Any | None, kind: str, metadata: Mapping[str, Any]) -> None:
+        callback = getattr(hooks, "record_internal_event", None)
+        if callable(callback):
+            callback(kind, metadata)
+
+    def _run_function_loop(
+        self,
+        request: TurnRequest,
+        progress: ProgressCallback | None,
+        session: ModelTurnSession,
+        *,
+        restored_context: ResearchContext | None = None,
+        recovery_context: RecoveryContext | Mapping[str, Any] | None = None,
+        hooks: Any | None = None,
+    ) -> TurnResult:
+        """Run the formal native-function protocol for one frozen turn."""
+
+        progress = progress or (lambda _event: None)
+        context = restored_context or ResearchContext.create(request)
+        # Reaching a hard action boundary switches the model to finalization, where
+        # insufficient/blocked items can be closed with an explicit missing
+        # explanation instead of retrying forever.
+        if self.max_actions is not None:
+            context.budget.max_evidence_actions = self.max_actions
+        if self.max_no_progress_actions is not None:
+            context.budget.max_no_progress = self.max_no_progress_actions
+        tools = ResearchTools(self.view, context, vision=bool(getattr(session, "vision", False)), formal=True)
+        context.vision_enabled = tools.vision
+        terminal_tools = [self._submit_schema(), self._clarification_schema()]
+        catalog = [*tools.schemas(), *terminal_tools]
+        configure = getattr(session, "configure_turn", None)
+        if callable(configure):
+            configure(request, context.model_context(), tools=catalog)
+        self._commit_checkpoint(hooks, "initial", context)
+        set_retry_callback = getattr(session, "set_retry_callback", None)
+        if callable(set_retry_callback):
+            set_retry_callback(lambda attempt, total, classification="transient": _emit(progress, "action", f"模型调用失败，正在重试（第 {attempt}/{total} 次，{classification}）"))
+
+        pending_outputs: list[ModelToolOutput] = []
+        replay_offset = 0
+        repair_attempts = 0
+        correction_attempts = 0
+        recovery_emitted = False
+
+        def record_model_correction_batch(outputs: Sequence[ModelToolOutput]) -> None:
+            nonlocal correction_attempts
+            if not outputs:
+                return
+            results = [output.result for output in outputs]
+            if any(not tools.is_model_correction_result(result) for result in results):
+                correction_attempts = 0
+                return
+            correction_attempts += 1
+            context.replay.append(
+                "ModelCorrectionRequested",
+                attempt=correction_attempts,
+                max_attempts=_MAX_MODEL_CORRECTION_ATTEMPTS,
+            )
+            if correction_attempts >= _MAX_MODEL_CORRECTION_ATTEMPTS:
+                raise ResearchContractError(
+                    "invalid_model_output",
+                    "The model could not correct its tool arguments after three attempts.",
+                    status="error",
+                    retryable=True,
+                )
+
+        try:
+            while True:
+                self._assert_attempt_active(hooks, "before_model_request")
+                temporary_images, shown_ids = self._pending_images(context)
+                if context.context_budget.hard_exhausted_with_images(len(temporary_images)):
+                    context.control.must_finalize = True
+                    context.control.stop_reason = "context_limit"
+                    return self._context_limit_result(context)
+                if context.context_budget.must_finalize and not context.control.must_finalize and not temporary_images:
+                    context.control.must_finalize = True
+                    context.replay.append(
+                        "ContextBudgetSoftLimit",
+                        input_tokens=context.context_budget.input_tokens,
+                        limit=min(
+                            context.context_budget.continue_research_limit,
+                            context.context_budget.turn_input_soft_limit,
+                        ),
+                    )
+                must_finalize = context.control.must_finalize or context.budget.requires_finalization
+                if must_finalize:
+                    context.control.enter_finalization(context.control.stop_reason or context.budget.stop_reason)
+                    self._commit_checkpoint(hooks, "finalization_entered", context)
+                _emit(progress, "phase", "正在收敛研究结果" if must_finalize else "正在判断下一项研究动作")
+                state_events = context.replay.since(replay_offset)
+                replay_offset = len(context.replay.events)
+                if recovery_context is not None and not recovery_emitted:
+                    recovery = (
+                        recovery_context.model_dump(mode="json")
+                        if isinstance(recovery_context, RecoveryContext)
+                        else dict(recovery_context)
+                    )
+                    state_events = (
+                        *state_events,
+                        {
+                            "kind": "RecoveryContext",
+                            "reason": str(recovery.get("reason", "error_recovery")),
+                            "previous_error": recovery.get("previous_error"),
+                        },
+                    )
+                    recovery_emitted = True
+                operation = "protocol_repair" if repair_attempts else (
+                    "finalization" if must_finalize else "visual_finding" if temporary_images else "research"
+                )
+                step_input = ModelStepInput(
+                    operation=operation,
+                    tool_outputs=tuple(pending_outputs),
+                    state_events=state_events,
+                    temporary_images=temporary_images,
+                    must_finalize=must_finalize,
+                )
+                pending_outputs = []
+                try:
+                    step = session.next_step(step_input)
+                except Exception as exc:
+                    if getattr(exc, "code", None) in {"provider_unavailable", "model_unavailable"}:
+                        raise
+                    if repair_attempts >= 1:
+                        raise ResearchContractError("invalid_model_output", "The model returned an invalid function-call response.", status="error") from exc
+                    repair_attempts += 1
+                    context.replay.append("ProtocolRepairRequested", message=str(exc)[:500])
+                    continue
+                self._assert_attempt_active(hooks, "after_model_result")
+                context.mark_visual_source_shown(shown_ids)
+                context.context_budget.record(step.usage)
+                context.replay.append(
+                    "ModelUsageRecorded",
+                    input_tokens=step.usage.input_tokens,
+                    output_tokens=step.usage.output_tokens,
+                    total_input_tokens=context.context_budget.input_tokens,
+                    total_output_tokens=context.context_budget.output_tokens,
+                )
+                self._commit_checkpoint(hooks, "model_result", context)
+                if step.status == "failed":
+                    failure = step.failure
+                    raise ResearchContractError(
+                        failure.code if failure else "model_unavailable",
+                        failure.message if failure else "The model provider failed.",
+                        status="error",
+                        retryable=failure.retryable if failure else False,
+                    )
+                if step.status == "incomplete":
+                    raise ResearchContractError("invalid_model_output", step.incomplete_reason or "The model response was incomplete.", status="error")
+                calls = list(step.function_calls)
+                if not calls:
+                    if repair_attempts >= 1:
+                        raise ResearchContractError("invalid_model_output", "A research response must contain function calls.", status="error")
+                    repair_attempts += 1
+                    context.replay.append("ProtocolRepairRequested", message="function calls required")
+                    continue
+                repair_attempts = 0
+
+                terminal = [call for call in calls if call.name in {"submit_answer", "request_clarification"}]
+                controls = [call for call in calls if call.name in {"manage_research_ledger", "record_visual_findings"}]
+                unknown = [call for call in calls if call.name not in {"submit_answer", "request_clarification", "manage_research_ledger", "record_visual_findings", "search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset"}]
+                if unknown:
+                    correction_outputs = [
+                        self._correction_output(
+                            tools,
+                            call,
+                            ResearchContractError(
+                                "unknown_tool",
+                                "The function is not in the active tool catalog.",
+                            ),
+                        )
+                        for call in unknown
+                    ]
+                    pending_outputs.extend(correction_outputs)
+                    record_model_correction_batch(correction_outputs)
+                    continue
+                if terminal:
+                    if len(terminal) != 1 or len(calls) != 1:
+                        correction_outputs = self._error_outputs(
+                            calls,
+                            "terminal_call_must_be_exclusive",
+                            "A terminal call must be the only call in a response.",
+                            retryable=True,
+                            details={
+                                "retry_instruction": "Send exactly one terminal call in the next response.",
+                                "allowed_terminal_tools": ["submit_answer", "request_clarification"],
+                            },
+                        )
+                        pending_outputs.extend(correction_outputs)
+                        record_model_correction_batch(correction_outputs)
+                        continue
+                    call = terminal[0]
+                    if call.name == "request_clarification":
+                        if context.control.finalization_entered or context.control.terminal_submission_failed:
+                            pending_outputs.append(
+                                self._terminal_error_output(
+                                    context,
+                                    call,
+                                    "invalid_terminal_submission",
+                                    "Clarification cannot replace a rejected terminal submission.",
+                                    hooks=hooks,
+                                )
+                            )
+                            continue
+                        try:
+                            clarification = RequestClarificationArguments.model_validate(call.arguments)
+                        except Exception as exc:
+                            pending_outputs.append(
+                                self._error_output(
+                                    call,
+                                    "invalid_terminal_submission",
+                                    str(exc),
+                                    retryable=True,
+                                    details={
+                                        "retry_instruction": "Call request_clarification again with exactly one non-empty question field.",
+                                        "allowed_fields": ["question"],
+                                        "required_fields": ["question"],
+                                    },
+                                )
+                            )
+                            continue
+                        self._assert_attempt_active(hooks, "clarification")
+                        self._commit_checkpoint(hooks, "clarification", context)
+                        return TurnResult(
+                            outcome="clarification_required",
+                            assistant_content=clarification.question,
+                            stop_reason="clarification_required",
+                            observed_revisions=context.refs.pinned_revisions,
+                        )
+                    try:
+                        answer = SubmitAnswerArguments.model_validate(call.arguments)
+                        self._assert_attempt_active(hooks, "finalization_result")
+                        result = self._finalize_submission(context, answer)
+                        self._commit_checkpoint(hooks, "completed", context)
+                        return result
+                    except ValidationError as exc:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                "invalid_terminal_submission",
+                                "Terminal submission does not match the required schema.",
+                                details=_safe_validation_details(exc, stage="terminal_schema"),
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
+                        continue
+                    except TerminalValidationError as exc:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                exc.code,
+                                exc.public_message,
+                                issues=exc.issues,
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
+                        continue
+                    except TerminalSubmissionExhausted:
+                        raise
+                    except ResearchContractError as exc:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                exc.code,
+                                exc.public_message,
+                                details=_safe_contract_details(exc.code, exc.public_message, stage="terminal_validation"),
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
+                        continue
+                    except Exception:
+                        pending_outputs.append(
+                            self._terminal_error_output(
+                                context,
+                                call,
+                                "invalid_terminal_submission",
+                                "Terminal submission could not be validated.",
+                                details=_safe_contract_details("invalid_terminal_submission", "Terminal submission could not be validated.", stage="terminal_validation"),
+                                progress=progress,
+                                hooks=hooks,
+                            )
+                        )
+                        continue
+                if controls and (len(controls) != 1 or len(calls) != 1):
+                    correction_outputs = self._error_outputs(
+                        calls,
+                        "control_call_must_be_exclusive",
+                        "A control call must be the only call in a response.",
+                        retryable=True,
+                        details={
+                            "retry_instruction": "Send exactly one control call in the next response.",
+                            "allowed_control_tools": ["manage_research_ledger", "record_visual_findings"],
+                        },
+                    )
+                    pending_outputs.extend(correction_outputs)
+                    record_model_correction_batch(correction_outputs)
+                    continue
+                if controls:
+                    call = controls[0]
+                    result = self._execute_function_call(tools, context, call, progress, hooks=hooks)
+                    output = ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
+                    pending_outputs.append(output)
+                    record_model_correction_batch([output])
+                    continue
+
+                available_handles = {item.handle_id for item in context.handles.items.values() if item.active}
+                available_continuations = {item.continuation_id for item in context.continuations.active()} if context.continuations else set()
+                response_outputs: list[ModelToolOutput] = []
+                for index, call in enumerate(calls):
+                    if index >= 3:
+                        result = tools.correction_result(
+                            call.name,
+                            call.arguments,
+                            ResearchContractError(
+                                "tool_call_limit",
+                                "Only three independent research calls may execute in one response.",
+                            ),
+                        )
+                    elif context.control.must_finalize:
+                        result = self._error_result(
+                            call,
+                            "turn_must_finalize",
+                            "The turn reached a finalization boundary before this call could execute.",
+                        )
+                    elif self._depends_on_sibling(call, available_handles, available_continuations, context):
+                        result = tools.correction_result(
+                            call.name,
+                            call.arguments,
+                            ResearchContractError(
+                                "dependency_requires_next_decision",
+                                "This call depends on an ID created by a sibling call; retry it in the next decision using the current legal IDs.",
+                            ),
+                        )
+                    else:
+                        result = self._execute_function_call(tools, context, call, progress, hooks=hooks)
+                        available_handles = {item.handle_id for item in context.handles.items.values() if item.active}
+                        available_continuations = {item.continuation_id for item in context.continuations.active()} if context.continuations else set()
+                    output = ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
+                    pending_outputs.append(output)
+                    response_outputs.append(output)
+                record_model_correction_batch(response_outputs)
+                if not pending_outputs:
+                    raise ResearchContractError("invalid_model_output", "No research call was accepted.", status="error")
+        finally:
+            context.attachments.clear()
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+
+    @staticmethod
+    def _submit_schema() -> dict[str, Any]:
+        history_citation_reference = {
+            "type": "object",
+            "properties": {
+                "source_turn_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                "citation_id": {"type": "string", "pattern": "^cite_[0-9]{3,}$"},
+            },
+            "required": ["source_turn_id", "citation_id"],
+            "additionalProperties": False,
+        }
+        answer_block = {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "minLength": 1, "maxLength": 12000},
+                "source": {"type": "string", "enum": ["current_evidence", "history_evidence", "history_recall", "model_judgment"], "description": "current_evidence uses evidence_ids only; history_evidence uses history_citation_refs only; history_recall uses history_message_ids only; model_judgment uses no references."},
+                "evidence_ids": {"type": "array", "items": {"type": "string", "pattern": "^obs_[0-9]{3,}$"}, "maxItems": 64, "description": "Populate only when source is current_evidence."},
+                "history_message_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Populate only when source is history_recall."},
+                "history_citation_refs": {"type": "array", "items": history_citation_reference, "maxItems": 64, "description": "Populate only when source is history_evidence."},
+            },
+            "required": ["text", "source", "evidence_ids", "history_message_ids", "history_citation_refs"],
+            "additionalProperties": False,
+        }
+        return {"name": "submit_answer", "description": "Submit the answer and finish the turn. All Ledger items must already be terminal; repair structured rejection issues instead of asking for clarification.", "parameters": {
+            "type": "object", "properties": {
+                "answer_blocks": {"type": "array", "minItems": 1, "maxItems": 32, "items": answer_block},
+                "limitations": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+            }, "required": ["answer_blocks", "limitations"], "additionalProperties": False,
+        }}
+
+    @staticmethod
+    def _clarification_schema() -> dict[str, Any]:
+        return {"name": "request_clarification", "description": "Ask the user for missing scope detail before terminal submission. Do not use after a terminal submission has been rejected.", "parameters": {
+            "type": "object", "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 1000}}, "required": ["question"], "additionalProperties": False,
+        }}
+
+    @staticmethod
+    def _error_output(
+        call: Any,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        details: Mapping[str, Any] | None = None,
+    ) -> ModelToolOutput:
+        error: dict[str, Any] = {
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+        }
+        if details:
+            error["details"] = dict(details)
+        result = ToolResult(call_id=call.call_id, tool_name=call.name, objective=_event_objective(call.arguments) or "research", status="blocked", error=error).model_dump(mode="json")
+        return ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
+
+    @staticmethod
+    def _correction_output(
+        tools: ResearchTools,
+        call: Any,
+        error: ResearchContractError,
+    ) -> ModelToolOutput:
+        result = tools.correction_result(call.name, call.arguments, error)
+        if error.code == "unknown_tool":
+            details = result.get("error", {}).get("details")
+            if isinstance(details, dict):
+                allowed_values = details.get("allowed_values")
+                if isinstance(allowed_values, dict):
+                    allowed_values["tool_name"] = [
+                        *allowed_values.get("tool_name", []),
+                        "submit_answer",
+                        "request_clarification",
+                    ]
+        result["call_id"] = call.call_id
+        result["tool_name"] = call.name
+        return ModelToolOutput(call_id=call.call_id, name=call.name, result=result)
+
+    def _terminal_error_output(
+        self,
+        context: ResearchContext,
+        call: Any,
+        code: str,
+        message: str,
+        *,
+        details: Mapping[str, Any] | None = None,
+        issues: Sequence[Mapping[str, Any]] = (),
+        progress: ProgressCallback | None = None,
+        hooks: Any | None = None,
+    ) -> ModelToolOutput:
+        raw_issues = [dict(item) for item in issues]
+        if not raw_issues:
+            raw_issues = self._issues_from_details(code, message, details)
+        attempt = self._record_terminal_failure(
+            context,
+            call_id=call.call_id,
+            issues=raw_issues,
+            submission=call.arguments,
+        )
+        self._commit_checkpoint(hooks, "terminal_rejected", context)
+        if progress is not None:
+            _emit(
+                progress,
+                "error",
+                "终态提交被拒绝，需要修正后重新提交",
+                error_code=code,
+            )
+        safe_details = {
+            "attempt": attempt,
+            "max_attempts": 3,
+            "issues": list(context.control.terminal_attempts[-1].get("issues", [])),
+            "retry_instruction": (
+                "Repair every issue and submit again using only the legal fields and IDs below."
+            ),
+            "allowed_fields": ["answer_blocks", "limitations"],
+            "required_fields": ["answer_blocks", "limitations"],
+            "allowed_values": {
+                "source": [
+                    "current_evidence",
+                    "history_evidence",
+                    "history_recall",
+                    "model_judgment",
+                ],
+                "evidence_ids": [
+                    observation_id
+                    for observation_id, observation in context.observations.items.items()
+                    if observation.source_kind
+                    in {"markdown_lines", "pdf_page", "visual_finding"}
+                    and any(
+                        link.get("observation_id") == observation_id
+                        for link in context.evidence_links
+                    )
+                ][:64],
+                "history_message_ids": sorted(context.history_message_ids)[:64],
+                "history_citation_refs": [
+                    {
+                        "source_turn_id": item["source_turn_id"],
+                        "citation_id": item["citation_id"],
+                    }
+                    for item in context.history_citation_context()
+                ][:64],
+            },
+        }
+        return self._error_output(
+            call,
+            "terminal_submission_rejected",
+            "The terminal submission was rejected. Repair the listed issues and submit again.",
+            retryable=True,
+            details=safe_details,
+        )
+
+    @staticmethod
+    def _issues_from_details(code: str, message: str, details: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+        if details and isinstance(details.get("issues"), list):
+            return [dict(item) for item in details["issues"] if isinstance(item, Mapping)][:32]
+        if details and isinstance(details.get("errors"), list):
+            result = []
+            for item in details["errors"][:32]:
+                if not isinstance(item, Mapping):
+                    continue
+                result.append({
+                    "code": code if code != "invalid_terminal_submission" else "terminal_schema_invalid",
+                    "stage": "terminal_schema",
+                    "path": list(item.get("path", [])),
+                    "message": str(item.get("message", message))[:500],
+                    "item_ids": [],
+                    "evidence_ids": [],
+                })
+            if result:
+                return result
+        return [{"code": code, "stage": "terminal_schema" if code == "invalid_terminal_submission" else "reference_validation", "path": [], "message": message[:500], "item_ids": [], "evidence_ids": []}]
+
+    @staticmethod
+    def _record_terminal_failure(
+        context: ResearchContext,
+        *,
+        call_id: str,
+        issues: Sequence[Mapping[str, Any]] = (),
+        submission: object | None = None,
+        code: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        if not issues:
+            issues = ({
+                "code": code or "invalid_terminal_submission",
+                "stage": "terminal_schema",
+                "path": [],
+                "message": message or "Terminal submission is invalid.",
+                "item_ids": [],
+                "evidence_ids": [],
+            },)
+        attempt = context.control.reject_terminal_submission()
+        bounded = [dict(item) for item in issues[:32]]
+        if len(issues) > 32:
+            bounded.append({"code": "validation_errors_truncated", "stage": "terminal_schema", "path": [], "message": "Validation issues were truncated at 32 entries.", "item_ids": [], "evidence_ids": []})
+        entry = {"attempt": attempt, "issues": bounded}
+        context.control.terminal_attempts.append(entry)
+        context.control.terminal_attempts[:] = context.control.terminal_attempts[-3:]
+        log_terminal_submission(
+            attempt_id=str(getattr(context.request, "turn_id", "turn")),
+            submission=submission if submission is not None else {"call_id": call_id},
+            issues=bounded,
+        )
+        context.replay.append("TerminalSubmissionRejected", call_id=call_id, attempt=attempt, issues=bounded)
+        record_agent_event("agent.terminal_submission.rejected", payload={"call_id": call_id, **entry})
+        if attempt >= 3:
+            context.replay.append("TerminalSubmissionFailed", call_id=call_id, attempt=attempt, issues=bounded)
+            record_agent_event("agent.terminal_submission.failed", payload={"call_id": call_id, **entry})
+            raise TerminalSubmissionExhausted(context.control.terminal_attempts)
+        return attempt
+
+    @classmethod
+    def _error_outputs(
+        cls,
+        calls: list[Any],
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        details: Mapping[str, Any] | None = None,
+    ) -> list[ModelToolOutput]:
+        return [
+            cls._error_output(
+                call,
+                code,
+                message,
+                retryable=retryable,
+                details=details,
+            )
+            for call in calls
+        ]
+
+    @staticmethod
+    def _error_result(call: Any, code: str, message: str) -> dict[str, Any]:
+        return ResearchTurnRunner._error_output(call, code, message).result
+
+    @staticmethod
+    def _depends_on_sibling(call: Any, available_handles: set[str], available_continuations: set[str], context: ResearchContext) -> bool:
+        handles = call.arguments.get("handles")
+        if isinstance(handles, list) and any(isinstance(value, str) and value not in available_handles and context.handles.has(value) for value in handles):
+            return True
+        continuation_id = call.arguments.get("continuation_id")
+        return isinstance(continuation_id, str) and continuation_id not in available_continuations and any(item.continuation_id == continuation_id for item in context.continuations.active()) if context.continuations else False
+
+    @staticmethod
+    def _pending_images(context: ResearchContext) -> tuple[tuple[Mapping[str, str], ...], list[str]]:
+        images: list[Mapping[str, str]] = []
+        shown: list[str] = []
+        for observation_id in tuple(context.pending_visual_sources):
+            observation = context.observations.items.get(observation_id)
+            if observation is None:
+                continue
+            for attachment_ref in observation.attachment_refs:
+                attachment = context.attachments.items.get(attachment_ref)
+                if attachment is not None:
+                    images.append({"media_type": attachment.media_type, "data_base64": attachment.data_base64})
+            shown.append(observation_id)
+        return tuple(images), shown
+
+    def _execute_function_call(
+        self,
+        tools: ResearchTools,
+        context: ResearchContext,
+        call: Any,
+        progress: ProgressCallback,
+        *,
+        hooks: Any | None = None,
+    ) -> dict[str, Any]:
+        arguments = dict(call.arguments)
+        arguments["call_id"] = call.call_id
+        objective = _event_objective(arguments)
+        locator = _public_locator(context, arguments=arguments)
+        _emit(
+            progress,
+            "action",
+            _tool_start_message(call.name, objective, locator),
+            tool_name=call.name,
+            objective=objective,
+            locator=locator,
+        )
+        evidence_task_ids: list[str] = []
+        correction = tools.validate_model_call(call.name, arguments)
+        logical_key: str | None = None
+        new_reservation = False
+        if correction is not None:
+            result = correction
+        else:
+            if call.name in {"search", "continue_result", "inspect", "read_text", "locate_page", "view_page", "view_asset", "record_visual_findings"}:
+                evidence_task_ids = list(arguments.get("evidence_task_ids", ()))
+                for evidence_task_id in evidence_task_ids:
+                    link = {"call_id": call.call_id, "tool_name": call.name, "evidence_task_id": evidence_task_id}
+                    if link not in context.research_action_links:
+                        context.research_action_links.append(link)
+                        context.replay.append("ResearchActionLinked", **link)
+            logical_key = tools.logical_operation_key(call.name, call.arguments)
+            new_reservation = logical_key not in context.budget.billed_operation_keys
+            self._assert_attempt_active(hooks, "before_budget_reservation")
+            if not context.budget.try_consume(call.name, logical_key):
+                result = self._error_result(
+                    call,
+                    context.budget.stop_reason or "budget_exhausted",
+                    "The evidence research budget does not allow a new logical operation.",
+                )
+            else:
+                self._commit_checkpoint(hooks, "budget_reserved", context)
+                try:
+                    result = tools.execute(call.name, arguments)
+                except ResearchContractError as exc:
+                    if exc.code == "stale_revision":
+                        raise
+                    result = tools.correction_result(call.name, arguments, exc)
+                if new_reservation and tools.is_model_correction_result(result):
+                    context.budget.release(logical_key)
+                self._assert_attempt_active(hooks, "after_tool_result")
+        context.record_tool_result(
+            result,
+            source_call_id=call.call_id,
+            evidence_task_ids=evidence_task_ids,
+        )
+        observation_ids = [
+            item.get("observation_id")
+            for item in result.get("observations", [])
+            if isinstance(item, Mapping) and isinstance(item.get("observation_id"), str)
+        ]
+        if evidence_task_ids:
+            for observation_id in observation_ids:
+                for evidence_task_id in evidence_task_ids:
+                    link = {"observation_id": observation_id, "evidence_task_id": evidence_task_id, "source_call_id": call.call_id}
+                    if link not in context.evidence_links:
+                        context.evidence_links.append(link)
+                        context.replay.append("EvidenceLinkCreated", **link)
+        context.replay.append("ToolResult", call_id=call.call_id, tool_name=call.name, status=result.get("status"))
+        self._commit_checkpoint(hooks, "tool_result", context)
+        record_agent_event("agent.tool.result", payload={"call_id": call.call_id, "tool_name": call.name, "result": result})
+        effect = result.get("effect") if isinstance(result.get("effect"), Mapping) else {}
+        is_model_correction = tools.is_model_correction_result(result)
+        context.budget.record(
+            str(result.get("status", "error")),
+            effect,
+            count_no_progress=not is_model_correction,
+        )
+        if context.budget.no_progress_streak >= context.budget.max_no_progress:
+            context.control.must_finalize = True
+            context.control.stop_reason = "no_progress_limit"
+        observation_count = int(effect.get("new_observations", 0) or 0)
+        locator = _public_locator(context, arguments=arguments, result=result)
+        error_code = str(result.get("error", {}).get("code")) if isinstance(result.get("error"), Mapping) else None
+        _emit(
+            progress,
+            "evidence" if observation_count else "checkpoint",
+            _tool_result_message(observation_count, effect, error_code),
+            tool_name=call.name,
+            objective=objective,
+            locator=locator,
+            effect={key: value for key, value in effect.items() if key == "kind" or (key.startswith("new_") and isinstance(value, int))},
+            observation_count=observation_count,
+            budget={"no_progress_streak": context.budget.no_progress_streak},
+            error_code=error_code,
+            retryable=bool(result.get("error", {}).get("retryable")) if isinstance(result.get("error"), Mapping) else None,
+        )
+        return {**result, "call_id": call.call_id, "tool_name": call.name}
+
+    @staticmethod
+    def _finalize_submission(context: ResearchContext, answer: SubmitAnswerArguments) -> TurnResult:
+        """Validate a model answer without letting it restate Ledger state."""
+
+        issues: list[dict[str, Any]] = []
+        ledger = context.control.ledger
+        if ledger is not None:
+            open_items = [item.item_id for item in context.control.open_items()]
+            if open_items:
+                issues.append({"code": "item_still_open", "stage": "ledger_closure", "path": ["ledger"], "message": "All Ledger items must be closed before submitting an answer.", "item_ids": open_items, "evidence_ids": []})
+
+        def issue(code: str, stage: str, path: list[str | int], message: str, *, item_ids: Sequence[str] = (), evidence_ids: Sequence[str] = ()) -> None:
+            issues.append({"code": code, "stage": stage, "path": path, "message": message, "item_ids": list(item_ids)[:64], "evidence_ids": list(evidence_ids)[:64]})
+
+        historical: dict[tuple[str, str], CitationSnapshot] = {}
+        for index, block in enumerate(answer.answer_blocks):
+            if block.source == "current_evidence":
+                linked_ids: list[str] = []
+                for evidence_id in block.evidence_ids:
+                    observation = context.observations.items.get(evidence_id)
+                    if observation is None:
+                        issue("invalid_evidence_reference", "reference_validation", ["answer_blocks", index, "evidence_ids"], "The Observation does not exist.", evidence_ids=[evidence_id])
+                        continue
+                    if observation.source_kind not in {"markdown_lines", "pdf_page", "visual_finding"}:
+                        issue("invalid_evidence_reference", "reference_validation", ["answer_blocks", index, "evidence_ids"], "Only text and visual findings are citable.", evidence_ids=[evidence_id])
+                        continue
+                    if not any(link.get("observation_id") == evidence_id for link in context.evidence_links):
+                        issue("evidence_task_link_missing", "reference_validation", ["answer_blocks", index, "evidence_ids"], "The Observation is not associated with an evidence task.", evidence_ids=[evidence_id])
+                        continue
+                    try:
+                        context.refs.accept(observation.source_ref)
+                        linked_ids.append(evidence_id)
+                    except ResearchContractError as exc:
+                        issue(exc.code if exc.code in {"scope_violation", "stale_revision"} else "invalid_evidence_reference", "reference_validation", ["answer_blocks", index, "evidence_ids"], exc.public_message, evidence_ids=[evidence_id])
+                if linked_ids:
+                    try:
+                        CitationRegistry(context.observations).citations_for(linked_ids)
+                    except ResearchContractError as exc:
+                        issue("citation_generation_failed", "citation_generation", ["answer_blocks", index], exc.public_message, evidence_ids=linked_ids)
+            elif block.source == "history_evidence":
+                for ref in block.history_citation_refs:
+                    try:
+                        source = context.history_citation(ref.source_turn_id, ref.citation_id)
+                        historical[(ref.source_turn_id, ref.citation_id)] = source.model_copy(update={
+                            "citation_id": f"cite_{len(historical) + 1:03d}",
+                            "provenance": "history_turn",
+                            "source_turn_id": ref.source_turn_id,
+                            "source_citation_id": ref.citation_id,
+                        })
+                    except ResearchContractError as exc:
+                        issue("history_reference_invalid", "reference_validation", ["answer_blocks", index, "history_citation_refs"], exc.public_message)
+            elif block.source == "history_recall":
+                invalid = [value for value in block.history_message_ids if value not in context.history_message_ids]
+                if invalid:
+                    issue("history_reference_invalid", "reference_validation", ["answer_blocks", index, "history_message_ids"], "The history message is not public in this conversation.")
+        if issues:
+            raise TerminalValidationError(issues[:32])
+
+        citations: list[CitationSnapshot] = []
+        records: list[AnswerBlockRecord] = []
+        rendered: list[str] = []
+        registry = CitationRegistry(context.observations, citation_offset=len(historical))
+        seen: set[str] = set()
+        for block in answer.answer_blocks:
+            text = block.text.strip()
+            block_citations: list[CitationSnapshot] = []
+            source = block.source
+            if source == "current_evidence":
+                text, evidence_ids = normalize_answer_evidence(text, block.evidence_ids, context.observations)
+                block_citations = registry.citations_for(evidence_ids)
+            elif source == "history_evidence":
+                block_citations = [historical[(ref.source_turn_id, ref.citation_id)] for ref in block.history_citation_refs]
+            for citation in block_citations:
+                if citation.citation_id not in seen:
+                    seen.add(citation.citation_id)
+                    citations.append(citation)
+            rendered.append(f"{text} {' '.join(f'[{item.citation_id}]' for item in block_citations)}".strip())
+            records.append(AnswerBlockRecord(text=text, source=source, citation_ids=[item.citation_id for item in block_citations]))
+
+        status = "complete" if ledger is None else derive_research_status(context.control.all_items())
+        outcome = "insufficient_evidence" if status == "insufficient" else "answered"
+        context.replay.append("ResearchLedgerFinalized", status=status, item_ids=[item.item_id for item in context.control.all_items()])
+        content = "\n\n".join(rendered)
+        if answer.limitations:
+            content = f"{content}\n\n限制：{'；'.join(answer.limitations)}"
+        return TurnResult(
+            outcome=outcome,
+            research_status=status,
+            assistant_content=content,
+            citations=citations,
+            answer_blocks=records,
+            limitations=answer.limitations,
+            stop_reason=context.control.stop_reason or context.budget.stop_reason or ("insufficient_evidence" if status == "insufficient" else "research_complete"),
+            observed_revisions=context.refs.pinned_revisions,
+        )
+
+    @classmethod
+    def _context_limit_result(cls, context: ResearchContext) -> TurnResult:
+        context.control.enter_finalization("context_limit")
+        raise ResearchContractError(
+            "context_limit",
+            "The active research turn reached its model context limit before finalization.",
+            status="error",
+            retryable=False,
+        )
+
+__all__ = ["ResearchTurnRunner"]

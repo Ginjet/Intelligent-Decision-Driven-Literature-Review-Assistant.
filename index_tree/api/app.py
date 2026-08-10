@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import base64
+import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, AsyncIterator, Mapping
 
 from fastapi import FastAPI, Request
@@ -13,8 +16,10 @@ from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 
 from ..config import load_project_environment
+from pageindex_environment import environment_scope
 
 from index_tree.domain.errors import PageIndexError
+from index_tree.observability import RequestTrace, SessionStore, bind_session_trace
 from index_tree.runtime import Runtime
 
 from .schemas import ErrorResponseSchema
@@ -59,6 +64,7 @@ _PUBLIC_ERROR_CODES = frozenset(
         "line_range_unavailable",
         "page_unavailable",
         "render_unavailable",
+        "source_unavailable",
         "reranker_failed",
         "reranker_unavailable",
         "search_contract_violation",
@@ -109,6 +115,7 @@ _NOT_FOUND_CODES = frozenset(
         "page_unavailable",
         "asset_unavailable",
         "render_unavailable",
+        "source_unavailable",
     }
 )
 _CONFLICT_CODES = frozenset({"duplicate_document", "stale_revision"})
@@ -206,29 +213,102 @@ def error_response(error: PageIndexError) -> tuple[int, dict[str, Any]]:
     }
 
 
-def _workspace_from_environment() -> Path:
-    value = load_project_environment().get("PAGEINDEX_WORKSPACE", "workspace").strip()
+def _workspace_from_environment(environment: Mapping[str, str] | None = None) -> Path:
+    values = load_project_environment() if environment is None else environment
+    value = values.get("PAGEINDEX_WORKSPACE", "workspace").strip()
     if not value:
         value = "workspace"
     return Path(value)
 
 
-def create_app(runtime: Runtime | None = None) -> FastAPI:
+def _session_store_path(environment: Mapping[str, str]) -> str | Path:
+    value = environment.get("PAGEINDEX_SESSION_DB", "").strip()
+    return value or Path(".local") / "runtime" / "sessions.sqlite3"
+
+
+def _debug_sessions_enabled(environment: Mapping[str, str]) -> bool:
+    value = environment.get("PAGEINDEX_DEBUG_SESSIONS", "").strip().casefold()
+    return value in {"1", "true", "yes", "on"}
+
+
+def _mark_request_error(
+    request: Request,
+    *,
+    error_code: str,
+    error_type: str,
+    message: str | None = None,
+    details: object = None,
+) -> None:
+    request.state.observability_error = {
+        "error_code": error_code,
+        "error_type": error_type,
+        "message": message,
+        "details": details,
+    }
+
+
+def _raw_body_payload(body: bytes, content_type: str | None) -> dict[str, object] | None:
+    if not body:
+        return None
+    normalized_type = (content_type or "application/octet-stream").split(";", 1)[0]
+    if normalized_type == "application/json" or normalized_type.endswith("+json"):
+        text = body.decode("utf-8", errors="replace")
+        try:
+            value: object = json.loads(text)
+        except json.JSONDecodeError:
+            value = text
+        return {"content_type": normalized_type, "body": value}
+    if normalized_type.startswith("text/") or normalized_type == (
+        "application/x-www-form-urlencoded"
+    ):
+        return {
+            "content_type": normalized_type,
+            "body": body.decode("utf-8", errors="replace"),
+        }
+    return {
+        "content_type": normalized_type,
+        "body_base64": base64.b64encode(body).decode("ascii"),
+        "byte_length": len(body),
+    }
+
+
+def create_app(
+    runtime: Runtime | None = None,
+    *,
+    session_store: SessionStore | None = None,
+) -> FastAPI:
     """Create one HTTP app bound to one shared Runtime instance."""
 
     owns_runtime = runtime is None
-    active_runtime = (
-        runtime if runtime is not None else Runtime(_workspace_from_environment())
+    if runtime is None:
+        environment = load_project_environment()
+        active_runtime = Runtime(
+            _workspace_from_environment(environment),
+            environment=environment,
+        )
+    else:
+        active_runtime = runtime
+    if session_store is not None and not isinstance(session_store, SessionStore):
+        raise TypeError("session_store must be a SessionStore")
+    active_environment = dict(active_runtime.environment)
+    owns_session_store = session_store is None
+    active_session_store = session_store or SessionStore(
+        _session_store_path(active_environment)
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        try:
-            active_runtime.preflight()
-            yield
-        finally:
-            if owns_runtime:
-                active_runtime.close()
+        with environment_scope(active_runtime.environment):
+            try:
+                active_runtime.preflight()
+                yield
+            finally:
+                try:
+                    if owns_runtime:
+                        active_runtime.close()
+                finally:
+                    if owns_session_store:
+                        active_session_store.close()
 
     app = FastAPI(
         title="PageIndex Backend",
@@ -258,6 +338,96 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         },
     )
     app.state.runtime = active_runtime
+    app.state.session_store = active_session_store
+    app.state.session_debug_enabled = _debug_sessions_enabled(active_environment)
+
+    @app.middleware("http")
+    async def bind_runtime_environment(request: Request, call_next):
+        trace = RequestTrace.from_headers(request.headers)
+        request.state.session_trace = trace
+        started = time.perf_counter()
+        request_body = await request.body()
+        active_session_store.record_event(
+            trace,
+            "request.started",
+            method=request.method,
+            path=request.url.path,
+            payload={
+                "query_keys": sorted(set(request.query_params.keys())),
+                "request": _raw_body_payload(
+                    request_body, request.headers.get("content-type")
+                ),
+            },
+        )
+        try:
+            with bind_session_trace(active_session_store, trace):
+                with environment_scope(active_runtime.environment):
+                    response = await call_next(request)
+        except Exception as exc:
+            error = getattr(request.state, "observability_error", {})
+            active_session_store.record_event(
+                trace,
+                "request.failed",
+                method=request.method,
+                path=request.url.path,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                status_code=500,
+                error_code=error.get("error_code"),
+                error_type=error.get("error_type", type(exc).__name__),
+                payload={
+                    "request": _raw_body_payload(
+                        request_body, request.headers.get("content-type")
+                    ),
+                    "error": error,
+                },
+            )
+            raise
+
+        error = getattr(request.state, "observability_error", {})
+        status_code = response.status_code
+
+        def record_completed(response_payload: dict[str, object] | None) -> None:
+            event_type = "request.failed" if status_code >= 400 else "request.completed"
+            active_session_store.record_event(
+                trace,
+                event_type,
+                method=request.method,
+                path=request.url.path,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                status_code=status_code,
+                error_code=error.get("error_code"),
+                error_type=error.get("error_type"),
+                payload={
+                    "request": _raw_body_payload(
+                        request_body, request.headers.get("content-type")
+                    ),
+                    "response": response_payload,
+                    "error": error,
+                },
+            )
+
+        response_body = getattr(response, "body", None)
+        if isinstance(response_body, bytes):
+            record_completed(_raw_body_payload(response_body, response.headers.get("content-type")))
+        else:
+            original_iterator = response.body_iterator
+
+            async def capture_response_body():
+                chunks: list[bytes] = []
+                async for chunk in original_iterator:
+                    raw_chunk = chunk if isinstance(chunk, bytes) else str(chunk).encode()
+                    chunks.append(raw_chunk)
+                    yield chunk
+                record_completed(
+                    _raw_body_payload(
+                        b"".join(chunks), response.headers.get("content-type")
+                    )
+                )
+
+            response.body_iterator = capture_response_body()
+        response.headers["X-PageIndex-Session-ID"] = trace.session_id
+        response.headers["X-PageIndex-Request-ID"] = trace.request_id
+        return response
 
     # Delay route imports until factory execution so route serializers can
     # reuse the transport-safe error projector without a module cycle.
@@ -266,15 +436,29 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
 
     @app.exception_handler(PageIndexError)
     async def handle_pageindex_error(
-        _request: Request, error: PageIndexError
+        request: Request, error: PageIndexError
     ) -> JSONResponse:
         status_code, payload = error_response(error)
+        _mark_request_error(
+            request,
+            error_code=payload["error"]["code"],
+            error_type=type(error).__name__,
+            message=str(error),
+            details=error.details,
+        )
         return JSONResponse(status_code=status_code, content=payload)
 
     @app.exception_handler(RequestValidationError)
     async def handle_request_validation(
-        _request: Request, _error: RequestValidationError
+        request: Request, _error: RequestValidationError
     ) -> JSONResponse:
+        _mark_request_error(
+            request,
+            error_code="invalid_request",
+            error_type="RequestValidationError",
+            message=str(_error),
+            details=_error.errors(),
+        )
         return JSONResponse(
             status_code=422,
             content={
@@ -288,8 +472,15 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
 
     @app.exception_handler(ResponseValidationError)
     async def handle_response_validation(
-        _request: Request, _error: ResponseValidationError
+        request: Request, _error: ResponseValidationError
     ) -> JSONResponse:
+        _mark_request_error(
+            request,
+            error_code="service_contract_violation",
+            error_type="ResponseValidationError",
+            message=str(_error),
+            details=_error.errors(),
+        )
         return JSONResponse(
             status_code=500,
             content={
@@ -303,8 +494,14 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(
-        _request: Request, _error: Exception
+        request: Request, error: Exception
     ) -> JSONResponse:
+        _mark_request_error(
+            request,
+            error_code="internal_error",
+            error_type=type(error).__name__,
+            message=str(error),
+        )
         return JSONResponse(
             status_code=500,
             content={
@@ -318,6 +515,10 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
 
     app.include_router(document_router)
     app.include_router(agent_router)
+    if app.state.session_debug_enabled:
+        from .debug_routes import router as debug_router
+
+        app.include_router(debug_router)
     return app
 
 

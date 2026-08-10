@@ -8,7 +8,6 @@ into the public PageIndex JSON tree shape.
 from __future__ import annotations
 
 import json
-import re
 import unicodedata
 from io import BytesIO
 from pathlib import Path
@@ -19,15 +18,16 @@ from typing import Optional, Union
 from .blocks import cluster_lines_into_blocks, BlockClusterContext
 from .classification import is_body_paragraph, detect_header_footer, HeaderFooterContext, mark_watermarks, mark_toc_and_boilerplate
 from .labels import detect_captions, build_caption_regions, CaptionContext
-from .model import Rect, numbering_kind, block_text, deaccented_text, Block
+from .model import Rect, deaccented_text, Block
 from .outline_assembly import (
-    build_heading_from_block, is_landscape_or_empty, is_outline_valid, is_chapter_outline_valid, mark_outline_block_types, assemble_outline, compute_max_heading_gap, OutlineNode, outline_to_dict_tree,
+    is_landscape_or_empty, is_outline_valid, is_chapter_outline_valid, mark_outline_block_types, assemble_outline, compute_max_heading_gap, outline_to_dict_tree,
 )
 from .parser_pdfium_charlevel import parse_charlevel_meta
 from .phases import assign_reading_order, PageView, process_page
-PageView = PageView  # re-export for type hints
 from .stats import compute_doc_stats
 from .title import detect_title
+
+PageView = PageView  # re-export for type hints
 
 
 # --------------------------------------------------------------------------- #
@@ -197,7 +197,8 @@ def extract_toc(
     # ----- 7) Title selection ------------------------------------------
     # Title selection and title-echo marking must run before labeled-section
     # detection and heading collection so title blocks are excluded from both.
-    from .classification import bounded_edit_distance, _normalize_text_key
+    from .classification import bounded_edit_distance
+    from .classification.keyword_tables import _normalize_text_key
     doc_title: Optional[str] = None
     title_winner = detect_title(doc)
     if title_winner is not None:
@@ -241,7 +242,7 @@ def extract_toc(
         for block in (page.secondary_slot or []):
             page_lookup[id(block)] = page.page_index
 
-    from .heading_detection import find_section_openers as _find_section_openers
+    from .heading_detection.page_scan import find_section_openers as _find_section_openers
     title_page_idx = title_winner.page.page_index if title_winner is not None else 0
     section_openers = _find_section_openers(doc, title_page_idx)
 

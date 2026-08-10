@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from typing import Any, Iterator, Optional, Protocol
+from typing import Any, Optional
 
 from .char_stats import (
     is_punct_category,

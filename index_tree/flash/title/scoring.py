@@ -9,23 +9,16 @@ from ..model import (
     left_aligned,
     right_aligned,
     center_aligned,
-    Rect,
-    last_span,
     heading_score,
-    Line,
-    last_line_of,
-    first_span_of,
     block_text,
     deaccented_text,
     letter_count,
     dominant_style_of,
-    info_weight,
-    is_upper_dominant,
     alignment_code,
     Block,
 )
-from ..stats import DocStats, column_index_of, tally_scripts, dominant_script_family, ScriptHistogram
-from ..tokens import is_superscript_adjacent, clamp_value, enumerate_tokens, jenkins_hash, trie_prefix_match, set_case_fold, TrieConfig, build_trie, tokenize_block, _de_norm, BuiltTrie, is_word_token
+from ..stats import tally_scripts, dominant_script_family, ScriptHistogram
+from ..tokens import is_superscript_adjacent, clamp_value, enumerate_tokens, jenkins_hash, trie_prefix_match, tokenize_block, _de_norm, is_word_token
 
 from .dicts import (
     INSTITUTION_WORDS,

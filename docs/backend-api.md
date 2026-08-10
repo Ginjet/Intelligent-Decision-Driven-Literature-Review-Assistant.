@@ -1,17 +1,45 @@
-# PageIndex Backend HTTP API
+# PageIndex 后端 HTTP 接口
 
-This API exposes synchronous document management plus Agent-facing search,
-navigation, and evidence reads. It is an identity and evidence service: the
-calling Agent owns task state, decides whether evidence is sufficient, chooses
-the tree-search strategy, and writes the final answer.
+该接口提供同步文档管理，以及面向 Agent 的检索、导航和证据读取能力。它是文档身份与
+证据服务：调用方 Agent 负责保存任务状态、判断证据是否充分、选择树检索策略并生成最终答案。
 
-The backend does **not** provide an answer endpoint. Search mode `tree` is not
-supported; valid search modes are `auto`, `semantic`, `bm25`, and `fusion`.
+后端**不提供**答案生成端点。检索端点不接受模式选择，固定执行 BM25 + semantic
+双通道召回、RRF fusion 和语义重排。
 
-## Start the local server
+本文档定义 Agent 与后端之间的稳定集成边界。客户端只需依赖 HTTP 接口、JSON 请求与响应
+结构、绑定文档版本的引用，以及下文说明的状态和错误语义。仓库中的正式 Agent 界面由
+`pageindex_agent` 单独实现，不属于后端契约。其他 Agent 可以使用自己的配置、模型协议、
+状态表示、引用格式和传输客户端。
 
-Install the locked environment, choose a persistent workspace, and start the
-FastAPI factory:
+## Agent 集成契约
+
+后端提供身份、候选导航和证据访问能力。调用方 Agent 仍负责问题状态、检索策略、证据充分性、
+可选的视觉模型调用、答案生成和最终引用策略。
+
+最小文档问答流程如下：
+
+1. 使用用户查询调用 `POST /agent/search`。返回的文档和节点命中仅作为导航候选，不能视为
+   证据正文。
+2. 按需调用描述或树端点，选择并细化绑定文档版本的 `NodeRef`。这些响应同样属于导航数据。
+3. 对选定节点调用 `POST /agent/evidence/refs`，取得具体的行、页或资产引用。
+4. 根据文档类型和任务需要，通过 `/agent/evidence/lines`、`/agent/evidence/pages`、
+   `/agent/evidence/assets` 或 `/agent/evidence/rendered-pages` 读取实际证据。
+5. 维护 Agent 自有状态，判断观察结果是否充分，并生成答案或继续导航。只有 Agent 能决定任务
+   何时完成。
+6. 如果响应报告 `stale_revision`，丢弃受影响的旧引用，重新读取当前 `DocumentRef` 或执行检索，
+   再构造新的引用。
+
+`GET /agent/documents`、文档描述、树根节点、节点向导、完整树读取、页面渲染和提取资产都属于
+可选能力。新的 Agent 可以采用更精简或不同的导航策略，同时遵守相同的引用和证据规则。
+批量端点保持输入顺序，并为每一项暴露独立错误；客户端既可使用批量请求，也可逐项请求。
+
+后端不要求特定 LLM、提示词格式、工具注册表、会话重放格式、研究轨迹格式或 Agent 调度器，
+也不要求调用方串行或并行执行请求。是否批处理、并行、重试或限制工作量，属于调用方的资源与
+一致性策略；后端契约只规定每个 HTTP 请求的行为及文档化的批量语义。
+
+## 启动本地服务
+
+安装锁定环境、选择持久化工作区，然后启动 FastAPI 工厂：
 
 ```powershell
 uv sync --frozen
@@ -19,24 +47,21 @@ $env:PAGEINDEX_WORKSPACE = "workspace"
 uv run uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-`PAGEINDEX_WORKSPACE` defaults to `workspace` when it is unset or empty. The
-backend reads the root `pageindex.toml` and its adjacent `.env`; process
-environment variables override `.env`. The same two files also configure the
-example ReAct Agent. The server creates one shared runtime for that workspace
-and closes it on shutdown.
-Before accepting requests, the application preflights the configured reranker.
-When `PAGEINDEX_RERANKER_REQUIRED=true`, a model or runtime initialization
-failure aborts startup with the original failure recorded in the server log.
-Keep the server bound to `127.0.0.1` unless an authentication and TLS layer is
-placed in front of it; this local API does not implement authentication. See
-the repository [security policy](../SECURITY.md) before exposing the service.
+`PAGEINDEX_WORKSPACE` 未设置或为空时默认为 `workspace`。后端从 `config/backend.toml`
+和选定的 `.env.local` 读取配置，进程环境变量覆盖 dotenv 文件。服务为该工作区创建一个
+共享运行时，并在关闭时释放它。
 
-The base URL used below is `http://127.0.0.1:8000`. Interactive OpenAPI docs are
-available at `/docs`, and the schema is available at `/openapi.json`.
+应用在接受请求前会预检已配置的重排器。当 `PAGEINDEX_RERANKER_REQUIRED=true` 时，模型或
+运行时初始化失败会中止启动，原始失败信息会记录在服务日志中。除非前方已经部署身份验证和
+TLS 层，否则应始终绑定到 `127.0.0.1`；该本地接口本身不实现身份验证。对外暴露服务前请阅读
+仓库的[安全策略](../SECURITY.md)。
 
-## Identity and revision rules
+下文使用的基础地址为 `http://127.0.0.1:8000`。交互式 OpenAPI 文档位于 `/docs`，
+接口模式位于 `/openapi.json`。
 
-Every read uses an immutable reference. The common reference shapes are:
+## 身份与文档版本规则
+
+每次读取都使用不可变引用。常见引用结构如下：
 
 ```json
 {
@@ -53,58 +78,81 @@ Every read uses an immutable reference. The common reference shapes are:
 }
 ```
 
-A page ref adds `physical_page`; a Markdown line-range ref adds `start_line` and
-`end_line`; an extracted-asset ref adds a stable `asset_id`.
+页面引用增加 `physical_page`；Markdown 行范围引用增加 `start_line` 和 `end_line`；
+提取资产引用增加稳定的 `asset_id`。
 
-Updating a document keeps its `doc_id` but may publish a new
-`document_revision`. Every NodeRef, PageRef, LineRangeRef, and ExtractedAssetRef
-from the previous revision is then stale. A stale top-level request returns HTTP
-`409` with code `stale_revision`. Do not copy a new revision into an old ref:
-list current DocumentRefs or search again, then derive fresh evidence refs.
+更新文档时会保留 `doc_id`，但可能发布新的 `document_revision`。此前文档版本中的所有
+`NodeRef`、`PageRef`、`LineRangeRef` 和 `ExtractedAssetRef` 随即过期。使用过期引用的
+顶层请求返回 HTTP `409` 和错误码 `stale_revision`。不要把新文档版本直接复制进旧引用；
+应重新列举当前 `DocumentRef` 或重新检索，再派生新的证据引用。
 
-Re-uploading byte-identical content returns `changed: false` and preserves the
-active revision.
+重新上传字节完全相同的内容会返回 `changed: false`，并保留当前文档版本。
 
-## Endpoint summary
+## 端点概览
 
-### Management endpoints
+### 管理端点
 
-| Method | Path | Purpose |
+| 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `POST` | `/documents` | Add a PDF or Markdown document |
-| `PUT` | `/documents/{doc_id}` | Replace the active content for a stable document ID |
-| `DELETE` | `/documents/{doc_id}` | Delete a document and its derived indexes |
-| `GET` | `/documents` | List management descriptors |
+| `POST` | `/documents` | 添加 PDF 或 Markdown 文档 |
+| `PUT` | `/documents/{doc_id}` | 在保持文档 ID 不变的前提下替换当前内容 |
+| `DELETE` | `/documents/{doc_id}` | 删除文档及其派生索引 |
+| `GET` | `/documents` | 列举管理描述 |
 
-### Agent endpoints
+### Agent 端点
 
-| Method | Path | Purpose |
+| 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `POST` | `/agent/search` | Retrieve ranked document and node identities |
-| `GET` | `/agent/documents` | List current DocumentRefs |
-| `POST` | `/agent/documents/descriptors` | Resolve DocumentRefs to descriptors |
-| `POST` | `/agent/nodes/descriptors` | Resolve NodeRefs to safe summaries and direct visual locators |
-| `POST` | `/agent/tree/roots` | List root node IDs for one document |
-| `POST` | `/agent/tree/node-guide` | Read one-hop parent, node, and child summaries |
-| `POST` | `/agent/tree` | Read a full tree only when it fits a token budget |
-| `POST` | `/agent/evidence/refs` | Resolve NodeRefs to page, asset, or line refs |
-| `POST` | `/agent/evidence/lines` | Read Markdown line ranges |
-| `POST` | `/agent/evidence/pages` | Read parsed PDF page evidence |
-| `POST` | `/agent/evidence/assets` | Read extracted PDF assets as base64 |
-| `POST` | `/agent/evidence/rendered-pages` | Render PDF pages as PNG base64 |
+| `POST` | `/agent/search` | 获取排序后的文档与节点身份 |
+| `GET` | `/agent/documents` | 列举当前 `DocumentRef` |
+| `POST` | `/agent/documents/descriptors` | 将 `DocumentRef` 解析为描述 |
+| `POST` | `/agent/nodes/descriptors` | 将 `NodeRef` 解析为安全摘要和直接视觉定位信息 |
+| `POST` | `/agent/tree/roots` | 列举一份文档的根节点 ID |
+| `POST` | `/agent/tree/node-guide` | 读取一跳范围内的父节点、当前节点和子节点摘要 |
+| `POST` | `/agent/tree` | 仅在符合 token 预算时读取完整树 |
+| `POST` | `/agent/evidence/refs` | 将 `NodeRef` 解析为页、资产或行引用 |
+| `POST` | `/agent/evidence/lines` | 读取 Markdown 行范围 |
+| `POST` | `/agent/evidence/pages` | 读取解析后的 PDF 页面证据 |
+| `POST` | `/agent/evidence/assets` | 以 base64 读取提取的 PDF 资产 |
+| `POST` | `/agent/evidence/rendered-pages` | 将 PDF 页面渲染为 base64 PNG |
+| `GET` | `/agent/documents/{doc_id}/source` | 读取绑定文档版本的原始 PDF 字节 |
 
-The two document-list endpoints intentionally differ: `/documents` returns
-descriptors for operators, while `/agent/documents` returns only versioned
-DocumentRefs for Agent workflows.
+两个文档列表端点有意采用不同语义：`/documents` 返回供操作者使用的描述，
+`/agent/documents` 只返回供 Agent 工作流使用的版本化 `DocumentRef`。
 
-## Document management
+## 本地会话可观测性
 
-Uploads use `multipart/form-data` with a required `file` field and optional
-`mode` field. `mode` is `auto` by default and also accepts `pdf` or `md`. The
-filename must end in `.pdf`, `.md`, or `.markdown`, and an explicit mode must
-match the filename.
+后端在启动服务时所用项目目录下的 `.local/runtime/sessions.sqlite3` 中尽力记录事件时间线。
+该数据库属于本地运行状态，并被 Git 忽略。默认情况下，每个 HTTP 请求都会获得自动生成的
+会话 ID。若要把多次 Agent 请求关联到同一会话，应在每次请求中发送相同的
+`X-PageIndex-Session-ID`，并可为每个轮次附带 `X-PageIndex-Turn-ID`。后端会在响应头中
+返回生成或接收的会话 ID 和请求 ID。
 
-Add a document:
+时间线保存原始请求体、响应体、请求路径、状态码、耗时、错误详情和内部事件。JSON 与文本正文
+直接保存在事件 JSON 中，二进制正文以 base64 保存。后端解析器的 LLM 事件会保存完整的模型
+输入消息、提示词、重试信息和响应。为满足个人本地调试需要，这些内容有意不做脱敏，因此数据库
+可能快速增长，并可能包含凭据或私有内容。
+
+该文件与正式 Agent 的会话数据库 `.local/runtime/agent/agent.db` 相互独立。后者保存会话、
+轮次、消息、进度、结果和引用，其路径由 `config/agent.toml` 中的 `[storage].sqlite_path` 配置。
+
+仅在本地调试时，才应在启动服务前设置 `PAGEINDEX_DEBUG_SESSIONS=true`。这会启用以下只读端点：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/debug/sessions` | 列举最近的会话 |
+| `GET` | `/debug/sessions/{session_id}` | 读取一条会话时间线 |
+
+启用这些端点时必须保持服务绑定到 localhost。可以通过 `PAGEINDEX_SESSION_DB` 指定自定义
+数据库路径；不再需要已捕获内容时，应手动删除数据库。
+
+## 文档管理
+
+上传使用 `multipart/form-data`，必须包含 `file` 字段，可选包含 `mode` 字段。
+`mode` 默认为 `auto`，也可设为 `pdf` 或 `md`。文件名必须以 `.pdf`、`.md`
+或 `.markdown` 结尾，显式指定的模式必须与文件名匹配。
+
+添加文档：
 
 ```powershell
 curl.exe -sS -X POST http://127.0.0.1:8000/documents `
@@ -112,7 +160,7 @@ curl.exe -sS -X POST http://127.0.0.1:8000/documents `
   -F "mode=auto"
 ```
 
-Successful adds return HTTP `201`:
+添加成功时返回 HTTP `201`：
 
 ```json
 {
@@ -126,7 +174,7 @@ Successful adds return HTTP `201`:
 }
 ```
 
-Replace the current content without changing `doc_id`:
+在不改变 `doc_id` 的前提下替换当前内容：
 
 ```powershell
 curl.exe -sS -X PUT http://127.0.0.1:8000/documents/doc_01 `
@@ -134,7 +182,7 @@ curl.exe -sS -X PUT http://127.0.0.1:8000/documents/doc_01 `
   -F "mode=md"
 ```
 
-List descriptors with optional decimal cursor and positive limit:
+使用可选的十进制游标和正整数限制值列举描述：
 
 ```powershell
 curl.exe -sS "http://127.0.0.1:8000/documents?limit=50"
@@ -148,7 +196,7 @@ curl.exe -sS "http://127.0.0.1:8000/documents?limit=50"
       "document_revision": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "document_type": "md",
       "doc_name": "example.md",
-      "doc_description": "Example document",
+      "doc_description": "示例文档",
       "line_count": 120
     }
   ],
@@ -156,40 +204,42 @@ curl.exe -sS "http://127.0.0.1:8000/documents?limit=50"
 }
 ```
 
-Delete the active document:
+删除当前文档：
 
 ```powershell
 curl.exe -sS -X DELETE http://127.0.0.1:8000/documents/doc_01
 ```
 
-Document mutations are synchronous. A success response means the document,
-catalog, and derived indexes were published together; failed preparation does
-not expose a partially updated document.
+文档变更操作均为同步执行。成功响应表示文档、目录和派生索引已一同发布；
+准备过程失败时，不会暴露只更新了一部分的文档。
 
-## Search
+## 检索
 
-`POST /agent/search` accepts this request:
+`POST /agent/search` 接受以下请求：
 
 ```json
 {
-  "query": "What controls the reporting deadline?",
+  "bm25_query": "RAVEN-731 emergency rollback written approval",
+  "semantic_query": "Who must provide which approval before an emergency production rollback?",
   "levels": ["document", "section", "node"],
-  "doc_ids": ["doc_01"],
-  "mode": "auto",
-  "bm25_union_top_k": 0,
-  "allow_degraded": false
+  "doc_ids": ["doc_01"]
 }
 ```
 
-`query` is required. The other fields default to the values shown, except
-`doc_ids`, which defaults to all active documents. `levels` and `doc_ids` must
-not contain duplicates.
+`bm25_query` 与 `semantic_query` 均为必填字符串；去除首尾空白后长度必须为 1 至 1000。
+`bm25_query` 负责 BM25 词项检索，`semantic_query` 同时用于向量检索和重排。两条查询允许相同，
+但应尽可能保留互补表达。`levels` 默认包含所有层级，`doc_ids` 默认包含所有当前文档；
+`levels` 和 `doc_ids` 不得包含重复值。
 
-The response contains ranked identities, not evidence text or an answer:
+该端点固定执行 BM25 + semantic 双通道召回、RRF fusion 和语义重排，不接受模式选择或降级请求。
+旧字段 `query`、`mode`、`bm25_union_top_k` 与 `allow_degraded` 会被严格 schema 拒绝。
+BM25、semantic 或重排器任一不可用或执行失败时，整个请求失败；单路或双路零命中是合法成功结果。
+
+响应包含排序后的身份，而不是证据正文或答案：
 
 ```json
 {
-  "mode_used": "semantic_rerank",
+  "mode_used": "fusion_rerank",
   "visible_top_k": 10,
   "candidate_pool_size": 1,
   "document_hits": [
@@ -214,12 +264,7 @@ The response contains ranked identities, not evidence text or an answer:
   "warnings": [],
   "diagnostics": {
     "requested_levels": ["document", "section", "node"],
-    "channels": ["semantic"],
-    "bm25_union": {
-      "requested_top_k": 0,
-      "used": false,
-      "semantic_pool_preserved": true
-    },
+    "channels": ["bm25", "semantic"],
     "reranker": {
       "requested": true,
       "used": true
@@ -228,61 +273,15 @@ The response contains ranked identities, not evidence text or an answer:
 }
 ```
 
-`visible_top_k` is the recommended first evidence-reading prefix. `node_hits`
-contains the complete safe candidate pool, so an Agent can expand from the
-first 10 to 15, 30, or the full pool without running search again. Always read
-the returned `mode_used`, `warnings`, and diagnostics; do not infer the actual
-execution path from the requested mode.
+`visible_top_k` 是建议首先读取的证据候选前缀。`node_hits` 包含完整的安全候选池，
+因此 Agent 无需重新检索，即可将阅读范围从前 10 项扩展到 15 项、30 项或完整候选池。
+成功响应必须为 `fusion_rerank`，且 `diagnostics.channels` 同时包含 `bm25` 与 `semantic`。
+响应不暴露分通道候选、排名、分数、数量或 overlap 统计。底层后端仍保留 BM25、semantic、
+BM25 union 与可配置降级等内部能力，但这些能力不再通过本稳定 HTTP 合同暴露。
 
-### BM25 union
+## 发现与导航
 
-`bm25_union_top_k` controls candidate expansion on normal `auto` or `semantic`
-searches:
-
-- `0` keeps the healthy Semantic K40 pool without a BM25 union.
-- `N > 0` appends BM25 Top-N nodes not already in Semantic K40, deduplicates by
-  NodeRef, preserves all Semantic candidates, and reranks the complete union.
-- A positive value requires `section` or `node` in `levels` and is invalid with
-  `bm25` or `fusion` mode.
-- It does not disable the configured BM25 fallback when Semantic is unavailable
-  in `auto` mode.
-
-Example union request:
-
-```json
-{
-  "query": "termination notice period",
-  "levels": ["section", "node"],
-  "mode": "auto",
-  "bm25_union_top_k": 15,
-  "allow_degraded": false
-}
-```
-
-### Explicit degradation
-
-The reranker is part of the normal quality path. If it is unavailable,
-`allow_degraded: false` returns a service error instead of silently returning a
-lower-quality ranking. Set `allow_degraded: true` only when the caller accepts
-raw candidate ordering:
-
-```json
-{
-  "query": "termination notice period",
-  "levels": ["section", "node"],
-  "mode": "auto",
-  "bm25_union_top_k": 0,
-  "allow_degraded": true
-}
-```
-
-A degraded success uses a `mode_used` such as `semantic_degraded` or
-`bm25_fallback_degraded` and includes a reranker warning. Degradation permission
-does not convert arbitrary search failures into successes.
-
-## Discovery and navigation
-
-List current refs:
+列举当前引用：
 
 ```http
 GET /agent/documents?limit=50
@@ -300,7 +299,7 @@ GET /agent/documents?limit=50
 }
 ```
 
-Resolve document descriptors in request order:
+按请求顺序解析文档描述：
 
 ```http
 POST /agent/documents/descriptors
@@ -318,14 +317,12 @@ Content-Type: application/json
 }
 ```
 
-Resolve node descriptors by sending the same shape to
-`POST /agent/nodes/descriptors` under the `node_refs` key, with `node_id` added
-to each ref. When a node directly owns parser-extracted visuals, its descriptor
-also includes compact `visual_items`: each item has a stable visual ID, type,
-physical page, caption or table title, and an optional extracted asset ID. These
-are candidate locators for an Agent to inspect, not evidence or citations.
+解析节点描述时，使用相同结构调用 `POST /agent/nodes/descriptors`，将引用放入
+`node_refs` 字段，并在每个引用中增加 `node_id`。当节点直接拥有解析器提取的视觉内容时，
+它的描述还会包含紧凑的 `visual_items`。每项包含稳定的视觉 ID、类型、物理页码、图注或表格标题，
+以及可选的提取资产 ID。这些只是供 Agent 检查的候选定位信息，不是证据或引用。
 
-List roots:
+列举根节点：
 
 ```json
 {
@@ -338,9 +335,8 @@ List roots:
 }
 ```
 
-Send that body to `POST /agent/tree/roots`. It returns `root_node_ids`. For any
-interesting node, send a NodeRef plus optional child cursor and limit to
-`POST /agent/tree/node-guide`:
+将该请求体发送到 `POST /agent/tree/roots`，响应会返回 `root_node_ids`。对任意感兴趣的
+节点，可将 `NodeRef` 与可选的子节点游标和限制值发送到 `POST /agent/tree/node-guide`：
 
 ```json
 {
@@ -354,8 +350,7 @@ interesting node, send a NodeRef plus optional child cursor and limit to
 }
 ```
 
-The response is one atomic read of the direct parent, current node, and current
-page of direct children:
+响应是一次原子读取，包含直接父节点、当前节点和当前页的直接子节点：
 
 ```json
 {
@@ -363,38 +358,36 @@ page of direct children:
   "document_revision": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "parent": {
     "node_id": "0001",
-    "summary": "Parent text summary",
-    "visual_summary": "Parent visual summary"
+    "summary": "父节点文本摘要",
+    "visual_summary": "父节点视觉摘要"
   },
   "node": {
     "node_id": "0004",
-    "summary": "Current node text summary"
+    "summary": "当前节点文本摘要"
   },
   "children": [
     {
       "node_id": "0005",
-      "summary": "Child text summary"
+      "summary": "子节点文本摘要"
     }
   ],
   "next_cursor": null
 }
 ```
 
-Every guide item contains exactly `node_id`, `summary`, and, when available,
-`visual_summary`. A missing text summary is returned as `""`; a missing visual
-summary is omitted. Document identity appears only at the top level. A root has
-`parent: null`, and a leaf has `children: []`.
+每个向导项都精确包含 `node_id`、`summary`，并在有数据时包含 `visual_summary`。
+缺失的文本摘要返回 `""`，缺失的视觉摘要则省略该字段。文档身份只出现在顶层。根节点使用
+`parent: null`，叶节点使用 `children: []`。
 
-Pagination applies only to `children`; `parent` and `node` are returned on every
-page. A cursor beyond the child list succeeds with an empty list and
-`next_cursor: null`. A non-decimal string cursor uses `invalid_cursor`, and a
-non-positive integer limit uses `invalid_limit`; malformed input types use
-`invalid_request`. To move upward, construct a new revision-bound NodeRef from
-the top-level identity and `parent.node_id`. Guiding that parent reveals its
-direct children, including siblings; choosing which relationship to follow
-remains the calling Agent's responsibility.
+分页只作用于 `children`；每一页都会返回 `parent` 和 `node`。游标超出子节点列表时，
+请求仍会成功，但返回空列表和 `next_cursor: null`。非十进制字符串游标返回
+`invalid_cursor`，非正整数限制值返回 `invalid_limit`，输入类型错误返回 `invalid_request`。
 
-`POST /agent/tree` is a bounded convenience read:
+若要向上移动，可根据顶层身份和 `parent.node_id` 构造新的、绑定文档版本的 `NodeRef`。
+对该父节点读取向导后，可看到包含兄弟节点在内的所有直接子节点。选择继续跟随哪种关系，
+仍是调用方 Agent 的责任。
+
+`POST /agent/tree` 是一个受预算限制的便捷读取端点：
 
 ```json
 {
@@ -406,17 +399,16 @@ remains the calling Agent's responsibility.
 }
 ```
 
-When the tree fits, the response has `requires_navigation: false` and includes
-`tree`. When it does not fit, it has `requires_navigation: true`, reports
-`estimated_tokens`, omits `tree`, and includes `root_nodes`. Each root item has
-the `node_id`, title, summary, and `has_children` needed to choose a navigation
-path; document identity remains at the response top level. Construct a NodeRef
-from that identity and a selected root `node_id`, then continue with Node Guide.
-The backend never performs the Agent's tree-search strategy.
+响应始终包含 `estimated_tokens`。当整棵树符合预算时，`requires_navigation: false`
+且返回 `tree`；当它超出预算时，`requires_navigation: true`、`estimated_tokens` 为估算值，
+省略 `tree`，并提供 `root_nodes`。
+每个根节点项都包含选择导航路径所需的 `node_id`、标题、摘要和 `has_children`，文档身份仍位于响应顶层。
+使用该身份和选定的根 `node_id` 构造 `NodeRef`，然后通过节点向导继续导航。
+后端永远不会代替 Agent 执行树检索策略。
 
-## Evidence reads
+## 证据读取
 
-First resolve selected NodeRefs with `POST /agent/evidence/refs`:
+首先通过 `POST /agent/evidence/refs` 解析选定的 `NodeRef`：
 
 ```json
 {
@@ -430,8 +422,7 @@ First resolve selected NodeRefs with `POST /agent/evidence/refs`:
 }
 ```
 
-Markdown nodes return a `line_range`. Read one or more ranges with
-`POST /agent/evidence/lines`:
+Markdown 节点返回 `line_range`。使用 `POST /agent/evidence/lines` 读取一个或多个行范围：
 
 ```json
 {
@@ -446,9 +437,8 @@ Markdown nodes return a `line_range`. Read one or more ranges with
 }
 ```
 
-PDF nodes return `page_refs` and `extracted_asset_refs`. Read parsed pages with
-`POST /agent/evidence/pages`; `include` accepts a unique subset of `text`,
-`blocks`, and `assets`:
+PDF 节点返回 `page_refs` 和 `extracted_asset_refs`。使用 `POST /agent/evidence/pages`
+读取解析后的页面；`include` 接受 `text`、`blocks` 和 `assets` 中不重复的子集：
 
 ```json
 {
@@ -463,7 +453,7 @@ PDF nodes return `page_refs` and `extracted_asset_refs`. Read parsed pages with
 }
 ```
 
-Read extracted asset bytes with `POST /agent/evidence/assets`:
+使用 `POST /agent/evidence/assets` 读取提取资产的字节：
 
 ```json
 {
@@ -477,9 +467,8 @@ Read extracted asset bytes with `POST /agent/evidence/assets`:
 }
 ```
 
-The success value contains `media_type`, safe metadata, and `data_base64`; it
-never exposes a source path. To obtain a visual page for an Agent-controlled VLM
-workflow, send PageRefs to `POST /agent/evidence/rendered-pages`:
+成功结果包含 `media_type`、安全元数据和 `data_base64`，永远不会暴露源路径。若要为 Agent
+控制的 VLM 工作流取得视觉页面，将 `PageRef` 发送到 `POST /agent/evidence/rendered-pages`：
 
 ```json
 {
@@ -493,16 +482,24 @@ workflow, send PageRefs to `POST /agent/evidence/rendered-pages`:
 }
 ```
 
-Rendered pages are PNG at the fixed `png@200dpi` profile and return image bytes
-in `data_base64`. Deciding whether to invoke a VLM, inspect adjacent pages, or
-accept an observation as final evidence remains the Agent's job.
+渲染页面使用固定的 `png@200dpi` 配置生成 PNG，并在 `data_base64` 中返回图像字节。
+是否调用 VLM、检查相邻页面，或把某条观察接受为最终证据，仍由 Agent 决定。
 
-## Batch partial success
+在浏览器或文档查看器集成中，可将当前文档版本放入查询字符串，以读取原始 PDF：
 
-Descriptor and evidence endpoints are ordered batch APIs. Their top-level HTTP
-status is `200` when the batch itself is valid, even if individual refs fail.
-Each result carries its original zero-based `input_index` and exactly one of
-`value` or `error`:
+```http
+GET /agent/documents/doc_01/source?document_revision=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+响应类型为 `application/pdf`，并使用内联处置方式。返回任何字节前，都会根据当前工作区
+校验文档 ID 和版本；过期引用或非 PDF 引用会被拒绝。
+
+## 批量部分成功
+
+描述和证据端点都是有序批量接口。只要批量请求本身有效，顶层 HTTP 状态就是 `200`，
+即使其中某些引用失败。每条结果都带有从零开始的原始 `input_index`，并且只包含 `value`
+或 `error` 之一：
+下方 `message` 只作为人类可读说明；客户端应使用稳定的 `code` 判断错误，不应解析 `message`。
 
 ```json
 {
@@ -514,7 +511,7 @@ Each result carries its original zero-based `input_index` and exactly one of
         "document_revision": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "document_type": "md",
         "doc_name": "example.md",
-        "doc_description": "Example document",
+        "doc_description": "示例文档",
         "line_count": 120
       }
     },
@@ -522,7 +519,7 @@ Each result carries its original zero-based `input_index` and exactly one of
       "input_index": 1,
       "error": {
         "code": "stale_revision",
-        "message": "The reference does not match the active document revision.",
+        "message": "引用与当前文档版本不匹配。",
         "details": {
           "doc_id": "doc_02",
           "input_index": 1
@@ -533,28 +530,27 @@ Each result carries its original zero-based `input_index` and exactly one of
 }
 ```
 
-Handle each item independently. A malformed request or a backend contract
-failure still produces a top-level non-`200` error.
+应独立处理每一项。格式错误的请求或后端契约失败仍会产生顶层非 `200` 错误。
 
-## Status codes and errors
+## 状态码与错误
 
-| Status | Meaning |
+| 状态码 | 含义 |
 | --- | --- |
-| `200` | Successful read, update, delete, search, or valid batch |
-| `201` | Document added and published |
-| `404` | Requested document, node, line, page, asset, or render is unavailable |
-| `409` | The supplied identity conflicts with active state, commonly `stale_revision` |
-| `422` | JSON, multipart input, refs, pagination, token budget, or search options are invalid |
-| `500` | Internal failure or a backend service violated its response contract |
-| `503` | A required parser, index, retrieval channel, reranker, or service is unavailable |
+| `200` | 读取、更新、删除、检索成功，或批量请求有效 |
+| `201` | 文档已添加并发布 |
+| `404` | 请求的文档、节点、行、页、资产或渲染结果不可用 |
+| `409` | 提供的身份与当前状态冲突，常见于 `stale_revision` |
+| `422` | JSON、多部分输入、引用、分页、token 预算或检索选项无效 |
+| `500` | 发生内部失败，或后端服务违反了响应契约 |
+| `503` | 所需的解析器、索引、检索通道、重排器或服务不可用 |
 
-Top-level errors always use this safe envelope:
+顶层错误始终使用以下安全包装结构：
 
 ```json
 {
   "error": {
     "code": "stale_revision",
-    "message": "The reference does not match the active document revision.",
+    "message": "引用与当前文档版本不匹配。",
     "details": {
       "doc_id": "doc_01",
       "requested_revision": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -564,23 +560,21 @@ Top-level errors always use this safe envelope:
 }
 ```
 
-Messages and details are projected through a public allowlist and do not expose
-workspace paths, source text, credentials, or arbitrary service diagnostics.
-Search `warnings` and per-item batch `error` values use the same error body
-shape without changing an otherwise successful top-level status.
+错误消息和详情通过公开允许列表投影，不会暴露工作区路径、源文本、凭据或任意服务诊断。
+检索响应的 `warnings` 和批量结果中每项的 `error` 使用相同的错误体结构，但不会改变原本
+成功的顶层状态。
 
-## Standard-library client example
+## 标准库客户端示例
 
-[`examples/backend_agent_client.py`](../examples/backend_agent_client.py) uses
-only Python's standard library and communicates exclusively through HTTP. With
-the server running:
+[`examples/backend_agent_client.py`](../examples/backend_agent_client.py) 只使用 Python 标准库，并且只通过 HTTP
+与后端通信。服务运行后，可执行：
 
 ```powershell
 uv run python examples/backend_agent_client.py `
   /path/to/document.pdf `
-  "What were the reported annual results?" `
-  --allow-degraded
+  "年度业绩 报告 指标" `
+  "报告中的年度业绩是什么，包含哪些核心指标？"
 ```
 
-Use `--bm25-union-top-k 15` to exercise union retrieval, or omit
-`--allow-degraded` when a reranker is configured and required.
+第一个查询参数用于 BM25 词项检索，第二个用于向量检索和重排；两者都必须提供，
+示例不会在后端客户端中静默复制查询。

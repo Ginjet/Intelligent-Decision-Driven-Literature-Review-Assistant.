@@ -21,6 +21,7 @@ from typing import Any, TypeVar
 from index_tree.domain.errors import PageIndexError
 from index_tree.domain.models import BatchResult, DocumentRecord
 from index_tree.domain.refs import (
+    DocumentRef,
     ExtractedAssetRef,
     LineRangeRef,
     NodeRef,
@@ -42,7 +43,7 @@ from index_tree.infrastructure.search.sidecar import (
 from index_tree.infrastructure.workspace_store import WorkspaceSnapshot, WorkspaceStore
 
 
-RefT = TypeVar("RefT", NodeRef, PageRef, LineRangeRef, ExtractedAssetRef)
+RefT = TypeVar("RefT", DocumentRef, NodeRef, PageRef, LineRangeRef, ExtractedAssetRef)
 _MANAGED_DOC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _ASSET_ID_RE = re.compile(r"^asset-[0-9a-f]{64}$")
 _UNSAFE_PUBLIC_KEY_RE = re.compile(
@@ -405,6 +406,33 @@ class EvidenceService:
                     doc_id=record.doc_id,
                 )
         return payload
+
+    def get_document_source(
+        self,
+        document_ref: DocumentRef | Mapping[str, object],
+    ) -> bytes:
+        """Read the active PDF source for one revision-bound document ref."""
+
+        with self._write_lock:
+            snapshot = self._snapshot()
+            records = self._record_map(snapshot)
+            try:
+                ref = _coerce_ref(document_ref, DocumentRef)
+            except (TypeError, ValueError) as exc:
+                raise _invalid_reference("The document reference is invalid.") from exc
+            record, document = self._active_document(
+                snapshot,
+                records,
+                doc_id=ref.doc_id,
+                revision=ref.document_revision,
+            )
+            if record.document_type != "pdf":
+                raise _error(
+                    "source_unavailable",
+                    "Original source material is only available for PDF documents.",
+                    doc_id=ref.doc_id,
+                )
+            return self._source_bytes(record, document)
 
     def _asset_root(self, record: DocumentRecord) -> Path:
         root = self._managed_path(f"documents/{record.doc_id}/assets")

@@ -18,8 +18,6 @@ from ..model import (
     last_span,
     avg_char_width,
     EMPTY_RECT,
-    left_edge_key,
-    reading_order_key,
     numbering_kind,
     Line,
     case_signal,
@@ -32,7 +30,7 @@ from ..model import (
     _max_nan_propagating,
 )
 from ..stats import DocStats, PageStats
-from ..tokens import set_case_fold, TrieConfig, build_trie, tokenize_block
+from ..tokens import set_case_fold, TrieConfig, build_trie
 
 
 # Combined heading trie used to detect "first line is a section header" patterns

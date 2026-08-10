@@ -40,15 +40,20 @@ def _optional_score(value: object, field_name: str) -> float | None:
 
 @dataclass(frozen=True, slots=True)
 class SearchRequest:
-    query: str
+    bm25_query: str
+    semantic_query: str
     levels: tuple[str, ...] = SEARCH_LEVELS
     doc_ids: tuple[str, ...] | None = None
-    mode: Literal["auto", "bm25", "semantic", "fusion"] = "auto"
-    bm25_union_top_k: int = 0
-    allow_degraded: bool = False
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "query", _clean_string(self.query, "query"))
+        object.__setattr__(
+            self, "bm25_query", _clean_string(self.bm25_query, "bm25_query")
+        )
+        object.__setattr__(
+            self,
+            "semantic_query",
+            _clean_string(self.semantic_query, "semantic_query"),
+        )
         if isinstance(self.levels, (str, bytes)) or not isinstance(
             self.levels, Sequence
         ):
@@ -69,25 +74,13 @@ class SearchRequest:
             if len(doc_ids) != len(set(doc_ids)):
                 raise ValueError("doc_ids must not contain duplicates")
             object.__setattr__(self, "doc_ids", doc_ids)
-        if self.mode not in SEARCH_MODES:
-            raise ValueError(f"mode must be one of {SEARCH_MODES}")
-        if (
-            isinstance(self.bm25_union_top_k, bool)
-            or not isinstance(self.bm25_union_top_k, int)
-            or self.bm25_union_top_k < 0
-        ):
-            raise ValueError("bm25_union_top_k must be a non-negative integer")
-        if not isinstance(self.allow_degraded, bool):
-            raise ValueError("allow_degraded must be a boolean")
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "query": self.query,
+            "bm25_query": self.bm25_query,
+            "semantic_query": self.semantic_query,
             "levels": list(self.levels),
             "doc_ids": None if self.doc_ids is None else list(self.doc_ids),
-            "mode": self.mode,
-            "bm25_union_top_k": self.bm25_union_top_k,
-            "allow_degraded": self.allow_degraded,
         }
 
 

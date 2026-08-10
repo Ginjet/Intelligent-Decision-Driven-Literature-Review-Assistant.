@@ -3,23 +3,15 @@
 from __future__ import annotations
 
 import unicodedata
-from typing import Any, Iterable, Iterator, Optional
+from typing import Optional
 
 from ..model import (
-    _strip_diacritics,
     avg_char_width2,
     intervals_overlap,
-    to_number,
-    rect_union,
-    EMPTY_RECT,
     avg_char_width,
     Line,
     char_category,
     is_word_category,
-    is_punct_category,
-    letter_count,
-    punct_count,
-    info_weight,
     Block,
 )
 

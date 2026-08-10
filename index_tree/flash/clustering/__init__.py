@@ -10,32 +10,6 @@ reading-order key match, so the successor uses ``bisect_left`` and the
 predecessor uses ``bisect_right - 1``.
 """
 
-import re
-from dataclasses import dataclass, field
-from typing import Optional
-
-from sortedcontainers import SortedKeyList
-
-from ..model import (
-    _UNICODE_WHITESPACE_CLASS,
-    avg_char_width2,
-    Span,
-    magnitude_ratio,
-    same_x_extent,
-    same_y_extent,
-    append_span,
-    last_span,
-    avg_char_width,
-    raw_text_of_line,
-    text_of_line,
-    reading_order_key,
-    left_edge_key,
-    numbering_kind,
-    Line,
-    letter_count,
-    is_upper_dominant,
-)
-
 from .merge_rules import (
     TRAILING_DOT_LEADER_RE,
     span_continues_line,
@@ -44,11 +18,8 @@ from .merge_rules import (
     should_merge_lines,
 )
 from .build import (
-    _skip_mark_only,
     build_initial_lines,
-    _is_label_stack,
     LinesContainer,
-    _set_add,
     cluster_lines,
 )
 
@@ -63,6 +34,7 @@ __all__ = [
     "pick_closer_neighbor",
     "should_merge_lines",
     "build_initial_lines",
+    "LinesContainer",
     "cluster_lines",
     "TRAILING_DOT_LEADER_RE",
 ]

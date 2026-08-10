@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
 from typing import Protocol
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 import numpy as np
+
+from ...config import load_project_environment
 
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -78,7 +79,9 @@ class UrllibJsonTransport:
 def resolve_ollama_base_url(explicit_endpoint: str | None = None) -> str:
     endpoint = (explicit_endpoint or "").strip()
     if not endpoint:
-        endpoint = os.getenv("PAGEINDEX_OLLAMA_BASE_URL", "").strip()
+        endpoint = load_project_environment().get(
+            "PAGEINDEX_OLLAMA_BASE_URL", ""
+        ).strip()
     if not endpoint:
         endpoint = DEFAULT_OLLAMA_BASE_URL
     return endpoint.rstrip("/")

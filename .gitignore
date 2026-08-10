@@ -11,6 +11,7 @@ env/
 __pypackages__/
 .cache/
 /.local/
+node_modules/
 
 # Build output
 build/
@@ -22,9 +23,9 @@ dist-*/
 # Local configuration and secrets
 .env
 .env.*
-!.env.example
+!.env.local.example
+!.env.evaluation.example
 /agent.toml
-/examples/react_agent/agent.toml
 *.pem
 *.key
 *.p12
@@ -56,6 +57,9 @@ dist-*/
 /examples/documents/
 /examples/tutorials/
 /scripts/
+!/scripts/
+!/scripts/*.py
+!/scripts/*.ps1
 /tools/
 /CLAUDE.md
 
@@ -76,3 +80,4 @@ htmlcov/
 .DS_Store
 Thumbs.db
 /reference/
+/agent/
