@@ -238,6 +238,37 @@ class RagasScorer:
                     retries=retries,
                 )
 
+    async def _judge_answerable_refusal(
+        self,
+        *,
+        question: str,
+        response: str,
+        reference: str,
+        structural_refusal: bool,
+    ) -> tuple[bool, str | None, Any | None, str | None]:
+        """Pure semantic false-refusal check for answerable responses."""
+        if structural_refusal:
+            return True, "structural", None, None
+        if not response.strip():
+            return False, "none", None, None
+        from .refusal_judge import (
+            judge_answerable_refusal,
+            semantic_refusal_holds,
+        )
+
+        try:
+            verdict = await judge_answerable_refusal(
+                self._llm,
+                question=question,
+                response=response,
+                reference=reference,
+                provider_retries=self.provider_retries,
+            )
+        except Exception as exc:
+            return False, "error", None, f"{type(exc).__name__}: {exc}"[:1000]
+        holds = semantic_refusal_holds(verdict)
+        return holds, "semantic" if holds else "none", verdict, None
+
     async def score_one(self, collected: CollectedCase, gold: GoldCase) -> ScoredCase:
         metrics = self._get_metrics()
         audit = gold_evidence_audit(gold)
@@ -280,8 +311,8 @@ class RagasScorer:
             )
             for metric_name in ("faithfulness", "context_precision", "context_recall"):
                 values.append(MetricValue(metric=metric_name, status="not_applicable"))
-            refusal_detected = _refusal_detected(response)
             structural_refusal = _structural_refusal(collected)
+            refusal_detected = structural_refusal
             correct_refusal = structural_refusal
             refusal_basis = "structural" if structural_refusal else None
             refusal_verdict = None
@@ -289,7 +320,7 @@ class RagasScorer:
             if not structural_refusal and collected.outcome == "answered":
                 from .refusal_judge import (
                     judge_semantic_refusal,
-                    semantic_refusal_holds,
+                    unanswerable_refusal_holds,
                 )
 
                 try:
@@ -308,8 +339,9 @@ class RagasScorer:
                     refusal_judge_error = f"{type(exc).__name__}: {exc}"[:1000]
                 else:
                     refusal_verdict = verdict
-                    if semantic_refusal_holds(verdict):
+                    if unanswerable_refusal_holds(verdict):
                         correct_refusal = True
+                        refusal_detected = True
                         refusal_basis = "semantic"
                     else:
                         refusal_basis = "none"
@@ -334,11 +366,22 @@ class RagasScorer:
         if not retrieved_contexts:
             for metric_name in ANSWERABLE_METRICS:
                 values.append(MetricValue(metric=metric_name, status="evidence_unavailable"))
+            false_refusal, refusal_basis, refusal_verdict, refusal_judge_error = (
+                await self._judge_answerable_refusal(
+                    question=user_input,
+                    response=response,
+                    reference=reference,
+                    structural_refusal=_structural_refusal(collected),
+                )
+            )
             return ScoredCase(
                 case_id=collected.case_id,
                 record_status="evidence_unavailable",
                 answerability=gold.answerability,
-                false_refusal=_refusal_detected(response),
+                false_refusal=false_refusal,
+                refusal_basis=refusal_basis,
+                refusal_verdict=refusal_verdict,
+                refusal_judge_error=refusal_judge_error,
                 citation_locator_hits=locator_hits,
                 citation_locator_total=locator_total,
                 elapsed_seconds=collected.elapsed_seconds,
@@ -381,12 +424,22 @@ class RagasScorer:
                 retrieved_contexts=retrieved_contexts,
             )
         )
-        false_refusal = _refusal_detected(response)
+        false_refusal, refusal_basis, refusal_verdict, refusal_judge_error = (
+            await self._judge_answerable_refusal(
+                question=user_input,
+                response=response,
+                reference=reference,
+                structural_refusal=_structural_refusal(collected),
+            )
+        )
         return ScoredCase(
             case_id=collected.case_id,
             record_status=collected.record_status,
             answerability=gold.answerability,
             false_refusal=false_refusal,
+            refusal_basis=refusal_basis,
+            refusal_verdict=refusal_verdict,
+            refusal_judge_error=refusal_judge_error,
             citation_locator_hits=locator_hits,
             citation_locator_total=locator_total,
             elapsed_seconds=collected.elapsed_seconds,
@@ -522,14 +575,6 @@ class RagasScorer:
             f"elapsed={time.monotonic() - started:.0f}s"
         )
         return results
-
-
-def _refusal_detected(response: str) -> bool:
-    lowered = response.casefold()
-    for token in ("不确定", "无法判断", "无法确定", "cannot determine", "not determinable"):
-        if token in lowered:
-            return True
-    return False
 
 
 def _structural_refusal(collected: CollectedCase) -> bool:

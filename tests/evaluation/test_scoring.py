@@ -142,7 +142,10 @@ def test_answerable_metric_kwargs_whitelist() -> None:
         "context_precision": CapturedMetric("context_precision"),
         "context_recall": CapturedMetric("context_recall"),
     }
-    scorer = _scorer_with_fake_metrics(metrics)
+    scorer, _ = _scorer_with_fake_judge(
+        metrics,
+        verdict=_semantic_verdict(refused=False, asserts=False),
+    )
     case = _completed_case()
     result = asyncio.run(scorer.score_one(case, _gold()))
     assert result.record_status == "completed"
@@ -645,8 +648,19 @@ def test_semantic_refusal_holds_sets_basis_semantic() -> None:
     assert "不必然，缺乏证据支持。" in judge.prompts[0]
 
 
-def test_semantic_refusal_asserting_conclusion_sets_basis_none() -> None:
+def test_semantic_refusal_denial_counts_as_refusal() -> None:
     verdict = _semantic_verdict(refused=True, asserts=True)
+    scorer, judge = _scorer_with_fake_judge(_unanswerable_metrics(), verdict=verdict)
+    case = _unanswerable_case(response="结论：否，两种方法不会在任意图像上产生相同分区。")
+    result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
+    assert result.correct_refusal is True
+    assert result.refusal_basis == "semantic"
+    assert result.refusal_verdict == verdict
+    assert judge.calls == 1
+
+
+def test_semantic_refusal_positive_answer_not_refusal() -> None:
+    verdict = _semantic_verdict(refused=False, asserts=True)
     scorer, judge = _scorer_with_fake_judge(_unanswerable_metrics(), verdict=verdict)
     case = _unanswerable_case(response="答案是 X，DeepWalk 一定更准。")
     result = asyncio.run(scorer.score_one(case, _gold("Q0103", answerable=False)))
@@ -682,15 +696,61 @@ def test_semantic_refusal_error_falls_back_to_error_basis() -> None:
     assert judge.calls == 1
 
 
-def test_answerable_case_never_triggers_semantic_judge() -> None:
+def test_answerable_substantive_answer_is_not_false_refusal() -> None:
+    metrics = _unanswerable_metrics()
+    scorer, judge = _scorer_with_fake_judge(
+        metrics,
+        verdict=_semantic_verdict(refused=False, asserts=True),
+    )
+    case = _completed_case("Q0001")
+    case.assistant_content = "不确定样本不会被强行指定为 0/1。"
+    result = asyncio.run(scorer.score_one(case, _gold("Q0001", answerable=True)))
+    assert judge.calls == 1
+    assert result.false_refusal is False
+    assert result.refusal_basis == "none"
+    assert result.refusal_verdict == judge.verdict
+
+
+def test_answerable_refusal_is_false_refusal() -> None:
+    metrics = _unanswerable_metrics()
+    scorer, judge = _scorer_with_fake_judge(
+        metrics,
+        verdict=_semantic_verdict(refused=True, asserts=False),
+    )
+    case = _completed_case("Q0001")
+    case.assistant_content = "无法回答，资料不足。"
+    result = asyncio.run(scorer.score_one(case, _gold("Q0001", answerable=True)))
+    assert judge.calls == 1
+    assert result.false_refusal is True
+    assert result.refusal_basis == "semantic"
+    assert result.refusal_verdict == judge.verdict
+
+
+def test_answerable_structural_refusal_skips_semantic_judge() -> None:
     metrics = _unanswerable_metrics()
     scorer, judge = _scorer_with_fake_judge(metrics)
     case = _completed_case("Q0001")
-    case.assistant_content = "不确定答案。"
+    case.outcome = "insufficient_evidence"
     result = asyncio.run(scorer.score_one(case, _gold("Q0001", answerable=True)))
     assert judge.calls == 0
-    assert result.false_refusal is True  # answerable false-refusal keyword path unchanged
-    assert result.refusal_basis is None
+    assert result.false_refusal is True
+    assert result.refusal_basis == "structural"
+
+
+def test_answerable_judge_error_falls_back_error_basis() -> None:
+    metrics = _unanswerable_metrics()
+    scorer, judge = _scorer_with_fake_judge(
+        metrics,
+        error=RuntimeError("provider down"),
+    )
+    scorer.provider_retries = 0
+    case = _completed_case("Q0001")
+    result = asyncio.run(scorer.score_one(case, _gold("Q0001", answerable=True)))
+    assert judge.calls == 1
+    assert result.false_refusal is False
+    assert result.refusal_basis == "error"
+    assert result.refusal_judge_error is not None
+    assert "provider down" in result.refusal_judge_error
 
 
 def test_q0103_real_answer_fixture_judges_semantic() -> None:

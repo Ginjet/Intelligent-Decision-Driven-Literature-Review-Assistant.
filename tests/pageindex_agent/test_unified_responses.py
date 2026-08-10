@@ -169,7 +169,7 @@ def test_formal_nested_tool_schemas_are_strict_and_explicit():
     assert search["properties"]["doc_ids"]["type"] == ["array", "null"]
     assert search["properties"]["doc_ids"]["items"]["enum"] == ["doc_1"]
     assert search["properties"]["doc_ids"]["minItems"] == 1
-    assert search["properties"]["doc_ids"]["uniqueItems"] is True
+    assert "uniqueItems" not in search["properties"]["doc_ids"]
     evidence_tasks = inspect["evidence_task_ids"]
     assert evidence_tasks["items"]["pattern"] == "^et_[0-9]{3,}$"
     ledger_status = schemas["manage_research_ledger"]["parameters"]["properties"]["updates"]["items"]["properties"]["status"]
