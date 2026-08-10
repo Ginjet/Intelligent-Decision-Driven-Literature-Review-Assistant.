@@ -121,6 +121,12 @@ def _project_node_passage(
     if not summary:
         fallback = _text(node.get("embedding_text"), "embedding_text")
         if not fallback:
+            fallback = _text(node.get("visual_summary"), "visual_summary")
+        if not fallback:
+            fallback = _title_path(node.get("title_path"))
+        if not fallback:
+            fallback = _text(node.get("title"), "title")
+        if not fallback:
             raise RerankerInputError(
                 "nodes without a summary require embedding_text as a fallback"
             )

@@ -192,7 +192,7 @@ def run_corpus_pipeline(
     backend: str = "pipeline",
     retries: int = 2,
     retry_backoff_seconds: float = 2.0,
-    enhance_workers: int = 4,
+    enhance_workers: int = 30,
 ) -> dict[str, str]:
     """Parse PDFs serially and upload each as soon as its parse completes.
 

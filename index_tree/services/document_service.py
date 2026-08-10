@@ -15,6 +15,7 @@ import inspect
 import logging
 from pathlib import Path
 import re
+import tempfile
 from threading import RLock
 from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
@@ -27,6 +28,7 @@ from index_tree.domain.models import (
     PreparedIndexes,
     UploadedDocument,
 )
+from index_tree.infrastructure.assets import publish_asset_staging
 from index_tree.infrastructure.search.sidecar import (
     build_search_sidecar,
     validate_search_sidecar,
@@ -198,17 +200,13 @@ class DocumentService:
         *,
         document_type: DocumentType,
         doc_id: str,
-        staging: StagingArea,
+        assets_root: Path | None = None,
     ) -> ParsedDocument:
         try:
             parsed = self.parser.parse(
                 upload,
                 doc_id=doc_id,
-                assets_root=(
-                    staging.assets_staging_root
-                    if document_type == "pdf"
-                    else None
-                ),
+                assets_root=assets_root,
             )
         except PageIndexError:
             raise
@@ -571,16 +569,19 @@ class DocumentService:
         with self._write_lock:
             existing = self.workspace.list_documents()
             doc_id = self._new_doc_id(existing)
-            source_hash = _source_hash(upload.content)
-            staging: StagingArea | None = None
-            try:
-                staging = self._stage_document(None, self._snapshot_token())
-                staging.write_source(upload.content)
+        source_hash = _source_hash(upload.content)
+        staging: StagingArea | None = None
+        prepared: PreparedIndexes | None = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="pageindex-add-") as temp_dir:
+                assets_root = (
+                    Path(temp_dir) / "assets" if document_type == "pdf" else None
+                )
                 parsed = self._parse(
                     upload,
                     document_type=document_type,
                     doc_id=doc_id,
-                    staging=staging,
+                    assets_root=assets_root,
                 )
                 document, sidecar, revision = self._canonical_payload(
                     parsed,
@@ -596,18 +597,27 @@ class DocumentService:
                     source_relative_path=f"documents/{doc_id}/source.{document_type}",
                     document_relative_path=f"documents/{doc_id}/document.json",
                 )
-                staging.bind_record(record)
-                staging.write_document(document)
-                current = self._current_sidecars()
-                delta = DocumentDelta(
-                    action="add",
-                    doc_id=doc_id,
-                    document_revision=record.document_revision,
-                    sidecar=sidecar,
-                )
-                prepared = self._prepare_indexes(current, delta, staging)
-                self._publish(staging, delta=delta, action="add")
-                self._clear_parse_checkpoint(upload)
+                with self._write_lock:
+                    staging = self._stage_document(None, self._snapshot_token())
+                    staging.write_source(upload.content)
+                    if assets_root is not None and assets_root.is_dir():
+                        publish_asset_staging(
+                            assets_root,
+                            staging.assets_staging_root,
+                            assets=document.get("parsed_assets"),
+                        )
+                    staging.bind_record(record)
+                    staging.write_document(document)
+                    current = self._current_sidecars()
+                    delta = DocumentDelta(
+                        action="add",
+                        doc_id=doc_id,
+                        document_revision=record.document_revision,
+                        sidecar=sidecar,
+                    )
+                    prepared = self._prepare_indexes(current, delta, staging)
+                    self._publish(staging, delta=delta, action="add")
+                    self._clear_parse_checkpoint(upload)
                 return DocumentMutationResult(
                     action="add",
                     doc_id=record.doc_id,
@@ -617,19 +627,19 @@ class DocumentService:
                     changed=True,
                     diagnostics=prepared.to_dict()["diagnostics"],
                 )
-            except PageIndexError as exc:
-                self._discard(staging, exc)
-                raise
-            except Exception as exc:
-                self._discard(staging, exc)
-                raise _error(
-                    "document_update_failed",
-                    f"Failed to add document: {exc}",
-                    doc_id=doc_id,
-                ) from exc
-            except BaseException as exc:
-                self._discard(staging, exc)
-                raise
+        except PageIndexError as exc:
+            self._discard(staging, exc)
+            raise
+        except Exception as exc:
+            self._discard(staging, exc)
+            raise _error(
+                "document_update_failed",
+                f"Failed to add document: {exc}",
+                doc_id=doc_id,
+            ) from exc
+        except BaseException as exc:
+            self._discard(staging, exc)
+            raise
 
     def update(
         self,
@@ -678,7 +688,11 @@ class DocumentService:
                     upload,
                     document_type=document_type,
                     doc_id=doc_id,
-                    staging=staging,
+                    assets_root=(
+                        staging.assets_staging_root
+                        if document_type == "pdf"
+                        else None
+                    ),
                 )
                 document, sidecar, revision = self._canonical_payload(
                     parsed,

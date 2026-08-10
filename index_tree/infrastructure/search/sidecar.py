@@ -385,6 +385,15 @@ def build_search_sidecar(
             record["summary"] if row_kind == "branch" else leaf_text,
         )
         record["embedding_text_hash"] = _sha256_text(record["embedding_text"])
+        if not (
+            record["summary"]
+            or record["embedding_text"]
+            or record["visual_summary"]
+            or record["title"]
+            or record["title_path_text"]
+            or record["leaf_text"]
+        ):
+            continue
         if doc_type == "pdf":
             if "start_index" in source:
                 record["start_index"] = source.get("start_index")
