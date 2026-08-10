@@ -42,35 +42,37 @@ reference/test gold（仅 collect 读取 id/question_zh）
 
 ## 依赖与安装
 
-`evaluation` 是一个独立 dependency group，**默认不安装**；生产 `pageindex_agent` /
-`index_tree` 不会导入它，Ragas、anthropic、instructor 只在 `preflight`/`score` 路径 lazy import。
+`evaluation` 已加入 `pyproject.toml` 的 `default-groups`，`uv sync --frozen` 会默认安装；
+生产 `pageindex_agent` / `index_tree` 不会导入它，Ragas、anthropic、instructor 只在
+`preflight`/`score` 路径 lazy import。
 
 ```powershell
 uv sync --frozen --group evaluation
 ```
 
-默认安装（`uv sync --dev`）不包含该组。Ragas 0.4.3 会拉入其 langchain/datasets 等传递依赖，
-这些只在安装本组时出现。
+Ragas 0.4.3 会拉入其 langchain/datasets 等传递依赖。
 
 ## 配置
 
 ### 评测 profile（可提交）
 
-`config/ragas-evaluation.toml` 定义五个 profile：
+`config/ragas-evaluation.toml` 定义六个 profile：
 
 - `opencode_go_baseline`：正式 baseline，评审模型 `deepseek-v4-pro`（`judge_tier=baseline`）。
 - `opencode_go_smoke`：低成本 smoke，评审模型 `deepseek-v4-flash`（`judge_tier=budget-smoke`）。
 - `opencode_go_responses`：Responses 协议示例，`gpt-5.6-luna`。
 - `opencode_go_messages`：Anthropic Messages 协议示例，`qwen3.7-max`。
+- `opencode_go_mimo`：正式候选评审，`mimo-v2.5-pro`。
 - `openai_reference`：OpenAI 参考评审，`gpt-4o-mini`（`judge_tier=reference`）。
 
 关键规则：
 
 - `wire_api` 默认 `auto`：**按 `model` 名自动推断协议**，用户只需改 `model` 一行即可切换。
   - `gpt-5.6-luna`/`sol`/`terra` → `responses`（OpenAI Responses）
-  - `minimax-m3`/`m2.7`/`m2.5`、`qwen3.8-max`、`qwen3.7-max`、`qwen3.7-plus`、`qwen3.6-plus`
+  - `minimax-m3`/`m2.7`/`m2.5`、`qwen3.8-max`、`qwen3.7-max`、`qwen3.7-plus`、
+    `qwen3.6-plus`、`qwen3.5-plus`
     → `messages`（Anthropic Messages）
-  - 其余已知 Go 模型（`glm-5.2/5.1`、`kimi-*`、`deepseek-v4-*`、`mimo-*`、`hy3`、`grok-4.5`）
+  - 其余已知 Go 模型（`glm-*`、`kimi-*`、`deepseek-v4-*`、`mimo-*`、`hy3*`、`grok-4.5`）
     → `chat_completions`（OpenAI-compatible）
   - 未收录的模型名 + `auto` 时，preflight 明确报错（不会静默选错协议）；此时显式设
     `wire_api` 即可。
@@ -143,8 +145,9 @@ uv run --frozen --group evaluation python -m evaluation.cli run `
 pwsh -File .\scripts\run_ragas_eval.ps1 -Step Full -Profile opencode_go_baseline
 ```
 
-或去掉 case filter 的 `run` 命令。完整 baseline 是**显式付费操作**：Agent 严格串行、
-Ragas 并发默认 2、单指标 provider retry 默认 2。请先在 OpenCode console 监控用量。
+或去掉 case filter 的 `run` 命令。完整 baseline 是**显式付费操作**：Agent 严格串行；
+评分并发默认不限（可用 `--max-concurrency` 限制），单指标 provider retry 默认 2。
+请先在 OpenCode console 监控用量。
 若用 Flash 跑完整集，报告会标记 `judge_tier=budget-smoke`，不得与 Pro baseline 直接混合比较。
 
 ## 恢复与评分重试
@@ -154,6 +157,8 @@ Ragas 并发默认 2、单指标 provider retry 默认 2。请先在 OpenCode co
   `scripts/run_ragas_eval.ps1 -Step Resume -RunId <run_id>` 继续（或直接 `collect`）。
 - **评分重试**：`score` 只消费不可变 `cases.jsonl` 和 gold，不触发 Agent。
   已有相同协议指纹与样本 hash 的有效分数跳过；`score_error` 可按显式重试策略重试。
+  需要强制重评有效分数时，可在 `-Step ScoreOnly` 后加 `-OverwriteScore`
+  （对应 CLI `--overwrite-score`），重评只影响评分，不重新采集。
 
 ```powershell
 pwsh -File .\scripts\run_ragas_eval.ps1 -Step ScoreOnly -RunId <run_id>
@@ -179,6 +184,10 @@ workspace `/.local/scratch/ragas/<run_id>/`。
 - 每次 run 使用独立 PageIndex workspace、Agent SQLite、session DB 和端口。
 - 启动前拒绝复用默认 `workspace/`、默认 `agent.db`、默认 session DB。
 - 评测 provider 的 key/env 不注入 Agent 子进程。
+- Agent 子进程通过 `PAGEINDEX_AGENT_CONFIG` 指向 run 专属 `agent.toml`；
+  评测隔离不会把评测 env 文件中的凭据注入 Agent。被测 profile 的
+  `credential_env`（如 `DEEPSEEK_API_KEY`）需要单独在 Agent 进程环境中提供，
+  或位于该 `agent.toml` 同目录的 `.env` 中。
 - `--keep-services` 仅调试用；停止时使用 run manifest 中的 PID 清单。
 - 评测开启的唯一事实是命令是否被调用、run manifest 是否存在；没有常驻后台评测。
 
@@ -192,5 +201,9 @@ workspace `/.local/scratch/ragas/<run_id>/`。
 - 首版视觉只评估 Agent 记录的 `visual_finding` 文本，不评估原始图片忠实度。
 - 不可回答 case 的 Context Precision/Recall 与首版 Faithfulness 固定为
   `not_applicable`，不以 0 分代替；正确拒答单独统计。
+- 拒答判定使用纯语义 rubric（`semantic-refusal-rubric.v3`）：不可答题对题目本身
+  持否定，或拒绝给出有证据支持的判断，都算正确拒答；可答题只有整体拒绝且没有
+  实质结论时才判为误拒（`answerable-refusal-rubric.v1`），正文讨论“不确定性”
+  等概念不属于误拒。
 - N/A、Agent failure、score error 不进入数值均值。
 - 低分、部分失败、评分失败都原样报告，不过滤、不重写。

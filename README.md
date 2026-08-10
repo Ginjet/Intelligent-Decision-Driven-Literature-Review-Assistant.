@@ -22,7 +22,8 @@
 
 - React 19 + Vite 研究工作台通过同源 Agent 网关管理文档、会话、研究轮次和引用。
 - 文档库支持 PDF 与 Markdown 上传、单份删除和批量删除，上传或删除期间会立即显示进度。
-- 前端可在 DeepSeek V4 Flash/Pro 和 GPT 5.6 Luna/Sol/Terra 之间选择；模型在下一轮开始时锁定。
+- 前端可在 DeepSeek V4 Flash/Pro、GPT 5.6 Luna/Sol/Terra，以及 OpenCode Go
+  端点的 DeepSeek V4 Flash / GPT 5.6 Luna 之间选择；模型在下一轮开始时锁定。
 - 研究过程通过 SSE 显示带目的、工具和文档/页码定位的公开进度，右侧研究轨迹与当前轮次同步刷新。
 - 引用检查器按 `document_revision` 校验来源；PDF 引用直接内嵌原始文件并跳转到引用页。
 - 会话与研究记录保存在 SQLite；新轮次使用完整公开对话历史和持久化的实体指代解析结果。
@@ -61,7 +62,9 @@
 - 使用语义检索时，需要可用的 embedding 提供方；
 - 使用本地 reranker 或 MinerU 时，需要对应模型和运行环境。
 
-默认 PDF 解析器为 `native`，不要求 MinerU。默认语义检索路径使用本机 Ollama 的
+代码默认 PDF 解析器为 `auto`（优先 MinerU，失败回退原生）；仓库
+`config/backend.toml` 当前配置为 `mineru`。需要无 MinerU 环境时，可将
+`pdf_parser` 改为 `native`。默认语义检索路径使用本机 Ollama 的
 `qwen3-embedding:0.6b`，地址为 `http://127.0.0.1:11434`。
 
 ### 安装依赖
@@ -108,6 +111,8 @@ HF_TOKEN=
 | `gpt-5.6-terra` | GPT 5.6 Terra | `OPENAI_API_KEY` | 支持 |
 | `deepseek-v4-flash` | DeepSeek V4 Flash | `DEEPSEEK_API_KEY` | 仅文本 |
 | `deepseek-v4-pro` | DeepSeek V4 Pro | `DEEPSEEK_API_KEY` | 仅文本 |
+| `opencode-deepseek-v4-flash` | DeepSeek V4 Flash（OpenCode Go） | `DEEPSEEK_API_KEY` | 仅文本 |
+| `opencode-gpt-5.6-luna` | GPT 5.6 Luna（OpenCode Go） | `DEEPSEEK_API_KEY` | 支持 |
 
 `deepseek-v4-pro` 是预留的 Responses 模型配置；在 DeepSeek 官方端点支持该模型的
 Responses 协议前，不要将它用于实际研究轮次。前端只允许选择已配置对应凭据的
@@ -309,8 +314,8 @@ POST /agent/evidence/rendered-pages
 ```powershell
 uv run python .\examples\backend_agent_client.py `
   C:\path\to\document.pdf `
-  "文档规定的报告期限是什么？" `
-  --allow-degraded
+  "RAVEN-731 rollback approval" `
+  "Who must approve an emergency production rollback?"
 ```
 
 Python 嵌入式接口：

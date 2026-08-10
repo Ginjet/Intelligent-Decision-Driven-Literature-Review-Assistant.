@@ -97,7 +97,7 @@ pwsh -File scripts/start_pageindex_backend.ps1 -NoAutoStartOllama
 
 ## Agent 模型配置
 
-`config/agent.toml` 当前定义了五个 Responses API 模型配置：
+`config/agent.toml` 当前定义了七个 Responses API 模型配置：
 
 | 配置 ID | 模型 | 凭据 | 视觉 |
 | --- | --- | --- | --- |
@@ -106,10 +106,13 @@ pwsh -File scripts/start_pageindex_backend.ps1 -NoAutoStartOllama
 | `gpt-5.6-terra` | `gpt-5.6-terra` | `OPENAI_API_KEY` | 启用 |
 | `deepseek-v4-flash` | `deepseek-v4-flash` | `DEEPSEEK_API_KEY` | 禁用 |
 | `deepseek-v4-pro` | `deepseek-v4-pro` | `DEEPSEEK_API_KEY` | 禁用 |
+| `opencode-deepseek-v4-flash` | `deepseek-v4-flash` | `DEEPSEEK_API_KEY` | 禁用 |
+| `opencode-gpt-5.6-luna` | `gpt-5.6-luna` | `DEEPSEEK_API_KEY` | 启用 |
 
 `active_profile` 选择网关启动时使用的模型。缺少凭据的配置仍会显示在工作区中，但无法选择。
 DeepSeek 配置会按仅文本能力校验，不能启用视觉附件。当研究动作需要视觉证据时，GPT 配置可以接收
-渲染后的 PDF 页面或提取资产。
+渲染后的 PDF 页面或提取资产。`opencode-*` 配置走 OpenCode Go 端点
+（`https://opencode.ai/zen/go/v1`），凭据仍读取 `DEEPSEEK_API_KEY`。
 
 在 React 工作区中更换模型时，新选择会排期到下一个研究轮次。已在运行或已停止的轮次保留原模型快照。
 下一轮开始时，网关会使用选定配置重建 Agent，然后清除待生效选择。运行时选择不会改写
@@ -126,7 +129,7 @@ DeepSeek 配置会按仅文本能力校验，不能启用视觉附件。当研�
 
 | 能力 | 运行时要求 |
 | --- | --- |
-| HTTP API、工作区、Markdown、BM25、原生 PDF 解析 | 从锁文件安装的 Python 环境；原生 PDF 解析器为默认值，不需要 MinerU 模型 |
+| HTTP API、工作区、Markdown、BM25、原生 PDF 解析 | 从锁文件安装的 Python 环境；仓库默认配置使用 MinerU，切到 `native` 后不需要 MinerU 模型 |
 | 语义检索 | 一个 embedding 提供方；默认为位于 `http://127.0.0.1:11434` 且使用 `qwen3-embedding:0.6b` 的 Ollama |
 | 本地重排 | PyTorch/Transformers 和已配置的 Hugging Face 模型；设备为 `auto` 时，有 CUDA 则使用 CUDA，否则使用 CPU |
 | MinerU PDF 解析 | 已安装的 MinerU CLI、其模型资产，以及选定 MinerU 后端所支持的计算资源 |
@@ -139,9 +142,13 @@ DeepSeek 配置会按仅文本能力校验，不能启用视觉附件。当研�
 
 MinerU 是已安装依赖，而不是可选扩展。仅安装它不会自动启用：
 
-- `pdf_parser="native"` 为默认值，使用原生提取。
+- `pdf_parser="auto"` 为代码默认值，优先尝试 MinerU；必须使用已配置的原生回退时，
+  会记录回退链。
+- `pdf_parser="native"` 只使用原生提取，不需要 MinerU 模型。
 - `pdf_parser="mineru"` 要求 MinerU 必须成功；CLI 不可用或解析失败都会报错。
-- `pdf_parser="auto"` 优先尝试 MinerU；必须使用已配置的原生回退时，会记录回退链。
+
+仓库 `config/backend.toml` 当前配置 `pdf_parser="mineru"`；需要无 MinerU 环境时，
+可改为 `native` 或 `auto`。
 
 使用 `uv run` 或在已激活的虚拟环境中启动后端，以便已安装的 `mineru` 可执行文件位于 `PATH` 中。
 通过绝对路径调用 `.venv\Scripts\python.exe` 不会自动更新 `PATH`；自定义启动器必须在 `PATH` 前方加入
@@ -200,12 +207,14 @@ PAGEINDEX_ALLOW_DEGRADED
 PAGEINDEX_OLLAMA_BASE_URL
 ```
 
-后端默认把重排视为必需能力。只有明确接受质量较低的原始排序时，调用方才可在检索请求中设置
-`allow_degraded`。精确行为见 [HTTP 接口指南](backend-api.md)。
+面向 Agent 的稳定 HTTP 检索固定使用 BM25 + semantic 双通道融合并强制重排，
+不接受 `mode` 或 `allow_degraded` 请求字段；`allow_degraded` 只保留为后端配置/
+环境变量，不通过 HTTP 暴露。精确行为见 [HTTP 接口指南](backend-api.md)。
 
 接口在生命周期开始、接受请求之前预检已配置的重排器。当重排为必需能力时，注册表、模型工厂或模型就绪失败
 都会中止启动，并记录失败组件、异常类型和消息。这样可避免第一次 Agent 检索承担模型加载和下载延迟。
-可选重排器会报告不可用的预检诊断，并可改用显式降级检索。
+将 `reranker_required` 设为 `false` 只允许后端在缺少重排器时继续启动；Agent 检索
+仍要求重排器可用。
 
 对固定了 Hugging Face 版本的重排器，系统首先解析精确的本地快照，并直接从该路径加载，
 不联系 Hub 元数据服务。若本地没有缓存该快照，仍保留常规 `from_pretrained` 下载行为；任何网络或模型错误

@@ -3,8 +3,8 @@
 该接口提供同步文档管理，以及面向 Agent 的检索、导航和证据读取能力。它是文档身份与
 证据服务：调用方 Agent 负责保存任务状态、判断证据是否充分、选择树检索策略并生成最终答案。
 
-后端**不提供**答案生成端点。检索不支持 `tree` 模式；有效模式为 `auto`、`semantic`、
-`bm25` 和 `fusion`。
+后端**不提供**答案生成端点。检索端点不接受模式选择，固定执行 BM25 + semantic
+双通道召回、RRF fusion 和语义重排。
 
 本文档定义 Agent 与后端之间的稳定集成边界。客户端只需依赖 HTTP 接口、JSON 请求与响应
 结构、绑定文档版本的引用，以及下文说明的状态和错误语义。仓库中的正式 Agent 界面由
@@ -399,8 +399,9 @@ Content-Type: application/json
 }
 ```
 
-当整棵树符合预算时，响应包含 `requires_navigation: false` 和 `tree`。当它超出预算时，
-响应包含 `requires_navigation: true` 和 `estimated_tokens`，省略 `tree`，并提供 `root_nodes`。
+响应始终包含 `estimated_tokens`。当整棵树符合预算时，`requires_navigation: false`
+且返回 `tree`；当它超出预算时，`requires_navigation: true`、`estimated_tokens` 为估算值，
+省略 `tree`，并提供 `root_nodes`。
 每个根节点项都包含选择导航路径所需的 `node_id`、标题、摘要和 `has_children`，文档身份仍位于响应顶层。
 使用该身份和选定的根 `node_id` 构造 `NodeRef`，然后通过节点向导继续导航。
 后端永远不会代替 Agent 执行树检索策略。

@@ -9,7 +9,7 @@ Three runnable Python packages plus a React frontend:
 - `pageindex_agent/` — the local research Agent. `gateway/` is the FastAPI workspace gateway (React UI + SSE + HTTP), `research/` is the LangGraph research loop, `infrastructure/` has the SQLite repository, OpenAI transport, model adapter, and PageIndex HTTP client, `ui/` has the React frontend source, and `bootstrap.py` is the composition root. `streamlit_app.py` is the Streamlit workbench entry.
 - `pageindex_environment/` — shared env selection and process isolation; `python -m pageindex_environment.launcher backend|agent|workspace` starts each component with an isolated env file.
 
-Config lives in `config/backend.toml` (reproducible RAG behavior) and `config/agent.toml` (model profiles, runtime limits, storage); secrets/machine differences go in `.env.local` (template: `.env.local.example`). Tests live under `tests/` (split `tests/backend/` and `tests/pageindex_agent/`); HTTP-only clients under `examples/`; PowerShell launchers under `scripts/`. Feature work is typically preceded by a Chinese spec/plan under `docs/spec/` and `docs/plan/` (archived when done under `archive/`); the stable HTTP contract lives in `docs/backend-api.md`.
+Config lives in `config/backend.toml` (reproducible RAG behavior) and `config/agent.toml` (model profiles, runtime limits, storage); secrets/machine differences go in `.env.local` (template: `.env.local.example`). Tests live under `tests/` (split `tests/backend/`, `tests/pageindex_agent/` and `tests/evaluation/`); HTTP-only clients under `examples/`; PowerShell launchers under `scripts/`. Feature work is typically preceded by a Chinese spec/plan under `docs/spec/` and `docs/plan/` (archived when done under `archive/`); the stable HTTP contract lives in `docs/backend-api.md`.
 
 ## Build, Test, and Development Commands
 
@@ -21,7 +21,7 @@ Install runtime dependencies:
 uv sync --frozen --dev
 ```
 
-Run the test suite (both `tests/backend/` and `tests/pageindex_agent/`):
+Run the test suite (`tests/backend/`, `tests/pageindex_agent/` and `tests/evaluation/`):
 
 ```bash
 uv run --frozen pytest tests/
@@ -54,7 +54,7 @@ uv run --frozen uvicorn index_tree.api.app:create_app --factory --host 127.0.0.1
 Exercise it through HTTP:
 
 ```bash
-uv run python examples/backend_agent_client.py /path/to/document.pdf "question"
+uv run python examples/backend_agent_client.py /path/to/document.pdf "bm25 query" "semantic question"
 ```
 
 Playwright browser checks need Chromium installed first:
@@ -70,7 +70,7 @@ Use standard Python style with 4-space indentation. Prefer descriptive `snake_ca
 
 ## Testing Guidelines
 
-Tests use `pytest` plus `unittest.mock` for LLM-facing behavior, split into `tests/backend/` and `tests/pageindex_agent/`. Add tests under `tests/` with filenames like `test_<area>.py`, test classes named `Test...`, and methods named `test_...`. Mock `llm_completion`/`llm_acompletion` (from `index_tree/infrastructure/llm.py`) or use the deterministic fakes in `tests/pageindex_agent/conftest.py` (`FakeManagement`, `FakeResearch`, `ScriptedSession`) so tests are deterministic and do not require network or API keys. Default tests never call real model providers; live GPT/DeepSeek validation runs separately via `scripts/agentic_rag_smoke.py`.
+Tests use `pytest` plus `unittest.mock` for LLM-facing behavior, split into `tests/backend/`, `tests/pageindex_agent/` and `tests/evaluation/`. Add tests under `tests/` with filenames like `test_<area>.py`, test classes named `Test...`, and methods named `test_...`. Mock `llm_completion`/`llm_acompletion` (from `index_tree/infrastructure/llm.py`) or use the deterministic fakes in `tests/pageindex_agent/conftest.py` (`FakeManagement`, `FakeResearch`, `ScriptedSession`) so tests are deterministic and do not require network or API keys. Default tests never call real model providers; live GPT/DeepSeek validation runs separately via `scripts/agentic_rag_smoke.py`.
 
 ## Commit & Pull Request Guidelines
 
