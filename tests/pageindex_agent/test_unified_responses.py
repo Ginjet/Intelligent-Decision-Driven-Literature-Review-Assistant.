@@ -32,16 +32,33 @@ def _open_task(tools: ResearchTools):
 
 
 class ManyHits(FakeResearch):
-    def search(self, query, doc_ids, *, levels=None, top_k=20):
+    def search(self, bm25_query, semantic_query, doc_ids, *, levels=None, top_k=20):
         self.calls.append("search")
-        return {"mode_used": "bm25", "visible_top_k": 1, "document_hits": [], "node_hits": [self.list_hit(f"{index:04d}") for index in range(1, 5)], "warnings": [], "diagnostics": {}}
+        return {"mode_used": "fusion_rerank", "visible_top_k": 1, "document_hits": [], "node_hits": [self.list_hit(f"{index:04d}") for index in range(1, 5)], "warnings": [], "diagnostics": {"reranker": {"used": True}}}
+
+
+class MixedHits(FakeResearch):
+    def search(self, bm25_query, semantic_query, doc_ids, *, levels=None, top_k=20):
+        self.calls.append("search")
+        self.search_scopes.append(list(doc_ids))
+        return {
+            "mode_used": "fusion_rerank",
+            "visible_top_k": 2,
+            "document_hits": [
+                {"doc_id": "doc_1", "document_revision": REVISION, "match_level": "document", "rank": index}
+                for index in range(1, 11)
+            ],
+            "node_hits": [self.list_hit(f"{index:04d}") for index in range(1, 6)],
+            "warnings": [],
+            "diagnostics": {"reranker": {"used": True}},
+        }
 
 
 def test_result_set_continuation_is_local_and_keeps_hidden_hits_out_of_context():
     context = ResearchContext.create(_request())
     tools = ResearchTools(ManyHits(), context, formal=True)
     _open_task(tools)
-    first = tools.execute("search", {"call_id": "call_1", "objective": "find it", "query": "q", "evidence_task_ids": ["et_001"]})
+    first = tools.execute("search", {"call_id": "call_1", "objective": "find it", "bm25_query": "q", "semantic_query": "q", "evidence_task_ids": ["et_001"]})
     continuation_id = first["continuation"]["continuation_id"]
     second = tools.execute("continue_result", {"objective": "show more", "continuation_id": continuation_id, "evidence_task_ids": ["et_001"]})
     assert first["result_set_id"] == second["result_set_id"]
@@ -50,6 +67,49 @@ def test_result_set_continuation_is_local_and_keeps_hidden_hits_out_of_context()
     assert "0004" not in str(context.model_context())
     with pytest.raises(ResearchContractError, match="already consumed"):
         context.continuations.consume(continuation_id)
+
+
+def test_document_matches_are_metadata_without_handles_and_never_limit_node_page():
+    context = ResearchContext.create(_request())
+    tools = ResearchTools(MixedHits(), context, formal=True)
+    _open_task(tools)
+
+    first = tools.execute("search", {"call_id": "call_1", "objective": "find it", "bm25_query": "q", "semantic_query": "q", "evidence_task_ids": ["et_001"]})
+    document_matches = [item for item in first["navigation"] if item["kind"] == "document_match"]
+    handles = first["handles"]
+
+    assert first["status"] == "progress"
+    assert len(document_matches) == 10
+    assert all(set(item) == {"kind", "doc_id", "document_name", "rank", "match_level"} for item in document_matches)
+    assert all("handle" not in item for item in document_matches)
+    assert len(handles) == 2
+    assert all(item["kind"] == "candidate" for item in handles)
+    assert {item["handle"] for item in handles} == {item.handle_id for item in context.handles.items.values() if item.active}
+    assert all(item.kind == "candidate" for item in context.handles.items.values() if item.active)
+
+
+def test_continuation_is_node_only_and_hidden_nodes_stay_out_of_context():
+    context = ResearchContext.create(_request())
+    tools = ResearchTools(MixedHits(), context, formal=True)
+    _open_task(tools)
+
+    first = tools.execute("search", {"call_id": "call_1", "objective": "find it", "bm25_query": "q", "semantic_query": "q", "evidence_task_ids": ["et_001"]})
+    assert first["continuation"]["remaining"] == 3
+    second = tools.execute("continue_result", {"objective": "more", "continuation_id": first["continuation"]["continuation_id"], "evidence_task_ids": ["et_001"]})
+    assert [item["ref"]["node_id"] for item in second["handles"]] == ["0003", "0004"]
+    assert not [item for item in second["navigation"] if item["kind"] == "document_match"]
+    assert second["continuation"]["remaining"] == 1
+
+    projected = context.result_set_context()[0]
+    assert projected["document_match_count"] == 10
+    assert projected["node_candidate_count"] == 5
+    assert projected["exposed_node_count"] == 4
+    assert [item["node_id"] for item in projected["visible_hits"]] == ["0001", "0002", "0003", "0004"]
+    assert "0005" not in str(projected)
+
+    third = tools.execute("continue_result", {"objective": "last", "continuation_id": second["continuation"]["continuation_id"], "evidence_task_ids": ["et_001"]})
+    assert [item["ref"]["node_id"] for item in third["handles"]] == ["0005"]
+    assert third["continuation"] is None
 
 
 def test_observation_registry_deduplicates_immutable_current_evidence():
@@ -101,6 +161,15 @@ def test_formal_nested_tool_schemas_are_strict_and_explicit():
     assert inspect["handles"]["minItems"] == 1
     assert inspect["doc_id"]["enum"] == [None, "doc_1"]
     assert {"document_revision", "cursor", "limit", "token_budget"}.isdisjoint(inspect)
+    search = schemas["search"]["parameters"]
+    assert search["required"] == ["objective", "bm25_query", "semantic_query", "doc_ids", "evidence_task_ids"]
+    assert "query" not in search["properties"]
+    assert search["properties"]["bm25_query"]["maxLength"] == 1000
+    assert search["properties"]["semantic_query"]["maxLength"] == 1000
+    assert search["properties"]["doc_ids"]["type"] == ["array", "null"]
+    assert search["properties"]["doc_ids"]["items"]["enum"] == ["doc_1"]
+    assert search["properties"]["doc_ids"]["minItems"] == 1
+    assert "uniqueItems" not in search["properties"]["doc_ids"]
     evidence_tasks = inspect["evidence_task_ids"]
     assert evidence_tasks["items"]["pattern"] == "^et_[0-9]{3,}$"
     ledger_status = schemas["manage_research_ledger"]["parameters"]["properties"]["updates"]["items"]["properties"]["status"]
@@ -117,7 +186,7 @@ def test_context_budget_reserves_unknown_visual_input_before_hard_limit():
 class CaptureResponses:
     def __init__(self, output=None):
         self.requests = []
-        self.output = output or [SimpleNamespace(type="function_call", call_id="call_1", name="search", arguments=json.dumps({"objective": "q", "query": "q", "evidence_task_ids": ["et_001"]}))]
+        self.output = output or [SimpleNamespace(type="function_call", call_id="call_1", name="search", arguments=json.dumps({"objective": "q", "bm25_query": "q", "semantic_query": "q", "evidence_task_ids": ["et_001"]}))]
 
     def create(self, **kwargs):
         self.requests.append(kwargs)
@@ -126,7 +195,7 @@ class CaptureResponses:
 
 def test_model_session_preserves_all_native_function_calls():
     capture = CaptureResponses(output=[
-        SimpleNamespace(type="function_call", call_id="call_1", name="search", arguments=json.dumps({"objective": "q", "query": "q", "evidence_task_ids": ["et_001"]})),
+        SimpleNamespace(type="function_call", call_id="call_1", name="search", arguments=json.dumps({"objective": "q", "bm25_query": "q", "semantic_query": "q", "evidence_task_ids": ["et_001"]})),
         SimpleNamespace(type="function_call", call_id="call_2", name="inspect", arguments=json.dumps({"objective": "inspect", "handles": [], "doc_id": None, "node_id": None, "evidence_task_ids": ["et_001"]})),
     ])
     profile = ModelProfile(model="model")

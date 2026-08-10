@@ -181,7 +181,6 @@ class ResearchLimits(StrictModel):
     max_attachment_bytes: int = Field(default=8_000_000, ge=1024)
     max_attachments: int = Field(default=4, ge=1)
     max_observation_chars: int = Field(default=12000, ge=1000)
-    allow_degraded_search: bool = False
     model_timeout_seconds: float = Field(default=120, gt=0)
     context_window_tokens: int = Field(default=1_000_000, ge=1)
     max_output_tokens: int = Field(default=8_192, ge=1)

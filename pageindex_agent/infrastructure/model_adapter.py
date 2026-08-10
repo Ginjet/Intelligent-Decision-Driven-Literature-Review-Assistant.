@@ -10,14 +10,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..config import ModelProfile
-from ..context_resolution import (
-    CONTEXT_RESOLUTION_PROMPT,
-    CONTEXT_RESOLUTION_SCHEMA,
-    context_resolution_payload,
-    fallback_resolve_context,
-    validate_resolved_context,
-)
-from ..domain import DocumentSummary, RecentTurn, ResolvedTurnContext, TurnRequest
+from ..domain import TurnRequest
 from ..model_contracts import ModelFailure, ModelFunctionCall, ModelStep, ModelStepInput, ModelUsage
 from ..ports import RetryCallback
 from ..trace import record_agent_event
@@ -330,54 +323,6 @@ class ModelAdapter:
 
     def new_session(self) -> ModelTurnSession:
         return ModelTurnSession(self.transport, self.profile)
-
-    def resolve_context(
-        self,
-        *,
-        conversation_id: str,
-        question: str,
-        documents: Sequence[DocumentSummary],
-        history: Sequence[RecentTurn],
-    ) -> ResolvedTurnContext:
-        fallback = fallback_resolve_context(question, documents, history)
-        scope_key = json.dumps(
-            [
-                conversation_id,
-                [
-                    [item.doc_id, item.document_revision]
-                    for item in documents
-                ],
-            ],
-            ensure_ascii=True,
-            separators=(",", ":"),
-        )
-        digest = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:24]
-        reply = self.transport.complete(
-            system_prompt=CONTEXT_RESOLUTION_PROMPT,
-            user_prompt=context_resolution_payload(question, documents, history),
-            schema_name="resolved_turn_context",
-            schema=CONTEXT_RESOLUTION_SCHEMA,
-            prompt_cache_key=(
-                f"context-resolution.v1:{self.profile.model}:"
-                f"{self.profile.prompt_version}:{digest}"
-            ),
-            max_retries_override=0,
-        )
-        if not isinstance(reply.parsed, Mapping):
-            raise InvalidModelOutput("The model returned an invalid context resolution.")
-        try:
-            return validate_resolved_context(
-                reply.parsed,
-                question=question,
-                documents=documents,
-                history=history,
-                fallback=fallback,
-            )
-        except (TypeError, ValueError, ValidationError) as exc:
-            raise InvalidModelOutput(
-                "The model returned an invalid context resolution.",
-                raw_output=reply.parsed,
-            ) from exc
 
 
 __all__ = [

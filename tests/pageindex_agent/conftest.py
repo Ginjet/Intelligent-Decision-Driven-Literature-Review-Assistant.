@@ -64,10 +64,18 @@ class FakeResearch:
     def list_hit(self, node_id: str = "0001") -> dict[str, str]:
         return {"doc_id": "doc_1", "node_id": node_id, "document_revision": REVISION, "match_level": "node", "rank": 1}
 
-    def search(self, query: str, doc_ids: Sequence[str], *, levels=None, top_k: int = 20):
+    def search(
+        self,
+        bm25_query: str,
+        semantic_query: str,
+        doc_ids: Sequence[str],
+        *,
+        levels=None,
+        top_k: int = 20,
+    ):
         self.calls.append("search")
         self.search_scopes.append(list(doc_ids))
-        return {"node_hits": [self.list_hit()], "document_hits": [], "warnings": [], "visible_top_k": 1}
+        return {"mode_used": "fusion_rerank", "node_hits": [self.list_hit()], "document_hits": [], "warnings": [], "visible_top_k": 1, "diagnostics": {"reranker": {"used": True}}}
 
     def document_descriptors(self, refs):
         self.calls.append("document_descriptors")
@@ -159,7 +167,7 @@ class ScriptedSession:
             return self._step({
                 "call_id": "search_1",
                 "name": "search",
-                "arguments": {"objective": "find the deadline", "query": "deadline", "evidence_task_ids": ["et_001"]},
+                "arguments": {"objective": "find the deadline", "bm25_query": "deadline", "semantic_query": "reporting deadline", "evidence_task_ids": ["et_001"]},
             })
         if self.step == 3:
             return self._step({

@@ -200,6 +200,7 @@ textarea { resize: vertical; }
 .marker-action { border-color: var(--warning); }
 .marker-evidence { background: var(--clay); border-color: var(--clay); }
 .marker-checkpoint { background: var(--warning); border-color: var(--warning); }
+.marker-paused { background: var(--warning); border-color: var(--warning); }
 .failure-block { display: flex; gap: 10px; border-left: 3px solid var(--danger); padding: 11px 12px; background: var(--danger-soft); color: var(--danger); font-size: 12px; }
 .failure-block strong { font-family: "JetBrains Mono", monospace; font-size: 10px; }
 .failure-block p { margin: 5px 0 0; color: var(--ink); line-height: 1.45; }

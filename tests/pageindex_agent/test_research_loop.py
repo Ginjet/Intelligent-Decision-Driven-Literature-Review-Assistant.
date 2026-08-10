@@ -147,6 +147,62 @@ def test_repeated_multi_call_argument_errors_are_bounded_without_spending_eviden
     assert hooks.context.budget.no_progress_streak == 0
 
 
+def test_overlong_objective_in_terminal_exclusivity_correction_does_not_crash():
+    long_objective = "answer " + ("long " * 120)
+
+    class OverlongObjectiveSession:
+        vision = False
+
+        def __init__(self):
+            self.step = 0
+            self.inputs = []
+
+        def configure_turn(self, request, context, *, tools=()):
+            pass
+
+        def next_step(self, step_input):
+            self.inputs.append(step_input)
+            self.step += 1
+            if self.step == 1:
+                return ModelStep(
+                    status="completed",
+                    function_calls=(
+                        ModelFunctionCall(
+                            call_id="answer_1",
+                            name="submit_answer",
+                            arguments={
+                                "answer_blocks": [{"text": "The answer is in the current text.", "source": "current_evidence", "evidence_ids": [], "history_message_ids": [], "history_citation_refs": []}],
+                                "limitations": [],
+                            },
+                        ),
+                        ModelFunctionCall(
+                            call_id="ledger_1",
+                            name="manage_research_ledger",
+                            arguments={
+                                "objective": long_objective,
+                                "action": "create",
+                                "new_items": [{"kind": "evidence_task", "text": "track the answer"}],
+                                "updates": [],
+                            },
+                        ),
+                    ),
+                )
+            raise AssertionError("the runner must stop after the first correction")
+
+        def close(self):
+            pass
+
+    session = OverlongObjectiveSession()
+    with pytest.raises(ResearchContractError) as error:
+        ResearchTurnRunner(FakeResearch(), lambda: session, max_actions=6).run(_request())
+
+    correction = session.inputs[1].tool_outputs[1].result
+    assert correction["error"]["code"] == "terminal_call_must_be_exclusive"
+    assert correction["status"] == "blocked"
+    assert len(correction["objective"]) <= 240
+    assert error.value.code == "invalid_model_output"
+
+
 def test_prompt_keeps_pageindex_purpose_and_answer_sources_explicit():
     assert "The Ledger is optional" in RESEARCH_FUNCTION_PROMPT
     assert "Every PageIndex and visual-finding call" in RESEARCH_FUNCTION_PROMPT

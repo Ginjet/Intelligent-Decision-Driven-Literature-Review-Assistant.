@@ -3,8 +3,8 @@
 该接口提供同步文档管理，以及面向 Agent 的检索、导航和证据读取能力。它是文档身份与
 证据服务：调用方 Agent 负责保存任务状态、判断证据是否充分、选择树检索策略并生成最终答案。
 
-后端**不提供**答案生成端点。检索不支持 `tree` 模式；有效模式为 `auto`、`semantic`、
-`bm25` 和 `fusion`。
+后端**不提供**答案生成端点。检索端点不接受模式选择，固定执行 BM25 + semantic
+双通道召回、RRF fusion 和语义重排。
 
 本文档定义 Agent 与后端之间的稳定集成边界。客户端只需依赖 HTTP 接口、JSON 请求与响应
 结构、绑定文档版本的引用，以及下文说明的状态和错误语义。仓库中的正式 Agent 界面由
@@ -219,23 +219,27 @@ curl.exe -sS -X DELETE http://127.0.0.1:8000/documents/doc_01
 
 ```json
 {
-  "query": "哪些条款规定了报告期限？",
+  "bm25_query": "RAVEN-731 emergency rollback written approval",
+  "semantic_query": "Who must provide which approval before an emergency production rollback?",
   "levels": ["document", "section", "node"],
-  "doc_ids": ["doc_01"],
-  "mode": "auto",
-  "bm25_union_top_k": 0,
-  "allow_degraded": false
+  "doc_ids": ["doc_01"]
 }
 ```
 
-`query` 为必填项。除 `doc_ids` 默认包含所有当前文档外，其他字段默认值如上所示。
+`bm25_query` 与 `semantic_query` 均为必填字符串；去除首尾空白后长度必须为 1 至 1000。
+`bm25_query` 负责 BM25 词项检索，`semantic_query` 同时用于向量检索和重排。两条查询允许相同，
+但应尽可能保留互补表达。`levels` 默认包含所有层级，`doc_ids` 默认包含所有当前文档；
 `levels` 和 `doc_ids` 不得包含重复值。
+
+该端点固定执行 BM25 + semantic 双通道召回、RRF fusion 和语义重排，不接受模式选择或降级请求。
+旧字段 `query`、`mode`、`bm25_union_top_k` 与 `allow_degraded` 会被严格 schema 拒绝。
+BM25、semantic 或重排器任一不可用或执行失败时，整个请求失败；单路或双路零命中是合法成功结果。
 
 响应包含排序后的身份，而不是证据正文或答案：
 
 ```json
 {
-  "mode_used": "semantic_rerank",
+  "mode_used": "fusion_rerank",
   "visible_top_k": 10,
   "candidate_pool_size": 1,
   "document_hits": [
@@ -260,12 +264,7 @@ curl.exe -sS -X DELETE http://127.0.0.1:8000/documents/doc_01
   "warnings": [],
   "diagnostics": {
     "requested_levels": ["document", "section", "node"],
-    "channels": ["semantic"],
-    "bm25_union": {
-      "requested_top_k": 0,
-      "used": false,
-      "semantic_pool_preserved": true
-    },
+    "channels": ["bm25", "semantic"],
     "reranker": {
       "requested": true,
       "used": true
@@ -276,48 +275,9 @@ curl.exe -sS -X DELETE http://127.0.0.1:8000/documents/doc_01
 
 `visible_top_k` 是建议首先读取的证据候选前缀。`node_hits` 包含完整的安全候选池，
 因此 Agent 无需重新检索，即可将阅读范围从前 10 项扩展到 15 项、30 项或完整候选池。
-必须始终读取响应中的 `mode_used`、`warnings` 和诊断信息，不能根据请求模式推断实际执行路径。
-
-### BM25 并集
-
-`bm25_union_top_k` 用于控制常规 `auto` 或 `semantic` 检索的候选扩展：
-
-- `0` 保留健康的语义 K40 候选池，不执行 BM25 并集。
-- `N > 0` 追加不在语义 K40 中的 BM25 Top-N 节点，按 `NodeRef` 去重，
-  保留所有语义候选，并对完整并集重新排序。
-- 正数值要求 `levels` 中包含 `section` 或 `node`，且不能与 `bm25` 或 `fusion` 模式同时使用。
-- 当 `auto` 模式中语义检索不可用时，该选项不会禁用已配置的 BM25 回退。
-
-并集检索请求示例：
-
-```json
-{
-  "query": "终止通知期限",
-  "levels": ["section", "node"],
-  "mode": "auto",
-  "bm25_union_top_k": 15,
-  "allow_degraded": false
-}
-```
-
-### 显式降级
-
-重排器属于常规质量路径。当它不可用时，`allow_degraded: false` 会返回服务错误，
-而不会静默返回质量较低的排序。只有在调用方接受原始候选顺序时，才应设置
-`allow_degraded: true`：
-
-```json
-{
-  "query": "终止通知期限",
-  "levels": ["section", "node"],
-  "mode": "auto",
-  "bm25_union_top_k": 0,
-  "allow_degraded": true
-}
-```
-
-降级成功时，`mode_used` 会使用 `semantic_degraded` 或 `bm25_fallback_degraded`
-等值，并包含重排器警告。允许降级不会把任意检索失败转换为成功。
+成功响应必须为 `fusion_rerank`，且 `diagnostics.channels` 同时包含 `bm25` 与 `semantic`。
+响应不暴露分通道候选、排名、分数、数量或 overlap 统计。底层后端仍保留 BM25、semantic、
+BM25 union 与可配置降级等内部能力，但这些能力不再通过本稳定 HTTP 合同暴露。
 
 ## 发现与导航
 
@@ -439,8 +399,9 @@ Content-Type: application/json
 }
 ```
 
-当整棵树符合预算时，响应包含 `requires_navigation: false` 和 `tree`。当它超出预算时，
-响应包含 `requires_navigation: true` 和 `estimated_tokens`，省略 `tree`，并提供 `root_nodes`。
+响应始终包含 `estimated_tokens`。当整棵树符合预算时，`requires_navigation: false`
+且返回 `tree`；当它超出预算时，`requires_navigation: true`、`estimated_tokens` 为估算值，
+省略 `tree`，并提供 `root_nodes`。
 每个根节点项都包含选择导航路径所需的 `node_id`、标题、摘要和 `has_children`，文档身份仍位于响应顶层。
 使用该身份和选定的根 `node_id` 构造 `NodeRef`，然后通过节点向导继续导航。
 后端永远不会代替 Agent 执行树检索策略。
@@ -611,9 +572,9 @@ GET /agent/documents/doc_01/source?document_revision=sha256:0123456789abcdef0123
 ```powershell
 uv run python examples/backend_agent_client.py `
   /path/to/document.pdf `
-  "报告中的年度业绩是什么？" `
-  --allow-degraded
+  "年度业绩 报告 指标" `
+  "报告中的年度业绩是什么，包含哪些核心指标？"
 ```
 
-使用 `--bm25-union-top-k 15` 可测试并集检索。已配置且必须使用重排器时，应省略
-`--allow-degraded`。
+第一个查询参数用于 BM25 词项检索，第二个用于向量检索和重排；两者都必须提供，
+示例不会在后端客户端中静默复制查询。

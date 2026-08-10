@@ -41,7 +41,7 @@ def test_search_returns_uniform_navigation_envelope_and_no_long_term_candidate_p
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(FakeResearch(), context)
 
-    result = tools.execute("search", {"objective": "find the deadline", "query": "deadline"})
+    result = tools.execute("search", {"objective": "find the deadline", "bm25_query": "deadline", "semantic_query": "deadline"})
     projected = context.model_context()
 
     assert result["status"] == "progress"
@@ -56,17 +56,26 @@ def test_search_returns_uniform_navigation_envelope_and_no_long_term_candidate_p
 def test_objective_is_required_and_query_is_only_search_input():
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(FakeResearch(), context)
-    rejected = tools.execute("search", {"query": "deadline"})
+    rejected = tools.execute("search", {"bm25_query": "deadline", "semantic_query": "deadline"})
     assert rejected["error"]["code"] == "invalid_model_output"
     assert rejected["error"]["retryable"] is True
     assert rejected["error"]["details"]["required_fields"] == [
         "objective",
-        "query",
+        "bm25_query",
+        "semantic_query",
+        "doc_ids",
         "evidence_task_ids",
     ]
     schemas = {item["name"]: item for item in tools.schemas()}
-    assert "query" in schemas["search"]["parameters"]["properties"]
-    assert all("query" not in item["parameters"]["properties"] for name, item in schemas.items() if name != "search")
+    assert "bm25_query" in schemas["search"]["parameters"]["properties"]
+    assert "semantic_query" in schemas["search"]["parameters"]["properties"]
+    assert "query" not in schemas["search"]["parameters"]["properties"]
+    assert all(
+        "bm25_query" not in item["parameters"]["properties"]
+        and "semantic_query" not in item["parameters"]["properties"]
+        for name, item in schemas.items()
+        if name != "search"
+    )
 
 
 def test_single_document_still_requires_model_doc_selection_and_lists_legal_ids():
@@ -151,7 +160,7 @@ def test_system_owned_fields_are_rejected_with_legal_field_list():
 
 def test_search_rejects_backend_revision_that_differs_from_frozen_scope():
     class StaleSearchResearch(FakeResearch):
-        def search(self, query, doc_ids, *, levels=None, top_k=20):
+        def search(self, bm25_query, semantic_query, doc_ids, *, levels=None, top_k=20):
             hit = self.list_hit()
             hit["document_revision"] = "sha256:" + "b" * 64
             return {
@@ -165,7 +174,7 @@ def test_search_rejects_backend_revision_that_differs_from_frozen_scope():
     tools = TaskBoundTools(StaleSearchResearch(), context)
 
     with pytest.raises(ResearchContractError) as error:
-        tools.execute("search", {"objective": "find answer", "query": "answer"})
+        tools.execute("search", {"objective": "find answer", "bm25_query": "answer", "semantic_query": "answer"})
 
     assert error.value.code == "stale_revision"
     assert context.refs.pinned_revisions == {"doc_1": REVISION}
@@ -174,7 +183,7 @@ def test_search_rejects_backend_revision_that_differs_from_frozen_scope():
 def test_candidate_handle_is_consumed_after_read_and_unknown_handle_is_blocked():
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(FakeResearch(), context)
-    tools.execute("search", {"objective": "find deadline", "query": "deadline"})
+    tools.execute("search", {"objective": "find deadline", "bm25_query": "deadline", "semantic_query": "deadline"})
     result = tools.execute("read_text", {"objective": "confirm deadline", "handles": ["h_001"]})
     assert result["status"] == "progress"
     assert result["observations"][0]["observation_id"] == "obs_001"
@@ -184,14 +193,14 @@ def test_candidate_handle_is_consumed_after_read_and_unknown_handle_is_blocked()
     assert repeated["error"]["code"] == "handle_expired"
 
 
-def test_duplicate_action_is_blocked_with_same_objective_and_identity():
+def test_duplicate_search_returns_duplicate_without_progress_for_same_identity():
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(FakeResearch(), context)
-    first = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
-    repeated = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
+    first = tools.execute("search", {"objective": "find deadline", "bm25_query": "deadline", "semantic_query": "deadline"})
+    repeated = tools.execute("search", {"objective": "find deadline", "bm25_query": "deadline", "semantic_query": "deadline"})
     assert first["status"] == "progress"
-    assert repeated["status"] == "blocked"
-    assert repeated["error"]["code"] == "duplicate_tool_call"
+    assert repeated["status"] == "no_match"
+    assert repeated["warnings"][0]["code"] == "duplicate_without_progress"
 
 
 def test_direct_line_coordinate_reads_without_search():
@@ -210,7 +219,7 @@ def test_search_inspect_read_text_closes_handle_chain():
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(FakeResearch(), context)
 
-    search = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
+    search = tools.execute("search", {"objective": "find deadline", "bm25_query": "deadline", "semantic_query": "deadline"})
     candidate = search["handles"][0]["handle"]
     inspected = tools.execute("inspect", {"objective": "inspect deadline node", "handles": [candidate]})
 
@@ -225,7 +234,7 @@ def test_search_inspect_read_text_closes_handle_chain():
 def test_inspect_handle_ignores_echoed_document_locator_metadata():
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(FakeResearch(), context)
-    search = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
+    search = tools.execute("search", {"objective": "find deadline", "bm25_query": "deadline", "semantic_query": "deadline"})
     candidate = search["handles"][0]["handle"]
 
     result = tools.execute(
@@ -333,7 +342,7 @@ def test_ledger_correction_lists_statuses_for_current_item_kind():
 def test_locator_conflict_names_received_forms_and_repair():
     context = ResearchContext.create(_request(document_type="pdf", page_count=2))
     tools = TaskBoundTools(FakeResearch(), context)
-    candidate = tools.execute("search", {"objective": "find page", "query": "deadline"})["handles"][0]["handle"]
+    candidate = tools.execute("search", {"objective": "find page", "bm25_query": "deadline", "semantic_query": "deadline"})["handles"][0]["handle"]
 
     result = tools.execute(
         "locate_page",
@@ -462,10 +471,10 @@ def test_second_search_keeps_page_handle_but_expires_old_candidate_generation():
     request = _request(document_type="pdf", page_count=2)
     context = ResearchContext.create(request)
     tools = TaskBoundTools(VisualResearch(), context, vision=True)
-    first = tools.execute("search", {"objective": "find figure", "query": "figure"})
+    first = tools.execute("search", {"objective": "find figure", "bm25_query": "figure", "semantic_query": "figure"})
     inspected = tools.execute("inspect", {"objective": "inspect figure", "handles": [first["handles"][0]["handle"]]})
     page = next(item for item in inspected["handles"] if item["kind"] == "page")["handle"]
-    second = tools.execute("search", {"objective": "find deadline", "query": "deadline"})
+    second = tools.execute("search", {"objective": "find deadline", "bm25_query": "deadline", "semantic_query": "deadline"})
 
     assert context.handles.has(page)
     assert not context.handles.has(first["handles"][0]["handle"])
@@ -474,7 +483,7 @@ def test_second_search_keeps_page_handle_but_expires_old_candidate_generation():
 
 def test_batch_partial_success_preserves_input_index_and_identity():
     class PartialResearch(FakeResearch):
-        def search(self, query, doc_ids, *, levels=None, top_k=20):
+        def search(self, bm25_query, semantic_query, doc_ids, *, levels=None, top_k=20):
             return {"node_hits": [self.list_hit("0001"), self.list_hit("0002")], "document_hits": [], "warnings": [], "visible_top_k": 2}
 
         def node_descriptors(self, refs):
@@ -485,7 +494,7 @@ def test_batch_partial_success_preserves_input_index_and_identity():
 
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(PartialResearch(), context)
-    search = tools.execute("search", {"objective": "find nodes", "query": "nodes"})
+    search = tools.execute("search", {"objective": "find nodes", "bm25_query": "nodes", "semantic_query": "nodes"})
     result = tools.execute("inspect", {"objective": "inspect candidates", "handles": [item["handle"] for item in search["handles"]]})
 
     assert result["warnings"][0]["input_index"] == 0
@@ -513,7 +522,7 @@ def test_retryable_backend_failure_preserves_handle_and_allows_retry():
     research = RetryResearch()
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(research, context)
-    search = tools.execute("search", {"objective": "find", "query": "deadline"})
+    search = tools.execute("search", {"objective": "find", "bm25_query": "deadline", "semantic_query": "deadline"})
     handle = search["handles"][0]["handle"]
     first = tools.execute("read_text", {"objective": "read", "handles": [handle]})
     assert context.handles.has(handle)
@@ -528,7 +537,7 @@ def test_mixed_unknown_handle_does_not_consume_valid_handle_or_call_backend():
     research = FakeResearch()
     context = ResearchContext.create(_request())
     tools = TaskBoundTools(research, context)
-    search = tools.execute("search", {"objective": "find", "query": "deadline"})
+    search = tools.execute("search", {"objective": "find", "bm25_query": "deadline", "semantic_query": "deadline"})
     valid = search["handles"][0]["handle"]
     result = tools.execute("inspect", {"objective": "inspect", "handles": [valid, "h_unknown"]})
 
@@ -549,3 +558,122 @@ def test_long_line_range_returns_bounded_continuation_and_exact_coverage():
     assert continuation["remaining"] == 1
     next_result = tools.execute("read_text", {"objective": "continue section", "handles": [continuation["handle"]]})
     assert next_result["observations"][0]["source_ref"]["start_line"] == 361
+
+
+def _multi_scope_request() -> TurnRequest:
+    return TurnRequest(
+        turn_id="turn_multi",
+        conversation_id="conv_multi",
+        question="Which paper covers the method?",
+        scope_doc_ids=["doc_1", "doc_2", "doc_3"],
+        documents=[
+            DocumentSummary(doc_id="doc_1", document_revision=REVISION, document_type="md", doc_name="one.md"),
+            DocumentSummary(doc_id="doc_2", document_revision=REVISION, document_type="md", doc_name="two.md"),
+            DocumentSummary(doc_id="doc_3", document_revision=REVISION, document_type="md", doc_name="three.md"),
+        ],
+    )
+
+
+def test_search_doc_ids_null_omitted_and_full_list_send_the_frozen_scope():
+    class ScopeResearch(FakeResearch):
+        def search(self, bm25_query, semantic_query, doc_ids, *, levels=None, top_k=20):
+            self.search_scopes.append(list(doc_ids))
+            return {"node_hits": [self.list_hit()], "document_hits": [], "warnings": [], "visible_top_k": 1}
+
+    research = ScopeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    tools.execute("search", {"objective": "full", "bm25_query": "method", "semantic_query": "method"})
+    tools.execute("search", {"objective": "full null", "bm25_query": "method two", "semantic_query": "method two", "doc_ids": None})
+    tools.execute("search", {"objective": "full list", "bm25_query": "method three", "semantic_query": "method three", "doc_ids": ["doc_3", "doc_1", "doc_2"]})
+
+    assert research.search_scopes == [
+        ["doc_1", "doc_2", "doc_3"],
+        ["doc_1", "doc_2", "doc_3"],
+        ["doc_1", "doc_2", "doc_3"],
+    ]
+
+
+def test_search_doc_ids_subset_is_normalized_to_scope_order():
+    class ScopeResearch(FakeResearch):
+        def search(self, bm25_query, semantic_query, doc_ids, *, levels=None, top_k=20):
+            self.search_scopes.append(list(doc_ids))
+            return {"node_hits": [self.list_hit()], "document_hits": [], "warnings": [], "visible_top_k": 1}
+
+    research = ScopeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    tools.execute("search", {"objective": "subset", "bm25_query": "method", "semantic_query": "method", "doc_ids": ["doc_3", "doc_1"]})
+
+    assert research.search_scopes == [["doc_1", "doc_3"]]
+
+
+@pytest.mark.parametrize(
+    "doc_ids",
+    [
+        [],
+        ["doc_1", "doc_1"],
+        ["doc_workspace_other"],
+        ["doc_1", "doc_workspace_other"],
+        ["doc_1", 42],
+        "doc_1",
+    ],
+)
+def test_search_invalid_doc_ids_never_calls_backend(doc_ids):
+    research = FakeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    result = tools.execute(
+        "search",
+        {"objective": "invalid", "bm25_query": "method", "semantic_query": "method", "doc_ids": doc_ids},
+    )
+
+    assert result["error"]["code"] == "invalid_model_output"
+    assert result["error"]["retryable"] is True
+    assert research.calls == []
+    assert result["error"]["details"]["allowed_values"]["doc_ids"] == [
+        "doc_1",
+        "doc_2",
+        "doc_3",
+    ]
+
+
+def test_search_dedup_key_includes_query_pair_and_effective_subset():
+    research = FakeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context, formal=True)
+
+    first = tools.execute("search", {"objective": "subset", "bm25_query": "method", "semantic_query": "method", "doc_ids": ["doc_1"]})
+    repeated = tools.execute("search", {"objective": "same subset", "bm25_query": "method", "semantic_query": "method", "doc_ids": ["doc_1"]})
+    different = tools.execute("search", {"objective": "different subset", "bm25_query": "method", "semantic_query": "method", "doc_ids": ["doc_1", "doc_2"]})
+    different_bm25 = tools.execute("search", {"objective": "different bm25", "bm25_query": "method two", "semantic_query": "method", "doc_ids": ["doc_1"]})
+    different_semantic = tools.execute("search", {"objective": "different semantic", "bm25_query": "method", "semantic_query": "method two", "doc_ids": ["doc_1"]})
+
+    assert first["status"] == "progress"
+    assert repeated["status"] == "no_match"
+    assert repeated["result_set_id"] == first["result_set_id"]
+    assert different["status"] == "progress"
+    assert different["result_set_id"] != first["result_set_id"]
+    assert different_bm25["status"] == "progress"
+    assert different_bm25["result_set_id"] not in {first["result_set_id"], different["result_set_id"]}
+    assert different_semantic["status"] == "progress"
+    assert different_semantic["result_set_id"] not in {first["result_set_id"], different["result_set_id"], different_bm25["result_set_id"]}
+    assert len(research.search_scopes) == 4
+
+
+def test_search_repair_details_only_expose_frozen_scope_ids():
+    research = FakeResearch()
+    context = ResearchContext.create(_multi_scope_request())
+    tools = TaskBoundTools(research, context)
+
+    result = tools.execute(
+        "search",
+        {"objective": "leak probe", "bm25_query": "method", "semantic_query": "method", "doc_ids": ["doc_workspace_other"]},
+    )
+
+    assert result["error"]["details"]["allowed_values"]["doc_ids"] == ["doc_1", "doc_2", "doc_3"]
+    assert "doc_workspace_other" not in str(result)
+    assert result["error"]["details"]["retry_instruction"].startswith("Call search again with doc_ids=null")

@@ -18,7 +18,20 @@ class ResearchToolArguments(StrictModel):
 
 
 class SearchArguments(ResearchToolArguments):
-    query: str = Field(min_length=1, max_length=1000)
+    bm25_query: str = Field(min_length=1, max_length=1000)
+    semantic_query: str = Field(min_length=1, max_length=1000)
+    doc_ids: list[str] | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_doc_ids(self) -> "SearchArguments":
+        if self.doc_ids is not None:
+            if not self.doc_ids:
+                raise ValueError("doc_ids cannot be empty; use null for the full scope")
+            if any(not item.strip() for item in self.doc_ids):
+                raise ValueError("doc_ids must contain non-empty strings")
+            if len(self.doc_ids) != len(set(self.doc_ids)):
+                raise ValueError("doc_ids must not contain duplicates")
+        return self
 
 
 class ContinueResultArguments(ResearchToolArguments):

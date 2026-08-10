@@ -16,7 +16,6 @@ from index_tree.domain.candidates import (
 from index_tree.domain.errors import PageIndexError
 
 
-_BASE_MODES = {"semantic", "semantic_bm25_union", "bm25", "fusion"}
 _SAFE_DIAGNOSTIC_KEYS = {
     "requested_levels",
     "channels",
@@ -25,11 +24,6 @@ _SAFE_DIAGNOSTIC_KEYS = {
     "reranker",
 }
 _RERANKER_WARNING_CODES = {"reranker_unavailable", "reranker_failed"}
-_UNION_WARNING_CODES = {
-    "bm25_union_unavailable",
-    "bm25_union_failed",
-    "bm25_union_query_failed",
-}
 _REVISION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _SENSITIVE_KEY_RE = re.compile(
@@ -42,17 +36,6 @@ _SENSITIVE_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_UNION_DIAGNOSTIC_KEYS = {
-    "requested_top_k",
-    "used",
-    "semantic_pool_count",
-    "bm25_prefix_count",
-    "overlap_count",
-    "bm25_only_count",
-    "union_count",
-    "semantic_pool_preserved",
-    "fallback_reason",
-}
 _RERANKER_DIAGNOSTIC_KEYS = {
     "requested",
     "used",
@@ -84,14 +67,6 @@ _RERANKER_PASSAGE_KEYS = {
     "row_count",
     "fingerprint",
 }
-_UNION_COUNT_KEYS = {
-    "requested_top_k",
-    "semantic_pool_count",
-    "bm25_prefix_count",
-    "overlap_count",
-    "bm25_only_count",
-    "union_count",
-}
 _RERANKER_COUNT_KEYS = {"candidate_count", "reranked_count", "visible_top_k"}
 _SAFE_ERROR_DETAIL_KEYS = {
     "doc_id",
@@ -114,6 +89,7 @@ class CandidateSearchBackend(Protocol):
     def search(
         self,
         query: str,
+        bm25_query: str | None = None,
         levels: list[str] | tuple[str, ...] | None = None,
         doc_ids: list[str] | None = None,
         top_k: int = 20,
@@ -276,63 +252,12 @@ class RetrievalService:
         self.visible_top_k = visible_top_k
 
     @staticmethod
-    def _request(
-        request: SearchRequest | str,
-        *,
-        levels: Sequence[str] | None,
-        doc_ids: Sequence[str] | None,
-        mode: str | None,
-        bm25_union_top_k: int | None,
-        allow_degraded: bool | None,
-    ) -> SearchRequest:
-        overrides = {
-            "levels": levels,
-            "doc_ids": doc_ids,
-            "mode": mode,
-            "bm25_union_top_k": bm25_union_top_k,
-            "allow_degraded": allow_degraded,
-        }
-        if isinstance(request, SearchRequest):
-            if any(value is not None for value in overrides.values()):
-                raise _error(
-                    "invalid_request",
-                    "SearchRequest cannot be combined with keyword overrides.",
-                )
-            return request
-        if not isinstance(request, str):
+    def _request(request: SearchRequest) -> SearchRequest:
+        if not isinstance(request, SearchRequest):
             raise _error(
-                "invalid_request", "request must be a SearchRequest or query string."
+                "invalid_request", "request must be a SearchRequest."
             )
-        try:
-            return SearchRequest(
-                query=request,
-                levels=tuple(SEARCH_LEVELS if levels is None else levels),
-                doc_ids=None if doc_ids is None else tuple(doc_ids),
-                mode=cast(Any, "auto" if mode is None else mode),
-                bm25_union_top_k=(
-                    0 if bm25_union_top_k is None else bm25_union_top_k
-                ),
-                allow_degraded=(
-                    False if allow_degraded is None else allow_degraded
-                ),
-            )
-        except (TypeError, ValueError) as exc:
-            raise _error("invalid_request", str(exc)) from exc
-
-    @staticmethod
-    def _validate_union(request: SearchRequest) -> None:
-        if request.bm25_union_top_k == 0:
-            return
-        if request.mode not in {"auto", "semantic"}:
-            raise _error(
-                "invalid_bm25_union_mode",
-                "bm25_union_top_k is supported only with auto or semantic mode.",
-            )
-        if not {"section", "node"}.intersection(request.levels):
-            raise _error(
-                "invalid_bm25_union_levels",
-                "bm25_union_top_k requires section or node candidates.",
-            )
+        return request
 
     @staticmethod
     def _backend_error(exc: Exception) -> PageIndexError:
@@ -496,7 +421,6 @@ class RetrievalService:
     @staticmethod
     def _diagnostics(
         raw: Mapping[str, Any],
-        request: SearchRequest,
         node_hits: tuple[CandidateHit, ...],
     ) -> dict[str, Any]:
         source = raw.get("diagnostics", {})
@@ -531,65 +455,6 @@ class RetrievalService:
             ):
                 raise _contract_error("Candidate index_revision must be a sha256 revision.")
             diagnostics["index_revision"] = index_revision
-
-        union_source = source.get("bm25_union")
-        if union_source is None:
-            union = {
-                "requested_top_k": request.bm25_union_top_k,
-                "used": False,
-                "semantic_pool_preserved": True,
-            }
-        else:
-            if not isinstance(union_source, Mapping):
-                raise _contract_error("BM25 union diagnostics must be an object.")
-            if "requested_top_k" in union_source:
-                _validate_non_negative_int(
-                    union_source["requested_top_k"],
-                    field_name="bm25_union.requested_top_k",
-                    required=True,
-                )
-            if "used" in union_source and not isinstance(union_source["used"], bool):
-                raise _contract_error(
-                    "BM25 union diagnostics used must be a boolean."
-                )
-            if (
-                "semantic_pool_preserved" in union_source
-                and not isinstance(union_source["semantic_pool_preserved"], bool)
-            ):
-                raise _contract_error(
-                    "BM25 union semantic_pool_preserved must be a boolean."
-                )
-            for key in _UNION_COUNT_KEYS - {"requested_top_k"}:
-                if key in union_source:
-                    _validate_non_negative_int(
-                        union_source[key], field_name=f"bm25_union.{key}"
-                    )
-            union = _project_scalar_mapping(union_source, _UNION_DIAGNOSTIC_KEYS)
-            _validate_non_negative_int(
-                union.get("requested_top_k"),
-                field_name="bm25_union.requested_top_k",
-                required=True,
-            )
-            if union.get("used") is not True and union.get("used") is not False:
-                raise _contract_error(
-                    "BM25 union diagnostics used must be a boolean."
-                )
-            if union.get("semantic_pool_preserved") is not True:
-                raise _contract_error(
-                    "BM25 union did not preserve the Semantic candidate pool."
-                )
-            for key in _UNION_COUNT_KEYS - {"requested_top_k"}:
-                if key in union:
-                    _validate_non_negative_int(
-                        union[key], field_name=f"bm25_union.{key}"
-                    )
-        if union["requested_top_k"] != request.bm25_union_top_k:
-            raise _contract_error("BM25 union diagnostics do not match the request.")
-        if union["used"] is True and union.get("union_count") != len(node_hits):
-            raise _contract_error(
-                "BM25 union diagnostics do not match the returned candidate pool."
-            )
-        diagnostics["bm25_union"] = union
 
         reranker_source = source.get("reranker")
         if reranker_source is not None:
@@ -707,118 +572,58 @@ class RetrievalService:
             revisions[hit.doc_id] = hit.document_revision
 
     @staticmethod
-    def _validate_union_consistency(
-        request: SearchRequest,
+    def _validate_fusion_path(
         raw_mode: object,
         diagnostics: Mapping[str, Any],
         warnings: tuple[PageIndexError, ...],
     ) -> None:
-        union = diagnostics.get("bm25_union")
-        if not isinstance(union, Mapping):
-            raise _contract_error("BM25 union diagnostics must be an object.")
-        used = union.get("used")
-        if used is not True and used is not False:
-            raise _contract_error("BM25 union diagnostics used must be a boolean.")
-
-        if request.bm25_union_top_k == 0:
-            if raw_mode == "semantic_bm25_union" or used is True:
-                raise _contract_error(
-                    "BM25 union cannot be used when bm25_union_top_k is zero."
-                )
-            return
-
-        if raw_mode == "semantic_bm25_union":
-            if used is not True:
-                raise _contract_error(
-                    "BM25 union mode requires used=true diagnostics."
-                )
-            return
-        if raw_mode == "semantic":
-            if used is True:
-                raise _contract_error(
-                    "Semantic mode cannot report a used BM25 union."
-                )
-            if not any(
-                warning.code in _UNION_WARNING_CODES for warning in warnings
-            ):
-                raise _contract_error(
-                    "A failed BM25 union must include a warning."
-                )
-            return
-        if raw_mode == "bm25":
-            if used is True:
-                raise _contract_error(
-                    "BM25 fallback cannot report a used BM25 union."
-                )
-            return
-        raise _contract_error("Candidate search returned an unsupported union path.")
-
-    @staticmethod
-    def _base_mode(raw_mode: object, request: SearchRequest) -> str:
-        if not isinstance(raw_mode, str) or raw_mode not in _BASE_MODES:
-            raise _contract_error("Candidate search returned an unsupported mode_used.")
-        allowed = {
-            "auto": {"semantic", "semantic_bm25_union", "bm25"},
-            "semantic": {"semantic", "semantic_bm25_union"},
-            "bm25": {"bm25"},
-            "fusion": {"fusion"},
-        }[request.mode]
-        if raw_mode not in allowed:
+        if raw_mode != "fusion":
             raise _contract_error(
-                "Candidate mode_used does not match the requested mode."
+                "Agent-facing search must use the fixed fusion path."
             )
-        if raw_mode == "bm25" and request.mode == "auto":
-            return "bm25_fallback"
-        return raw_mode
-
-    @staticmethod
-    def _reranker_state(
-        request: SearchRequest,
-        node_hits: tuple[CandidateHit, ...],
-        warnings: tuple[PageIndexError, ...],
-        diagnostics: Mapping[str, Any],
-    ) -> tuple[bool, tuple[PageIndexError, ...]]:
-        reranker = diagnostics.get("reranker")
-        used = isinstance(reranker, Mapping) and reranker.get("used") is True
+        channels = diagnostics.get("channels")
+        if not isinstance(channels, Sequence) or set(channels) != {
+            "bm25",
+            "semantic",
+        }:
+            raise _contract_error(
+                "Agent-facing fusion must use both bm25 and semantic channels."
+            )
+        if "bm25_union" in diagnostics:
+            raise _contract_error(
+                "Agent-facing search must not report BM25 union diagnostics."
+            )
         reranker_warnings = tuple(
             warning
             for warning in warnings
             if warning.code in _RERANKER_WARNING_CODES
         )
-
-        if used:
-            if reranker_warnings:
-                raise _contract_error(
-                    "Candidate search reported both reranker success and failure."
-                )
-            if any(
-                hit.reranker_score is None or hit.retrieval_rank is None
-                for hit in node_hits
-            ):
-                raise _contract_error(
-                    "Reranked candidates must retain retrieval rank and score."
-                )
-            return False, warnings
-
-        if not node_hits:
-            return False, warnings
-
         if reranker_warnings:
-            warning = reranker_warnings[0]
-        else:
-            warning = _error(
+            raise _contract_error(
+                "Agent-facing search must not degrade the reranker path."
+            )
+
+    @staticmethod
+    def _validate_reranker_used(
+        node_hits: tuple[CandidateHit, ...],
+        diagnostics: Mapping[str, Any],
+    ) -> None:
+        reranker = diagnostics.get("reranker")
+        used = isinstance(reranker, Mapping) and reranker.get("used") is True
+        if not node_hits:
+            return
+        if not used:
+            raise _error(
                 "reranker_unavailable",
                 "Reranking was required but the reranker was not used.",
             )
-            warnings = (*warnings, warning)
-        if not request.allow_degraded:
-            raise _error(
-                "reranker_unavailable",
-                warning.message,
-                requested_mode=request.mode,
-                warning_code=warning.code,
+        if any(
+            hit.reranker_score is None or hit.retrieval_rank is None
+            for hit in node_hits
+        ):
+            raise _contract_error(
+                "Reranked candidates must retain retrieval rank and score."
             )
-        return True, warnings
 
     def _search_unlocked(self, typed_request: SearchRequest) -> SearchResult:
         active = self._active_revisions()
@@ -832,7 +637,8 @@ class RetrievalService:
                 )
         try:
             raw_result = self.candidates.search(
-                typed_request.query,
+                typed_request.semantic_query,
+                bm25_query=typed_request.bm25_query,
                 levels=list(typed_request.levels),
                 doc_ids=(
                     None
@@ -841,9 +647,9 @@ class RetrievalService:
                 ),
                 top_k=self.visible_top_k,
                 max_per_document=None,
-                mode=typed_request.mode,
+                mode="fusion",
                 rerank=True,
-                bm25_union_top_k=typed_request.bm25_union_top_k,
+                bm25_union_top_k=0,
             )
         except PageIndexError as exc:
             raise self._backend_error(exc) from exc
@@ -873,29 +679,17 @@ class RetrievalService:
         )
         self._validate_active_revisions(document_hits, node_hits, active)
         warnings = self._warnings(raw.get("warnings"))
-        diagnostics = self._diagnostics(raw, typed_request, node_hits)
+        diagnostics = self._diagnostics(raw, node_hits)
         raw_mode = raw.get("mode_used")
-        base_mode = self._base_mode(raw_mode, typed_request)
-        self._validate_union_consistency(
-            typed_request,
+        self._validate_fusion_path(
             raw_mode,
             diagnostics,
             warnings,
         )
-        degraded, warnings = self._reranker_state(
-            typed_request,
-            node_hits,
-            warnings,
-            diagnostics,
-        )
-        mode_used = (
-            f"{base_mode}_degraded"
-            if degraded
-            else f"{base_mode}_rerank"
-        )
+        self._validate_reranker_used(node_hits, diagnostics)
         try:
             return SearchResult(
-                mode_used=mode_used,
+                mode_used="fusion_rerank",
                 visible_top_k=self.visible_top_k,
                 document_hits=document_hits,
                 node_hits=node_hits,
@@ -909,23 +703,9 @@ class RetrievalService:
 
     def search(
         self,
-        request: SearchRequest | str,
-        *,
-        levels: Sequence[str] | None = None,
-        doc_ids: Sequence[str] | None = None,
-        mode: str | None = None,
-        bm25_union_top_k: int | None = None,
-        allow_degraded: bool | None = None,
+        request: SearchRequest,
     ) -> SearchResult:
-        typed_request = self._request(
-            request,
-            levels=levels,
-            doc_ids=doc_ids,
-            mode=mode,
-            bm25_union_top_k=bm25_union_top_k,
-            allow_degraded=allow_degraded,
-        )
-        self._validate_union(typed_request)
+        typed_request = self._request(request)
         if self._write_lock is None:
             return self._search_unlocked(typed_request)
         with self._write_lock:

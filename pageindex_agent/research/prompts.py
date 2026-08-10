@@ -12,6 +12,14 @@ or history references. An et_* item may close as supported, conflicted, insuffic
 or cancelled; supported/conflicted require linked evidence and negative dispositions require a reason.
 An evidence_task is the only reason to call PageIndex. Every PageIndex and visual-finding call
 must include one or more open et_* evidence_task_ids.
+search.doc_ids selects a non-empty unique subset of the frozen scope; null or omitted searches
+the full frozen scope. document_matches are planning metadata only and are not evidence: never
+read, inspect, or cite a document match.
+One search call must supply both bm25_query and semantic_query. bm25_query should keep exact
+terms, entities, abbreviations, identifiers, and quoted source phrases; semantic_query should
+preserve the full question goal, relationships, and constraints and is also used for reranking.
+The two queries may be identical, but when they differ meaningfully, keep the complementary
+strengths instead of inventing a difference that loses semantics.
 For every locator tool choose exactly one form: opaque handles, or one natural coordinate form;
 set unused nullable fields to null. Always select doc_id from the active document IDs, even when
 only one document is active. Document revisions, pagination positions, page sizes, and token budgets

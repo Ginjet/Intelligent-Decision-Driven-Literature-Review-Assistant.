@@ -35,13 +35,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
 
 export function progressFromEvents(events: WorkspaceEvent[]): ProgressEvent[] {
   return events
-    .filter((event) => ["phase", "action", "evidence", "checkpoint", "output"].includes(event.event))
+    .filter((event) => ["phase", "action", "evidence", "checkpoint", "output", "answer", "complete", "error", "paused"].includes(event.event))
     .map(progressEventFromWorkspaceEvent);
 }
 
 export function progressEventFromWorkspaceEvent(event: WorkspaceEvent): ProgressEvent {
+  const terminalMessage: Record<string, string> = {
+    answer: "已生成最终回答",
+    complete: "研究已完成",
+    paused: "研究已停止",
+  };
   const message = typeof event.data.message === "string"
     ? event.data.message
+    : terminalMessage[event.event]
+      ? terminalMessage[event.event]
     : typeof event.data.status === "string"
       ? event.data.status
       : "研究进度已更新。";

@@ -24,7 +24,7 @@ MinerU 是本项目必需的安装依赖。其上游许可证以 Apache License 
 ## React 工作区
 
 正式本地研究工作区使用 React、React DOM、TanStack Query、TanStack Virtual、Zustand、
-React Router、React Markdown、Lucide React 和 Vite。这些包各自保留其上游许可证。精确解析的包图见
+React Router、React Markdown、remark-gfm、Lucide React 和 Vite。这些包各自保留其上游许可证。精确解析的包图见
 `pageindex_agent/ui/history_component_frontend/package-lock.json`。再发行前端时，应审查每个包随附的许可证元数据。
 
 ## Streamlit 兼容依赖

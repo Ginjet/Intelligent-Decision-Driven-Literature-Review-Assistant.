@@ -4,8 +4,14 @@ from pathlib import Path
 import os
 
 import pytest
+from pydantic import ValidationError
 
-from pageindex_agent.config import ConfigError, ModelProfile, load_agent_config
+from pageindex_agent.config import (
+    ConfigError,
+    ModelProfile,
+    RuntimeConfig,
+    load_agent_config,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -147,3 +153,8 @@ def test_agent_default_config_uses_config_directory_and_local_environment(
 
     assert config.api_key() == "local-secret"
     assert config.pageindex.base_url == "http://local.test"
+
+
+def test_agent_runtime_rejects_legacy_search_degradation_option():
+    with pytest.raises(ValidationError):
+        RuntimeConfig.model_validate({"allow_degraded_search": True})

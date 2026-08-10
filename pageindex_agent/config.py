@@ -49,7 +49,6 @@ class RuntimeConfig(StrictConfig):
     max_attachment_bytes: int = Field(default=8_000_000, ge=1024)
     max_attachments: int = Field(default=4, ge=1)
     max_observation_chars: int = Field(default=12000, ge=1000)
-    allow_degraded_search: bool = False
     model_timeout_seconds: float = Field(default=120, gt=0)
     # Compatibility name: this is the number of retries after the first request.
     model_retry_attempts: int = Field(default=5, ge=0)
@@ -84,8 +83,8 @@ class ModelProfile(StrictConfig):
     send_max_output_tokens: bool = True
     responses_replay_mode: Literal["provider_native", "tool_compatibility"] = "provider_native"
     cache_mode: Literal["provider_default", "openai_explicit", "disabled"] = "provider_default"
-    prompt_version: str = "research-prompt.v6"
-    tool_schema_version: str = "research-tools.v5"
+    prompt_version: str = "research-prompt.v7"
+    tool_schema_version: str = "research-tools.v6"
     credential_env: str = "OPENAI_API_KEY"
     structured_output: bool = True
     tool_calling: bool = True

@@ -43,6 +43,7 @@ pageindex-api = "index_tree.api.app:main"
 
 [tool.uv]
 package = true
+default-groups = ["dev", "evaluation"]
 
 [dependency-groups]
 dev = [
@@ -50,6 +51,18 @@ dev = [
     "psutil>=7,<8",
     "pytest>=9.1.1,<10",
     "ruff>=0.11,<1",
+]
+
+# Ragas evaluation, installed by default via `default-groups` below.
+# Never imported by production modules.
+# anthropic enables the Messages protocol (minimax-*, qwen3.*-max/plus);
+# openai+instructor cover Chat Completions and Responses protocols.
+# langchain-community must stay <0.4 because ragas 0.4.3 imports
+# langchain_community.chat_models.vertexai, removed in 0.4.x.
+evaluation = [
+    "ragas==0.4.3",
+    "anthropic>=0.39,<1",
+    "langchain-community>=0.3.20,<0.4",
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -25,11 +25,31 @@ def test_search_injects_frozen_scope_and_parses_batch():
 
     client = PageIndexHTTPClient("http://test", client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"))
     view = client.research_view()
-    view.search("q", ["doc_1"])
+    view.search("q", "semantic q", ["doc_1"])
     refs = view._client.list_document_refs()
     assert requests[0].url.path == "/agent/search"
     assert requests[0].content and b'"doc_ids":["doc_1"]' in requests[0].content
     assert refs == [{"doc_id": "doc_1", "document_revision": REVISION}]
+
+
+def test_search_body_contains_exact_effective_subset():
+    observed = []
+
+    def handler(request):
+        observed.append(json.loads(request.content))
+        return httpx.Response(200, json={"node_hits": [], "document_hits": [], "warnings": [], "visible_top_k": 0})
+
+    client = PageIndexHTTPClient("http://test", client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"))
+    client.research_view().search("q", "semantic q", ["doc_2", "doc_1"])
+
+    assert observed[0]["doc_ids"] == ["doc_2", "doc_1"]
+    assert observed[0]["bm25_query"] == "q"
+    assert observed[0]["semantic_query"] == "semantic q"
+    assert observed[0]["levels"] == ["document", "section", "node"]
+    assert "query" not in observed[0]
+    assert "mode" not in observed[0]
+    assert "bm25_union_top_k" not in observed[0]
+    assert "allow_degraded" not in observed[0]
 
 
 def test_stale_top_level_error_is_not_retried():
@@ -112,7 +132,7 @@ def test_batch_adapter_preserves_input_index_and_public_retryable_error():
     assert result[1]["value"]["node_id"] == "0002"
 
 
-def test_search_degradation_is_adapter_configuration_not_tool_input():
+def test_search_body_is_strict_dual_query_and_never_sends_policy_fields():
     observed = []
 
     def handler(request):
@@ -121,9 +141,14 @@ def test_search_degradation_is_adapter_configuration_not_tool_input():
 
     client = PageIndexHTTPClient(
         "http://test",
-        allow_degraded_search=True,
         client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"),
     )
-    client.research_view().search("q", ["doc_1"])
+    client.research_view().search("q", "semantic q", ["doc_1"])
 
-    assert observed[0]["allow_degraded"] is True
+    assert set(observed[0]) == {
+        "bm25_query",
+        "semantic_query",
+        "levels",
+        "doc_ids",
+    }
+    assert "allow_degraded" not in observed[0]

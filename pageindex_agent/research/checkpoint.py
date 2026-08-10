@@ -24,7 +24,7 @@ from .state import (
 )
 
 
-CHECKPOINT_SCHEMA_VERSION = 2
+CHECKPOINT_SCHEMA_VERSION = 4
 DEFAULT_MAX_CHECKPOINT_BYTES = 1_000_000
 _SENSITIVE_KEYS = frozenset(
     {
@@ -404,11 +404,19 @@ def restore_context(
     context.navigation_identities = {str(item) for item in state.get("navigation_identities", [])}
     context.objectives = [str(item) for item in state.get("objectives", [])]
     context.vision_enabled = bool(state.get("vision_enabled", False))
-    context.result_sets = {
-        item.search_result_set_id: item
-        for value in state.get("result_sets", [])
-        for item in [SearchResultSet.model_validate(value)]
-    }
+    restored_result_sets: dict[str, SearchResultSet] = {}
+    for value in state.get("result_sets", []):
+        if not isinstance(value, Mapping):
+            continue
+        try:
+            item = SearchResultSet.model_validate(value)
+        except ValidationError as exc:
+            raise ValueError(
+                "unsupported research checkpoint schema: result sets must "
+                "store both queries"
+            ) from exc
+        restored_result_sets[item.search_result_set_id] = item
+    context.result_sets = restored_result_sets
     context.result_set_keys = {str(key): str(value) for key, value in dict(state.get("result_set_keys", {})).items()}
     continuation = dict(state.get("continuations", {}))
     context.continuations = ContinuationRegistry(

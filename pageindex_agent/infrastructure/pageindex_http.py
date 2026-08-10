@@ -57,13 +57,10 @@ class PageIndexHTTPClient:
         base_url: str,
         timeout_seconds: float = 30,
         client: httpx.Client | None = None,
-        *,
-        allow_degraded_search: bool = False,
     ):
         self.base_url = base_url.rstrip("/")
         self._client = client or httpx.Client(base_url=self.base_url, timeout=timeout_seconds)
         self._owns_client = client is None
-        self.allow_degraded_search = allow_degraded_search
 
     def close(self) -> None:
         if self._owns_client:
@@ -239,18 +236,24 @@ class PageIndexHTTPClient:
             params={"document_revision": revision},
         )
 
-    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None) -> Mapping[str, Any]:
+    def search(
+        self,
+        bm25_query: str,
+        semantic_query: str,
+        doc_ids: Sequence[str],
+        *,
+        levels: Sequence[str] | None = None,
+    ) -> Mapping[str, Any]:
         if not doc_ids:
             raise ValueError("search requires a non-empty scope")
         payload = self._request(
             "POST",
             "/agent/search",
             json={
-                "query": query,
+                "bm25_query": bm25_query,
+                "semantic_query": semantic_query,
                 "levels": list(levels or ("document", "section", "node")),
                 "doc_ids": list(doc_ids),
-                "mode": "auto",
-                "allow_degraded": self.allow_degraded_search,
             },
         )
         if not isinstance(payload.get("node_hits"), list) or not isinstance(payload.get("document_hits"), list):
@@ -317,8 +320,20 @@ class PageIndexResearchHTTPView:
     def __init__(self, client: PageIndexHTTPClient):
         self._client = client
 
-    def search(self, query: str, doc_ids: Sequence[str], *, levels: Sequence[str] | None = None) -> Mapping[str, Any]:
-        return self._client.search(query, doc_ids, levels=levels)
+    def search(
+        self,
+        bm25_query: str,
+        semantic_query: str,
+        doc_ids: Sequence[str],
+        *,
+        levels: Sequence[str] | None = None,
+    ) -> Mapping[str, Any]:
+        return self._client.search(
+            bm25_query,
+            semantic_query,
+            doc_ids,
+            levels=levels,
+        )
 
     def document_descriptors(self, refs: Sequence[Mapping[str, str]]) -> list[Mapping[str, Any] | PublicFailure]:
         return self._client.document_descriptors(refs)

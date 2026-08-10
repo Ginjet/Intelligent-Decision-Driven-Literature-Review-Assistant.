@@ -35,7 +35,6 @@ def build_application(
     pageindex = PageIndexHTTPClient(
         active_config.pageindex.base_url,
         active_config.pageindex.timeout_seconds,
-        allow_degraded_search=active_config.runtime.allow_degraded_search,
     )
     management = pageindex.management_view()
     research = pageindex.research_view()
@@ -71,7 +70,6 @@ def build_application(
         active_config.runtime,
         trace_store=trace_store,
         model_profile=profile,
-        context_resolver=adapter.resolve_context,
     )
     # The gateway uses this public research view for revision-bound evidence
     # previews; it never receives the PageIndex client or filesystem paths.

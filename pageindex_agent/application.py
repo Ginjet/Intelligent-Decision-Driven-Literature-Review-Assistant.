@@ -9,8 +9,6 @@ from .domain import Conversation, DocumentSummary, Message, ProgressRecord, Publ
 from .ports import ConversationRepository, PageIndexManagementView, ProgressCallback, ProgressEvent, TurnRunner
 from contextlib import nullcontext
 
-from .context_resolution import fallback_resolve_context, validate_resolved_context
-from .domain import ResolvedTurnContext
 from .infrastructure.checkpoint_store import restore_checkpoint
 from .research.checkpoint import RecoveryContext, ResearchCheckpointState, restore_context, snapshot_context
 from .research.state import ResearchContext
@@ -68,14 +66,13 @@ class _AttemptHooks:
 
 
 class AgentApplicationService:
-    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any, trace_store: Any | None = None, model_profile: Any | None = None, context_resolver: Callable[..., ResolvedTurnContext] | None = None, runner_factory: Callable[[Mapping[str, Any]], TurnRunner] | None = None):
+    def __init__(self, repository: ConversationRepository, management: PageIndexManagementView, runner: TurnRunner, runtime: Any, trace_store: Any | None = None, model_profile: Any | None = None, runner_factory: Callable[[Mapping[str, Any]], TurnRunner] | None = None):
         self.repository = repository
         self.management = management
         self.runner = runner
         self.runtime = runtime
         self.trace_store = trace_store
         self.model_profile = model_profile
-        self.context_resolver = context_resolver
         self.runner_factory = runner_factory
 
     def startup(self) -> int:
@@ -425,56 +422,10 @@ class AgentApplicationService:
                 record_agent_event("agent.turn.started", payload={"question_chars": len(message.content), "scope_count": len(turn.scope_doc_ids)})
                 documents = self._scope_documents(turn.scope_doc_ids)
                 recent = public_history
+                # Old turns may carry a legacy ResolvedTurnContext for
+                # diagnostics and history display. It never participates in
+                # new-turn research authority.
                 resolved_context = turn.resolved_context
-                resolution_source = "persisted"
-                if resolved_context is None:
-                    fallback = fallback_resolve_context(
-                        message.content,
-                        documents,
-                        recent,
-                    )
-                    resolved_context = fallback
-                    resolution_source = "rules"
-                    if (
-                        self.context_resolver is not None
-                        and (
-                            fallback.confidence < 0.9
-                            or fallback.ambiguity is not None
-                        )
-                    ):
-                        try:
-                            candidate = self.context_resolver(
-                                conversation_id=turn.conversation_id,
-                                question=message.content,
-                                documents=documents,
-                                history=recent,
-                            )
-                            resolved_context = validate_resolved_context(
-                                candidate,
-                                question=message.content,
-                                documents=documents,
-                                history=recent,
-                                fallback=fallback,
-                            )
-                            resolution_source = "model"
-                        except Exception as exc:
-                            record_agent_event(
-                                "agent.context.fallback",
-                                payload={
-                                    "error_type": type(exc).__name__,
-                                    "fallback_dialogue_act": fallback.dialogue_act,
-                                },
-                            )
-                    persist_context = getattr(self.repository, "set_turn_context", None)
-                    if callable(persist_context):
-                        persist_context(turn.turn_id, resolved_context)
-                record_agent_event(
-                    "agent.context.resolved",
-                    payload={
-                        "source": resolution_source,
-                        "context": resolved_context.model_dump(mode="json"),
-                    },
-                )
                 request = TurnRequest(
                     turn_id=turn.turn_id,
                     conversation_id=turn.conversation_id,
@@ -494,7 +445,6 @@ class AgentApplicationService:
                         max_attachment_bytes=int(getattr(self.runtime, "max_attachment_bytes", 8_000_000)),
                         max_attachments=int(getattr(self.runtime, "max_attachments", 4)),
                         max_observation_chars=int(getattr(self.runtime, "max_observation_chars", 12000)),
-                        allow_degraded_search=bool(getattr(self.runtime, "allow_degraded_search", False)),
                         model_timeout_seconds=float(getattr(self.runtime, "model_timeout_seconds", 120)),
                         context_window_tokens=context_window,
                         max_output_tokens=max_output_tokens,
@@ -521,31 +471,24 @@ class AgentApplicationService:
                         "attempt_started",
                         restored if restored is not None else ResearchContext.create(request),
                     )
-                if resolved_context.ambiguity is not None:
-                    result = TurnResult(
-                        outcome="clarification_required",
-                        assistant_content=resolved_context.ambiguity.clarification_question,
-                        stop_reason="clarification_required",
-                    )
-                else:
-                    runner = self.runner
-                    if self.runner_factory is not None and attempt is not None:
-                        runner = self.runner_factory(attempt.profile_snapshot)
-                    run = runner.run
-                    kwargs = {
-                        "restored_context": restored,
-                        "recovery_context": recovery_context,
-                        "hooks": active_hooks,
-                    }
-                    try:
-                        import inspect
+                runner = self.runner
+                if self.runner_factory is not None and attempt is not None:
+                    runner = self.runner_factory(attempt.profile_snapshot)
+                run = runner.run
+                kwargs = {
+                    "restored_context": restored,
+                    "recovery_context": recovery_context,
+                    "hooks": active_hooks,
+                }
+                try:
+                    import inspect
 
-                        parameters = inspect.signature(run).parameters
-                        if not any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
-                            kwargs = {key: value for key, value in kwargs.items() if key in parameters}
-                    except (TypeError, ValueError):
-                        pass
-                    result = run(request, capture_progress, **kwargs)
+                    parameters = inspect.signature(run).parameters
+                    if not any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
+                        kwargs = {key: value for key, value in kwargs.items() if key in parameters}
+                except (TypeError, ValueError):
+                    pass
+                result = run(request, capture_progress, **kwargs)
         except AttemptOwnershipLost:
             raise
         except PauseRequested:

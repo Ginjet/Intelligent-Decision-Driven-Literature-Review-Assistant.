@@ -52,6 +52,15 @@ NonEmptyString = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, strict=True),
 ]
+SearchQuery = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=1,
+        max_length=1000,
+        strict=True,
+    ),
+]
 PositiveInteger = Annotated[int, Field(strict=True, gt=0)]
 NonNegativeInteger = Annotated[int, Field(strict=True, ge=0)]
 StrictString = Annotated[str, StringConstraints(strict=True)]
@@ -160,10 +169,6 @@ SearchLevel = Annotated[
     Literal["document", "section", "node"],
     BeforeValidator(_strip_string),
 ]
-SearchMode = Annotated[
-    Literal["auto", "bm25", "semantic", "fusion"],
-    BeforeValidator(_strip_string),
-]
 ParsedPageInclude = Annotated[
     Literal["text", "blocks", "assets"],
     BeforeValidator(_strip_string),
@@ -266,14 +271,12 @@ class ExtractedAssetRefSchema(_StrictRequestModel):
 
 
 class SearchRequestSchema(_StrictRequestModel):
-    query: NonEmptyString
+    bm25_query: SearchQuery
+    semantic_query: SearchQuery
     levels: Annotated[list[SearchLevel], Field(min_length=1)] = Field(
         default_factory=lambda: ["document", "section", "node"]
     )
     doc_ids: list[ManagedDocId] | None = None
-    mode: SearchMode = "auto"
-    bm25_union_top_k: NonNegativeInteger = 0
-    allow_degraded: StrictBool = False
 
     @field_validator("levels")
     @classmethod
@@ -292,12 +295,10 @@ class SearchRequestSchema(_StrictRequestModel):
 
     def to_domain(self) -> SearchRequest:
         return SearchRequest(
-            query=self.query,
+            bm25_query=self.bm25_query,
+            semantic_query=self.semantic_query,
             levels=tuple(self.levels),
             doc_ids=None if self.doc_ids is None else tuple(self.doc_ids),
-            mode=self.mode,
-            bm25_union_top_k=self.bm25_union_top_k,
-            allow_degraded=self.allow_degraded,
         )
 
 
