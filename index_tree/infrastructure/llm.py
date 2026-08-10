@@ -533,7 +533,7 @@ def extract_json(content: str) -> object:
         return {}
 
 
-def _node_summary_source(node: Mapping[str, Any]) -> str:
+def _node_summary_source(node: Mapping[str, Any]) -> str | None:
     direct_text = node.get("text")
     if isinstance(direct_text, str) and direct_text.strip():
         return direct_text.strip()
@@ -556,13 +556,15 @@ def _node_summary_source(node: Mapping[str, Any]) -> str:
     title = node.get("title")
     if isinstance(title, str) and title.strip():
         return title.strip()
-    raise ValueError("node has no text, child content, or title to summarize")
+    return None
 
 
 async def generate_node_summary(
     node: Mapping[str, Any], model: str | None = None
 ) -> str:
     source = _node_summary_source(node)
+    if source is None:
+        raise ValueError("node has no text, child content, or title to summarize")
     prompt = f"""You are given a part of a document, your task is to generate a description of the partial document about what are main points covered in the partial document.
 
     Partial Document Text: {source}
@@ -592,6 +594,7 @@ async def generate_summaries_for_structure(structure, model: str | None = None):
         node
         for node in structure_to_list(structure)
         if not str(node.get("summary", "")).strip()
+        and _node_summary_source(node) is not None
     ]
     semaphore = asyncio.Semaphore(_MAX_CONCURRENT_NODE_SUMMARIES)
 

@@ -1020,34 +1020,55 @@ def _parse_mineru_backend_output(
             )
             error.mineru_timings_ms = dict(timings_ms)
             raise error
-        conversion_started = time.perf_counter()
-        content_path = _find_content_list(temp_dir)
-        content_v2_path = _find_content_list_v2(temp_dir)
-        middle_path = _find_mineru_artifact(temp_dir, "_middle.json")
-        try:
-            content_text = content_path.read_text(encoding="utf-8")
-            content_v2_text = content_v2_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise MinerUParserError(f"{backend} could not read content_list JSON: {exc}") from exc
-        try:
-            content_items = json.loads(content_text)
-            content_v2_items = json.loads(content_v2_text)
-        except json.JSONDecodeError as exc:
-            raise MinerUParserError(f"{backend} produced invalid content_list JSON: {exc}") from exc
-        content_items = _validate_mineru_content_items(content_items, backend)
-        content_v2_items = _v2_content_items(content_v2_items, backend)
-        try:
-            page_count = _get_pdf_page_count(pdf_path)
-        except Exception as exc:
-            raise MinerUParserError(f"{backend} could not read PDF page count: {exc}") from exc
-        confidence_by_key = _load_optional_middle_confidence(
-            middle_path,
-            page_count,
+        return _convert_mineru_output(
+            pdf_path,
+            Path(temp_dir),
+            backend,
+            batch_ratio,
+            asset_staging,
+            timings_ms,
+            parse_started,
         )
-        try:
-            # Keep a failed backend attempt from leaving partial bytes in the
-            # caller-owned staging directory. Publication still happens before
-            # MinerU's temporary directory is removed.
+
+
+def _convert_mineru_output(
+    pdf_path: str,
+    output_dir: Path,
+    backend: str,
+    batch_ratio: int,
+    asset_staging: str | Path | None,
+    timings_ms: dict[str, float],
+    parse_started: float,
+) -> MinerUParseOutput:
+    conversion_started = time.perf_counter()
+    content_path = _find_content_list(output_dir)
+    content_v2_path = _find_content_list_v2(output_dir)
+    middle_path = _find_mineru_artifact(output_dir, "_middle.json")
+    try:
+        content_text = content_path.read_text(encoding="utf-8")
+        content_v2_text = content_v2_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise MinerUParserError(f"{backend} could not read content_list JSON: {exc}") from exc
+    try:
+        content_items = json.loads(content_text)
+        content_v2_items = json.loads(content_v2_text)
+    except json.JSONDecodeError as exc:
+        raise MinerUParserError(f"{backend} produced invalid content_list JSON: {exc}") from exc
+    content_items = _validate_mineru_content_items(content_items, backend)
+    content_v2_items = _v2_content_items(content_v2_items, backend)
+    try:
+        page_count = _get_pdf_page_count(pdf_path)
+    except Exception as exc:
+        raise MinerUParserError(f"{backend} could not read PDF page count: {exc}") from exc
+    confidence_by_key = _load_optional_middle_confidence(
+        middle_path,
+        page_count,
+    )
+    try:
+        # Keep a failed backend attempt from leaving partial bytes in the
+        # caller-owned staging directory. Publication still happens before
+        # MinerU's temporary directory is removed.
+        with tempfile.TemporaryDirectory(prefix="pageindex-mineru-convert-") as temp_dir:
             attempt_staging = (
                 Path(temp_dir) / "_a" if asset_staging is not None else None
             )
@@ -1055,7 +1076,7 @@ def _parse_mineru_backend_output(
                 content_items,
                 page_count=page_count,
                 backend=backend,
-                temp_root=Path(temp_dir),
+                temp_root=output_dir,
                 content_path=content_path,
                 asset_staging=attempt_staging,
             )
@@ -1096,33 +1117,33 @@ def _parse_mineru_backend_output(
                     asset_staging,
                     assets=parsed_assets,
                 )
-            output.timings_ms.update(
-                {
-                    "mineru_output_conversion_ms": round(
-                        (time.perf_counter() - conversion_started) * 1000,
-                        3,
-                    ),
-                    "mineru_backend_total_ms": round(
-                        (time.perf_counter() - parse_started) * 1000,
-                        3,
-                    ),
-                }
-            )
-            return output
-        except PDFPageCountMismatchError as exc:
-            error = PDFPageCountMismatchError(
-                f"{backend} page count mismatch: {exc}"
-            )
-            error.mineru_timings_ms = dict(timings_ms)
-            raise error from exc
-        except PDFParserError:
-            raise
-        except Exception as exc:
-            error = MinerUParserError(
-                f"{backend} could not convert content_list JSON: {exc}"
-            )
-            error.mineru_timings_ms = dict(timings_ms)
-            raise error from exc
+        output.timings_ms.update(
+            {
+                "mineru_output_conversion_ms": round(
+                    (time.perf_counter() - conversion_started) * 1000,
+                    3,
+                ),
+                "mineru_backend_total_ms": round(
+                    (time.perf_counter() - parse_started) * 1000,
+                    3,
+                ),
+            }
+        )
+        return output
+    except PDFPageCountMismatchError as exc:
+        error = PDFPageCountMismatchError(
+            f"{backend} page count mismatch: {exc}"
+        )
+        error.mineru_timings_ms = dict(timings_ms)
+        raise error from exc
+    except PDFParserError:
+        raise
+    except Exception as exc:
+        error = MinerUParserError(
+            f"{backend} could not convert content_list JSON: {exc}"
+        )
+        error.mineru_timings_ms = dict(timings_ms)
+        raise error from exc
 
 
 def _parse_mineru_backend(pdf_path: str, backend: str, batch_ratio: int):
@@ -1135,6 +1156,8 @@ def _parse_mineru_with_fallback(
     fallback_backend: str,
     batch_ratio: int,
     asset_staging: str | Path | None = None,
+    source_hash: str | None = None,
+    batch_root: str | Path | None = None,
 ):
     fallback_chain = []
     fallback_reason = None
@@ -1144,6 +1167,33 @@ def _parse_mineru_with_fallback(
 
     backend_errors = []
     last_timings_ms: dict[str, float] = {}
+    if source_hash and batch_root:
+        normalized_hash = source_hash.removeprefix("sha256:").lower()
+        cached_dir = Path(batch_root) / normalized_hash
+        if cached_dir.is_dir() and any(
+            cached_dir.rglob("*_content_list_v2.json")
+        ):
+            fallback_chain.append("batch-cache")
+            try:
+                output = _convert_mineru_output(
+                    pdf_path,
+                    cached_dir,
+                    primary_backend,
+                    batch_ratio,
+                    asset_staging,
+                    {},
+                    time.perf_counter(),
+                )
+                return (
+                    output,
+                    primary_backend,
+                    fallback_chain,
+                    "mineru-batch-cache",
+                )
+            except MinerUParserError as exc:
+                fallback_reason = str(exc)
+                last_timings_ms = dict(getattr(exc, "mineru_timings_ms", {}))
+                backend_errors.append(("batch-cache", fallback_reason))
     for backend in backends:
         fallback_chain.append(backend)
         if (
@@ -1596,7 +1646,7 @@ def parse_native_pdf_pages(
     )
 
 
-def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> PDFParseResult:
+def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, source_hash=None, mineru_batch_root=None, **kwargs) -> PDFParseResult:
     parser = validate_pdf_parser(pdf_parser)
     mineru_backend = validate_mineru_backend(kwargs.get("mineru_backend"))
     mineru_fallback_backend = validate_mineru_fallback_backend(kwargs.get("mineru_fallback_backend"))
@@ -1633,6 +1683,8 @@ def parse_pdf_pages(doc, model=None, pdf_parser=None, logger=None, **kwargs) -> 
             mineru_fallback_backend,
             batch_ratio,
             asset_staging=asset_staging,
+            source_hash=source_hash,
+            batch_root=mineru_batch_root,
         )
         token_started = time.perf_counter()
         page_list = _page_texts_to_page_list(output.page_texts, model=model)

@@ -354,6 +354,7 @@ class BackendSettings:
     fallback_parser: str = "native"
     mineru_hybrid_batch_ratio: int = 8
     mineru_tree_builder: Literal["flash", "legacy"] = "flash"
+    mineru_batch_root: str = ""
     return_page_content: bool = False
     bm25_method: str = "lucene"
     bm25_k1: float = 1.5
@@ -476,6 +477,7 @@ _BACKEND_ENV_KEYS = {
     "fallback_parser": ("PAGEINDEX_FALLBACK_PARSER", "str"),
     "mineru_hybrid_batch_ratio": ("PAGEINDEX_MINERU_HYBRID_BATCH_RATIO", "int"),
     "mineru_tree_builder": ("PAGEINDEX_MINERU_TREE_BUILDER", "str"),
+    "mineru_batch_root": ("PAGEINDEX_MINERU_BATCH_ROOT", "str"),
     "embedding_provider": ("PAGEINDEX_EMBEDDING_PROVIDER", "str"),
     "embedding_model": ("PAGEINDEX_EMBEDDING_MODEL", "str"),
     "embedding_endpoint": ("PAGEINDEX_EMBEDDING_ENDPOINT", "str"),

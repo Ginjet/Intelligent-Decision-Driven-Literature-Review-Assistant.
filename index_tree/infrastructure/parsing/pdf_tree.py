@@ -1383,6 +1383,8 @@ def page_index_main(
             parsed_asset_staging=parsed_asset_staging,
             logger=logger,
             upload_write_ms=upload_write_ms,
+            source_hash=source_hash,
+            mineru_batch_root=opt.mineru_batch_root,
         )
         page_list = parse_result.page_list
         pages = parse_result.pages

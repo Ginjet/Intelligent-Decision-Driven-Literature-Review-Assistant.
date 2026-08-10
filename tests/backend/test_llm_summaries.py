@@ -79,3 +79,26 @@ def test_summary_generation_limits_concurrent_requests(monkeypatch) -> None:
     assert [node["summary"] for node in nodes] == [
         f"summary for {node['node_id']}" for node in nodes
     ]
+
+
+def test_empty_nodes_are_skipped_during_summary_generation(monkeypatch) -> None:
+    called = []
+
+    async def fake_summary(node, model=None):
+        called.append(node["node_id"])
+        return f"summary for {node['node_id']}"
+
+    monkeypatch.setattr(llm_module, "generate_node_summary", fake_summary)
+    nodes = [
+        {"node_id": "0000", "title": "Section", "text": "content"},
+        {"node_id": "0001", "title": "", "text": ""},
+        {"node_id": "0002", "title": "Leaf", "text": ""},
+    ]
+
+    result = asyncio.run(llm_module.generate_summaries_for_structure(nodes, model="test"))
+
+    assert result == nodes
+    assert called == ["0000", "0002"]
+    assert nodes[0]["summary"] == "summary for 0000"
+    assert "summary" not in nodes[1]
+    assert nodes[2]["summary"] == "summary for 0002"

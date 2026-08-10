@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import uuid
@@ -243,17 +244,34 @@ def _upload_corpus(
     manifest = _load_json(args.manifest)
     corpus_root = Path(args.corpus_root)
     client = PageIndexHTTPClient(isolation.backend_url, timeout_seconds=3600)
-    doc_ids: list[str] = []
-    doc_map: dict[str, str] = {}
+    entries = [
+        entry
+        for entry in manifest.get("corpus", [])
+        if isinstance(entry, dict) and entry.get("source_file")
+    ]
+
+    def upload_one(entry: dict[str, Any]) -> tuple[str, str]:
+        source_file = str(entry.get("source_file", ""))
+        path = corpus_root / source_file
+        descriptor = client.upload_document(
+            path.name,
+            path.read_bytes(),
+            mode="auto",
+        )
+        return source_file.replace("\\", "/"), descriptor.doc_id
+
     try:
-        for entry in manifest.get("corpus", []):
-            source_file = str(entry.get("source_file", ""))
-            path = corpus_root / source_file
-            descriptor = client.upload_document(path.name, path.read_bytes(), mode="auto")
-            doc_ids.append(descriptor.doc_id)
-            doc_map[source_file.replace("\\", "/")] = descriptor.doc_id
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=len(entries) or 1) as pool:
+            results = list(pool.map(upload_one, entries))
     finally:
         client.close()
+    doc_map = dict(results)
+    doc_ids = [
+        doc_map[str(entry.get("source_file", "")).replace("\\", "/")]
+        for entry in entries
+    ]
     corpus.save_state(doc_map)
     return doc_ids
 
@@ -300,6 +318,27 @@ def _isolation_ports(
     }
 
 
+def _prepare_mineru_batch_cache(args: argparse.Namespace) -> None:
+    """Run one persistent MinerU service serially over the corpus."""
+
+    from .dataset import _load_json
+    from .mineru_service import run_mineru_serial
+
+    batch_out = os.environ.get("PAGEINDEX_MINERU_BATCH_ROOT", "").strip()
+    if not batch_out:
+        raise EvaluationError("PAGEINDEX_MINERU_BATCH_ROOT is not configured.")
+    manifest = _load_json(args.manifest)
+    corpus_root = Path(args.corpus_root)
+    pdf_paths = [
+        corpus_root / str(entry.get("source_file", ""))
+        for entry in manifest.get("corpus", [])
+        if isinstance(entry, dict) and entry.get("source_file")
+    ]
+    if not pdf_paths:
+        raise EvaluationError("Corpus manifest declares no PDF files.")
+    run_mineru_serial(pdf_paths, Path(batch_out).parent)
+
+
 def _ensure_corpus(
     corpus: SharedCorpus,
     args: argparse.Namespace,
@@ -315,6 +354,7 @@ def _ensure_corpus(
             reuse = corpus.reusable()
             if not reuse:
                 corpus.clear_workspace()
+                _prepare_mineru_batch_cache(args)
             isolation = IsolatedServices(
                 run_id=manifest.run_id,
                 agent_config_path=args.agent_config,
@@ -378,6 +418,15 @@ def _collect_impl(args: argparse.Namespace) -> int:
         gateway_url = args.gateway_url
         agent_db_path = None
     else:
+        batch_base = (
+            _repo_root()
+            / ".local"
+            / "runtime"
+            / "ragas"
+            / "mineru-batch"
+            / corpus_sha256
+        )
+        os.environ["PAGEINDEX_MINERU_BATCH_ROOT"] = str(batch_base / "out")
         corpus = SharedCorpus(
             repo_root=_repo_root(),
             corpus_sha256=corpus_sha256,
