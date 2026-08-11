@@ -51,6 +51,79 @@
 - 支持文档范围选择、文本问题、页面问题、框架图和其他视觉证据问题；
 - 保留完整公开对话历史，对含糊指代先做结构化语境解析，并复用稳定提示词前缀的缓存。
 
+## 核心流程图
+
+### 后端文档处理与检索
+
+新增或替换文档共用同一条“解析 -> 规范化 -> 建索引 -> 事务发布”路径；删除文档时
+构造删除 delta，复用同一事务发布机制移除文档与派生索引。稳定 HTTP 检索端点固定执行
+BM25 与 semantic 双通道召回、RRF 融合和语义重排，不接受模式选择。
+
+```mermaid
+flowchart TD
+    A[输入文档<br/>PDF 或 Markdown 上传] --> B[校验扩展名与 mode<br/>分配稳定 doc_id]
+    B --> C{文档类型}
+    C -->|PDF| D[PDF 解析<br/>MinerU 或原生 pdfium<br/>可选 LLM 摘要与视觉索引]
+    C -->|Markdown| E[Markdown 解析<br/>标题树与可选 LLM 摘要]
+    D --> F[规范化 ParsedDocument<br/>生成 search sidecar 与 document_revision]
+    E --> F
+    F --> G[写入 staging<br/>source、document.json、assets]
+    G --> H[校验当前工作区 sidecars]
+    H --> I[事务准备派生索引]
+    I --> J[构建 BM25 词法索引]
+    I --> K[构建 dense embeddings 与 FAISS<br/>无 embedding provider 时禁用]
+    J --> L[校验 staged 索引<br/>注册索引槽]
+    K --> L
+    L --> M[StagingArea.publish 原子发布<br/>文档、附件与索引一致生效]
+    M --> N[POST /agent/search]
+    N --> O[校验 active document revisions]
+    O --> P[BM25 词项候选]
+    O --> Q[Embedding 与 FAISS 语义候选]
+    P --> R[RRF 融合文档与节点候选]
+    Q --> R
+    R --> S[语义 Reranker 重排]
+    S --> T[投影 document_hits 与 node_hits<br/>再次校验 document_revision]
+    T --> U[返回带版本身份与排名的候选]
+```
+
+### Agent 研究流程
+
+下图对应一轮正式函数调用研究：外层冻结文档范围并持久化 Attempt，内层由模型反复
+选择研究、控制或终态工具，直到澄清、提交答案或达到预算边界。每个关键边界都会提交
+checkpoint 并同步公开 SSE 进度；暂停或可恢复错误会创建后继 Attempt，从 checkpoint
+继续，但要求文档版本指纹仍然一致。
+
+```mermaid
+flowchart TD
+    U[在会话中选择文档范围并提交问题] --> V{会话是否已有非空 scope}
+    V -->|否| W[返回 scope_required]
+    V -->|是| X[创建 Turn 与首个 Attempt<br/>冻结 scope_doc_ids]
+    X --> Y[读取公开历史与当前 DocumentRef<br/>估算模型上下文容量]
+    Y --> Z[构造 ResearchContext<br/>固定 document_revision 与历史 message IDs]
+    Z --> AA[配置模型会话与工具目录<br/>研究工具 + Ledger 控制 + 终态工具]
+    AA --> AB{模型返回下一步}
+    AB -->|模型失败或无合法函数调用| AC[模型重试或协议修复]
+    AC --> AB
+    AB -->|预算耗尽、无进展或上下文限制| AD[进入 finalization<br/>只允许 Ledger 与视觉发现工具]
+    AD --> AB
+    AB -->|search 或 continue_result| AE[调用 POST /agent/search<br/>或展开既有结果集]
+    AE --> AF[登记 handles、observations 与 continuations<br/>按 evidence_task_id 建立链接]
+    AF --> AB
+    AB -->|inspect 或 locate_page| AG[读取候选描述或页面定位]
+    AG --> AF
+    AB -->|read_text、view_page 或 view_asset| AH[读取行、页、资产或渲染页面<br/>生成可引用 observation]
+    AH --> AF
+    AB -->|manage_research_ledger| AI[创建或更新 Research Ledger<br/>维护响应要求与证据任务]
+    AI --> AB
+    AB -->|record_visual_findings| AJ[把已展示视觉源记录为视觉发现]
+    AJ --> AB
+    AB -->|request_clarification| AK[返回澄清问题<br/>outcome 为 clarification_required]
+    AB -->|submit_answer| AL{终态校验}
+    AL -->|Ledger 未关闭或引用非法| AM[结构化拒绝并返回修正提示<br/>最多 3 次]
+    AM --> AB
+    AL -->|通过| AN[生成 answer_blocks 与引用<br/>outcome 为 answered 或 insufficient_evidence]
+```
+
 ## 快速开始
 
 ### 运行要求
