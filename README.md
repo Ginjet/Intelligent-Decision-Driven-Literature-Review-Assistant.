@@ -1,16 +1,14 @@
-# PageIndex 后端与本地研究 Agent
+# 智能决策驱动的文献研读助手
 
-当前版本：`v0.2.0`，本地研究 Agent MVP。
+当前版本：`v0.2.0`，智能决策驱动的文献研读助手
 
-这是一个面向本地文档研究的轻量项目，由 PageIndex 后端和正式的本地研究 Agent
-组成。后端负责文档身份、索引树、检索和证据读取；Agent 负责研究任务状态、检索
-策略、视觉证据判断和最终回答。
+这是一个面向本地文档研究的轻量项目，由受PageIndex启发的RAG后端和面向本地学术文档研究agent组成，适用场景为：用户对多篇PDF/Markdown论文提问，Agent自主决定检索范围、读取文本/页面/图表证据、判断证据是否充分并生成带引用回答；过程实时可看、结果可离线评测。
 
 ## 项目定位
 
 | 组件 | 位置 | 负责内容 |
 | --- | --- | --- |
-| PageIndex 后端 | `index_tree/` | 文档管理、解析、检索、目录树导航、文本/页面/资产证据 |
+| RAG 后端 | `index_tree/` | 文档管理、解析、检索、目录树导航、文本/页面/资产证据 |
 | 本地研究 Agent | `pageindex_agent/` | 会话、研究轮次、工具调用、证据充分性、重试、引用和最终回答 |
 | Agent 环境入口 | `pageindex_environment/` | 统一加载配置并启动后端或独立工作区网关 |
 
@@ -200,13 +198,13 @@ dotenv 只提供凭据、`PAGEINDEX_API_BASE_URL` 等支持的本机覆盖。
 
 ### 一键启动完整工作区
 
-执行下面的脚本即可构建 React 前端，并启动 PageIndex 后端与新的 Agent 网关：
+执行下面的脚本即可构建 React 前端，并启动 RAG 后端与新的 Agent 网关：
 
 ```powershell
 pwsh -File .\scripts\start_agent_workspace.ps1
 ```
 
-默认访问新的 React 工作区：`http://127.0.0.1:8501/`。PageIndex 后端
+默认访问新的 React 工作区：`http://127.0.0.1:8501/`。RAG 后端
 监听 `http://127.0.0.1:8000`，由 Agent 网关使用。
 
 前端源码更新后，脚本会自动重新构建；若已经完成构建且需要跳过构建，可以执行：
@@ -215,7 +213,7 @@ pwsh -File .\scripts\start_agent_workspace.ps1
 pwsh -File .\scripts\start_agent_workspace.ps1 -SkipBuild
 ```
 
-PageIndex 后端也可以单独启动，默认监听 `http://127.0.0.1:8000`：
+RAG后端也可以单独启动，默认监听 `http://127.0.0.1:8000`：
 
 - OpenAPI：`http://127.0.0.1:8000/openapi.json`
 - Swagger UI：`http://127.0.0.1:8000/docs`
