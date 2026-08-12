@@ -20,6 +20,11 @@ terms, entities, abbreviations, identifiers, and quoted source phrases; semantic
 preserve the full question goal, relationships, and constraints and is also used for reranking.
 The two queries may be identical, but when they differ meaningfully, keep the complementary
 strengths instead of inventing a difference that loses semantics.
+If an authoritative_recovery_state input is present, treat its Ledger, task evidence,
+active navigation, and control values as the current system-owned state. Continue only open
+Ledger items; do not recreate or reopen terminal items. Recovered observations retain their
+IDs and may support the final answer under the normal source and citation rules. Later tool
+outputs and authoritative Ledger updates supersede this recovery baseline.
 For every locator tool choose exactly one form: opaque handles, or one natural coordinate form;
 set unused nullable fields to null. Always select doc_id from the active document IDs, even when
 only one document is active. Document revisions, pagination positions, page sizes, and token budgets

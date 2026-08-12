@@ -6,12 +6,17 @@ import pytest
 
 from pageindex_agent.domain import DocumentSummary, ResearchLimits, TurnRequest
 from pageindex_agent.infrastructure.sqlite_repository import SQLiteConversationRepository
+from pageindex_agent.model_contracts import ModelFunctionCall, ModelStep
 from pageindex_agent.research.checkpoint import (
     RecoveryContext,
     restore_context,
     snapshot_context,
 )
+from pageindex_agent.research.graph import ResearchTurnRunner
 from pageindex_agent.research.state import ResearchContext
+from pageindex_agent.research.tools import ResearchTools
+
+from conftest import FakeResearch
 
 
 REVISION = "sha256:" + "a" * 64
@@ -82,6 +87,223 @@ def test_research_context_snapshot_round_trips_without_attachment_bytes():
     assert restored.budget.billed_operation_keys == {"read:doc_1:1:3"}
     assert restored.executed_tool_calls == context.executed_tool_calls
     assert list(restored.observations.items) == ["obs_001"]
+
+
+def test_recovery_projection_reuses_ledger_and_groups_existing_task_evidence():
+    request = _request("turn_projection", "conv_projection")
+    context = ResearchContext.create(request)
+    tools = ResearchTools(FakeResearch(), context, formal=True)
+    tools.execute(
+        "manage_research_ledger",
+        {
+            "objective": "track both tasks",
+            "action": "create",
+            "new_items": [
+                {"kind": "evidence_task", "text": "find the deadline"},
+                {"kind": "evidence_task", "text": "find the approval rule"},
+            ],
+            "updates": [],
+        },
+    )
+    deadline = context.observations.add(
+        source_kind="markdown_lines",
+        source_ref={
+            "doc_id": "doc_1",
+            "document_revision": REVISION,
+            "start_line": 1,
+            "end_line": 3,
+        },
+        text="The report is due within thirty days.",
+        document_name="paper.md",
+    ).observation
+    approval = context.observations.add(
+        source_kind="markdown_lines",
+        source_ref={
+            "doc_id": "doc_1",
+            "document_revision": REVISION,
+            "start_line": 4,
+            "end_line": 6,
+        },
+        text="Written approval is required.",
+        document_name="paper.md",
+    ).observation
+    context.evidence_links.extend(
+        [
+            {
+                "observation_id": deadline.observation_id,
+                "evidence_task_id": "et_001",
+                "source_call_id": "read_1",
+            },
+            {
+                "observation_id": approval.observation_id,
+                "evidence_task_id": "et_002",
+                "source_call_id": "read_2",
+            },
+        ]
+    )
+    tools.execute(
+        "manage_research_ledger",
+        {
+            "objective": "close the deadline task",
+            "action": "update",
+            "new_items": [],
+            "updates": [
+                {
+                    "item_id": "et_001",
+                    "status": "supported",
+                    "resolution": "The deadline is stated in the text.",
+                    "reason": "",
+                    "evidence_ids": [deadline.observation_id],
+                    "history_citation_refs": [],
+                }
+            ],
+        },
+    )
+    assert context.budget.try_consume("search", "search:approval")
+    tools.execute(
+        "search",
+        {
+            "call_id": "search_1",
+            "objective": "find approval context",
+            "bm25_query": "written approval",
+            "semantic_query": "which approval is required",
+            "doc_ids": ["doc_1"],
+            "evidence_task_ids": ["et_002"],
+        },
+    )
+
+    restored = restore_context(
+        request,
+        snapshot_context(context, {"attempt_id": "attempt_projection"}),
+    )
+    projected = restored.recovery_model_context(reason="manual_continue")
+
+    assert projected["type"] == "authoritative_recovery_state"
+    assert projected["ledger"]["ledger_id"] == "ledger_001"
+    assert [item["status"] for item in projected["ledger"]["items"]] == [
+        "supported",
+        "open",
+    ]
+    assert "created_at" not in projected["ledger"]["items"][0]
+    evidence = {
+        item["evidence_task_id"]: item["observations"]
+        for item in projected["evidence_by_task"]
+    }
+    assert evidence["et_001"][0]["text"] == "The report is due within thirty days."
+    assert evidence["et_002"][0]["text"] == "Written approval is required."
+    assert "document_revision" not in evidence["et_001"][0]["source_ref"]
+    assert projected["active_navigation"]["handles"][0]["handle"] == "h_001"
+    assert projected["control"]["remaining_evidence_actions"] == 11
+
+
+def test_recovered_runner_can_submit_answer_with_checkpoint_evidence():
+    request = _request("turn_answer", "conv_answer")
+    context = ResearchContext.create(request)
+    tools = ResearchTools(FakeResearch(), context, formal=True)
+    tools.execute(
+        "manage_research_ledger",
+        {
+            "objective": "track the answer",
+            "action": "create",
+            "new_items": [
+                {"kind": "evidence_task", "text": "find the deadline"}
+            ],
+            "updates": [],
+        },
+    )
+    observation = context.observations.add(
+        source_kind="markdown_lines",
+        source_ref={
+            "doc_id": "doc_1",
+            "document_revision": REVISION,
+            "start_line": 1,
+            "end_line": 3,
+        },
+        text="The report is due within thirty days.",
+        document_name="paper.md",
+    ).observation
+    context.evidence_links.append(
+        {
+            "observation_id": observation.observation_id,
+            "evidence_task_id": "et_001",
+            "source_call_id": "read_1",
+        }
+    )
+    tools.execute(
+        "manage_research_ledger",
+        {
+            "objective": "close the answer",
+            "action": "update",
+            "new_items": [],
+            "updates": [
+                {
+                    "item_id": "et_001",
+                    "status": "supported",
+                    "resolution": "The text states a thirty-day deadline.",
+                    "reason": "",
+                    "evidence_ids": [observation.observation_id],
+                    "history_citation_refs": [],
+                }
+            ],
+        },
+    )
+    restored = restore_context(
+        request,
+        snapshot_context(context, {"attempt_id": "attempt_answer"}),
+    )
+
+    class RecoveryAnswerSession:
+        vision = False
+
+        def configure_turn(self, _request, model_context, *, tools=()):
+            self.recovery_state = model_context["recovery_state"]
+
+        def next_step(self, _step_input):
+            recovered = self.recovery_state["evidence_by_task"][0][
+                "observations"
+            ][0]
+            return ModelStep(
+                status="completed",
+                function_calls=(
+                    ModelFunctionCall(
+                        call_id="answer_1",
+                        name="submit_answer",
+                        arguments={
+                            "answer_blocks": [
+                                {
+                                    "text": "The report is due within thirty days.",
+                                    "source": "current_evidence",
+                                    "evidence_ids": [recovered["observation_id"]],
+                                    "history_message_ids": [],
+                                    "history_citation_refs": [],
+                                }
+                            ],
+                            "limitations": [],
+                        },
+                    ),
+                ),
+            )
+
+        def close(self):
+            pass
+
+    result = ResearchTurnRunner(
+        FakeResearch(), RecoveryAnswerSession
+    ).run(
+        request,
+        restored_context=restored,
+        recovery_context=RecoveryContext(
+            reason="error_recovery",
+            source_attempt_id="attempt_answer",
+            target_attempt_id="attempt_answer_2",
+        ),
+    )
+
+    assert result.outcome == "answered"
+    assert result.assistant_content == (
+        "The report is due within thirty days. [cite_001]"
+    )
+    assert result.citations[0].start_line == 1
 
 
 def test_snapshot_has_a_hard_total_byte_limit():

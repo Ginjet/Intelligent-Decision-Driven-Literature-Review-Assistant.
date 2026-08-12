@@ -325,14 +325,28 @@ class ResearchTurnRunner:
         catalog = [*tools.schemas(), *terminal_tools]
         configure = getattr(session, "configure_turn", None)
         if callable(configure):
-            configure(request, context.model_context(), tools=catalog)
+            recovery_reason = None
+            if restored_context is not None:
+                recovery = (
+                    recovery_context.model_dump(mode="json")
+                    if isinstance(recovery_context, RecoveryContext)
+                    else dict(recovery_context or {})
+                )
+                recovery_reason = str(
+                    recovery.get("reason", "startup_recovery")
+                )
+            configure(
+                request,
+                context.model_context(recovery_reason=recovery_reason),
+                tools=catalog,
+            )
         self._commit_checkpoint(hooks, "initial", context)
         set_retry_callback = getattr(session, "set_retry_callback", None)
         if callable(set_retry_callback):
             set_retry_callback(lambda attempt, total, classification="transient": _emit(progress, "action", f"模型调用失败，正在重试（第 {attempt}/{total} 次，{classification}）"))
 
         pending_outputs: list[ModelToolOutput] = []
-        replay_offset = 0
+        replay_offset = len(context.replay.events) if restored_context is not None else 0
         repair_attempts = 0
         correction_attempts = 0
         recovery_emitted = False

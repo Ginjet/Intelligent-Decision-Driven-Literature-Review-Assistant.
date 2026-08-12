@@ -209,6 +209,13 @@ class ModelTurnSession:
                 },
             )
         )
+        raw_recovery_state = context.get("recovery_state")
+        if (
+            isinstance(raw_recovery_state, Mapping)
+            and raw_recovery_state.get("type")
+            == "authoritative_recovery_state"
+        ):
+            base_input.append(input_item("user", raw_recovery_state))
         self._base_input = base_input
         self._tool_catalog = [dict(item) for item in tools]
         cache_identity = json.dumps(

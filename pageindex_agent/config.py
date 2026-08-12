@@ -83,7 +83,7 @@ class ModelProfile(StrictConfig):
     send_max_output_tokens: bool = True
     responses_replay_mode: Literal["provider_native", "tool_compatibility"] = "provider_native"
     cache_mode: Literal["provider_default", "openai_explicit", "disabled"] = "provider_default"
-    prompt_version: str = "research-prompt.v7"
+    prompt_version: str = "research-prompt.v8"
     tool_schema_version: str = "research-tools.v6"
     credential_env: str = "OPENAI_API_KEY"
     structured_output: bool = True

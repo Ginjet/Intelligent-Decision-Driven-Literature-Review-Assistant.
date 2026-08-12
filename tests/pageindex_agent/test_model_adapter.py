@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 from pageindex_agent.config import ModelProfile
@@ -5,6 +6,7 @@ from pageindex_agent.domain import DocumentSummary, TurnRequest
 from pageindex_agent.infrastructure.model_adapter import ModelAdapter, ModelTurnSession
 from pageindex_agent.infrastructure.openai_transport import ProviderReply
 from pageindex_agent.model_contracts import ModelStepInput
+from pageindex_agent.research.state import ResearchContext
 
 
 def _request() -> TurnRequest:
@@ -55,6 +57,46 @@ def test_native_session_rejects_unknown_tool_output_call_ids():
         assert getattr(error, "code", None) == "invalid_model_output"
     else:
         raise AssertionError("unknown call IDs must be rejected")
+
+
+def test_native_session_injects_recovery_state_only_for_restored_turns():
+    request = _request()
+    context = ResearchContext.create(request)
+    normal = ModelTurnSession(
+        SimpleNamespace(responses_step=lambda **kwargs: ProviderReply()),
+        ModelProfile(model="gpt-test"),
+    )
+    normal.configure_turn(request, context.model_context(), tools=[])
+    normal_payloads = [
+        json.loads(item["content"][0]["text"])
+        for item in normal._base_input
+    ]
+    assert not any(
+        item.get("type") == "authoritative_recovery_state"
+        for item in normal_payloads
+    )
+
+    restored = ModelTurnSession(
+        SimpleNamespace(responses_step=lambda **kwargs: ProviderReply()),
+        ModelProfile(model="gpt-test"),
+    )
+    restored.configure_turn(
+        request,
+        context.model_context(recovery_reason="startup_recovery"),
+        tools=[],
+    )
+    restored_payloads = [
+        json.loads(item["content"][0]["text"])
+        for item in restored._base_input
+    ]
+    recovery = [
+        item
+        for item in restored_payloads
+        if item.get("type") == "authoritative_recovery_state"
+    ]
+    assert len(recovery) == 1
+    assert recovery[0]["recovery_reason"] == "startup_recovery"
+    assert restored._base_input[-1]["role"] == "user"
 
 
 def test_attachment_lifecycle_is_turn_local():

@@ -23,6 +23,8 @@ def test_function_prompt_describes_autonomous_ledger_and_source_contract():
         "bm25_query should keep exact",
         "semantic_query should",
         "The two queries may be identical",
+        "authoritative_recovery_state",
+        "Continue only open",
     ):
         assert value in RESEARCH_FUNCTION_PROMPT
     assert "QueryPlan" not in RESEARCH_FUNCTION_PROMPT
@@ -36,8 +38,8 @@ def test_finalize_prompt_allows_closure_and_requires_answer_repair():
     assert "Do not submit Ledger IDs" in FINALIZE_PROMPT
 
 
-def test_dual_query_contract_bumps_tool_and_prompt_versions():
+def test_research_protocol_versions_match_current_prompt_and_tools():
     profile = ModelProfile(model="test-model")
 
     assert profile.tool_schema_version == "research-tools.v6"
-    assert profile.prompt_version == "research-prompt.v7"
+    assert profile.prompt_version == "research-prompt.v8"

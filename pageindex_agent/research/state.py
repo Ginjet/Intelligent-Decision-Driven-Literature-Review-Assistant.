@@ -1092,7 +1092,104 @@ class ResearchContext:
                 created += 1
         return created
 
-    def model_context(self) -> dict[str, Any]:
+    def recovery_model_context(self, *, reason: str) -> dict[str, Any]:
+        """Project restored semantic state without introducing a second authority."""
+
+        ledger = self.control.ledger
+        evidence_ids_by_task: dict[str, list[str]] = {}
+        if ledger is not None:
+            for item in ledger.items:
+                if item.kind == "evidence_task":
+                    evidence_ids_by_task[item.item_id] = list(item.evidence_ids)
+        for link in self.evidence_links:
+            task_id = link.get("evidence_task_id")
+            observation_id = link.get("observation_id")
+            if (
+                task_id not in evidence_ids_by_task
+                or not isinstance(observation_id, str)
+                or observation_id not in self.observations.items
+                or observation_id in evidence_ids_by_task[task_id]
+            ):
+                continue
+            evidence_ids_by_task[task_id].append(observation_id)
+
+        evidence_by_task: list[dict[str, Any]] = []
+        for task_id, evidence_ids in evidence_ids_by_task.items():
+            observations = []
+            for evidence_id in evidence_ids:
+                observation = self.observations.items.get(evidence_id)
+                if observation is None:
+                    continue
+                observations.append(
+                    {
+                        "observation_id": observation.observation_id,
+                        "source_kind": observation.source_kind,
+                        "text": observation.text,
+                        "document_name": observation.document_name,
+                        "source_ref": _model_ref(observation.source_ref),
+                        "metadata": _safe_mapping(observation.metadata),
+                    }
+                )
+            evidence_by_task.append(
+                {
+                    "evidence_task_id": task_id,
+                    "observations": observations,
+                }
+            )
+
+        continuations = []
+        for record in self.continuations.active() if self.continuations is not None else ():
+            value: dict[str, Any] = {
+                "continuation_id": record.continuation_id,
+                "kind": record.source_kind,
+            }
+            if record.source_kind == "search_result_set":
+                result_set = self.result_sets.get(record.source_id)
+                if result_set is not None:
+                    value["remaining"] = max(
+                        0,
+                        result_set.total_hits - record.next_position,
+                    )
+            continuations.append(value)
+
+        ledger_context = None
+        if ledger is not None:
+            ledger_context = {
+                "ledger_id": ledger.ledger_id,
+                "version": ledger.version,
+                "items": [
+                    item.model_dump(
+                        mode="json",
+                        exclude={"created_at", "updated_at"},
+                    )
+                    for item in ledger.items
+                ],
+            }
+        return {
+            "type": "authoritative_recovery_state",
+            "recovery_reason": reason,
+            "ledger": ledger_context,
+            "evidence_by_task": evidence_by_task,
+            "active_navigation": {
+                "handles": self.handles.context(),
+                "continuations": continuations,
+            },
+            "control": {
+                "remaining_evidence_actions": max(
+                    self.budget.max_evidence_actions
+                    - self.budget.evidence_actions_used,
+                    0,
+                ),
+                "must_finalize": bool(
+                    self.control.must_finalize
+                    or self.budget.requires_finalization
+                    or self.context_budget.must_finalize
+                ),
+                "stop_reason": self.control.stop_reason or self.budget.stop_reason,
+            },
+        }
+
+    def model_context(self, *, recovery_reason: str | None = None) -> dict[str, Any]:
         documents = [
             {
                 "doc_id": document.doc_id,
@@ -1119,7 +1216,7 @@ class ResearchContext:
                 else None
             ),
         }
-        return {
+        context = {
             # Keep legacy keys for in-process test and compatibility sessions.
             # Provider requests use the append-only sections below.
             "question": self.request.question,
@@ -1167,6 +1264,11 @@ class ResearchContext:
             "budget": self.budget.context(),
             "context_budget": self.context_budget.context(),
         }
+        if recovery_reason is not None:
+            context["recovery_state"] = self.recovery_model_context(
+                reason=recovery_reason
+            )
+        return context
 
 
 class FrozenStateModel(BaseModel):
@@ -1185,7 +1287,7 @@ class TurnEnvelope(FrozenStateModel):
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
     protocol_version: str = "research-function-loop.v2"
-    prompt_version: str = "research-prompt.v7"
+    prompt_version: str = "research-prompt.v8"
     tool_schema_version: str = "research-tools.v6"
 
 
